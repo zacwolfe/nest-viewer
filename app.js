@@ -1319,8 +1319,9 @@ class NestDataViewer {
     }
 
     async persistCurrentData() {
+        // The restore lifecycle clears `restoringFromStorage` explicitly, so this
+        // guard only ever skips genuinely empty/pending-restore writes.
         if (!this.data.length || this.restoringFromStorage) {
-            this.restoringFromStorage = false;
             this.updateClearSavedDataButton();
             return;
         }
@@ -1481,7 +1482,12 @@ class NestDataViewer {
             this.updateAIDataPreview();
             this.updateAIActionState();
             this.updateClearSavedDataButton();
-            this.prepareChartData();
+
+            // The restore is complete: clear the restore flag before starting the
+            // chart pipeline so the fallback's persistCurrentData() writes the
+            // restored payload instead of being swallowed.
+            this.restoringFromStorage = false;
+            this.startChartPipeline();
         } catch (error) {
             console.warn('Failed to restore saved data:', error);
             this.restoringFromStorage = false;
@@ -1976,8 +1982,33 @@ class NestDataViewer {
         this.invalidateSetpointEvents();
     }
 
+    /**
+     * Dispatch the chart pipeline for the current `this.data`.
+     *
+     * Uses the worker when available, otherwise runs the in-page fallback chain
+     * so a workerless session still ends with `isProcessing`/`restoringFromStorage`
+     * cleared instead of leaving every later upload ignored by the guard.
+     */
+    startChartPipeline() {
+        if (this.data.length === 0) {
+            return;
+        }
+
+        if (this.dataWorker) {
+            this.prepareChartData();
+        } else {
+            this.prepareChartDataFallback();
+        }
+    }
+
     prepareChartData() {
-        if (this.dataWorker && this.data.length > 0) {
+        if (!this.dataWorker) {
+            // Never silently no-op: run the in-page pipeline instead.
+            this.prepareChartDataFallback();
+            return;
+        }
+
+        if (this.data.length > 0) {
             this.dataWorker.postMessage({
                 type: 'prepareChartData',
                 data: {
