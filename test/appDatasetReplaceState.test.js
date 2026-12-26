@@ -347,6 +347,44 @@ test('merge-mode HVAC-only upload retains previously loaded presence events and 
 });
 
 /* ------------------------------------------------------------------ */
+/* 3a) Merge-mode overlapping interval takes the incoming value       */
+/* ------------------------------------------------------------------ */
+
+test('merge-mode overlapping interval takes the incoming record value', async () => {
+    const ctx = createContext();
+    const viewer = ctx.createViewer();
+
+    // Full Takeout upload: 2026-03-01T08:00:00 (indoor_temp 21.5) and 09:00.
+    await viewer.handleUploadFiles(makeFileList(fullTakeoutFolderFiles()), 'folder');
+    await waitUntilIdle(viewer);
+
+    const takeoutRecord = viewer.data.find(record => record.interval_start === '2026-03-01T08:00:00');
+    assert.ok(takeoutRecord, 'Takeout record for 2026-03-01T08:00:00 should be present');
+    assert.equal(takeoutRecord.indoor_temp, 21.5, 'Takeout record should carry indoor_temp 21.5 before the merge');
+
+    // Merge mode: same interval_start with a corrected indoor_temp, plus a
+    // non-overlapping interval. The incoming correction must win.
+    viewer.uploadMode = 'merge';
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime.jsonl', [
+            hvacLine('2026-03-01T08:00:00', { indoor_temp: 18.4 }),
+            hvacLine('2026-06-01T08:00:00', { indoor_temp: 20.1 })
+        ].join('\n'))
+    ]), 'file');
+    await waitUntilIdle(viewer);
+
+    const expectedUnion = ['2026-03-01T08:00:00', '2026-03-01T09:00:00', '2026-06-01T08:00:00'];
+    const actualStarts = host(viewer.data.map(record => record.interval_start).sort());
+    assert.deepEqual(actualStarts, expectedUnion, 'merge should keep the union of interval_start values from both uploads');
+    assert.equal(viewer.data.length, new Set(expectedUnion).size, 'merged record count should equal the unique union (one record per interval)');
+
+    const mergedRecord = viewer.data.find(record => record.interval_start === '2026-03-01T08:00:00');
+    assert.ok(mergedRecord, 'overlapping interval should survive the merge');
+    assert.equal(mergedRecord.indoor_temp, 18.4, 'the incoming corrected indoor_temp should win over the Takeout value');
+    assert.equal(consoleErrors(ctx).length, 0, 'no console errors expected');
+});
+
+/* ------------------------------------------------------------------ */
 /* 3b) Replace-mode dedupe across nested runtime files               */
 /* ------------------------------------------------------------------ */
 
@@ -429,6 +467,40 @@ test('failed loadSampleData preserves previously loaded data, presence events, a
     assert.deepEqual(host(viewer.presenceEvents), presenceBefore, 'presenceEvents should survive the failed sample load');
     assert.deepEqual(host(viewer.currentTraits), traitsBefore, 'currentTraits should survive the failed sample load');
     assert.equal(viewer.isProcessing, false, 'failed sample load should leave isProcessing false');
+});
+
+/* ------------------------------------------------------------------ */
+/* 3d) Successful sample response with no valid records preserves the session */
+/* ------------------------------------------------------------------ */
+
+test('successful sample response with no valid HVAC records preserves the active session', async () => {
+    const ctx = createContext({
+        fetch: async () => ({ ok: true, status: 200, text: async () => '{"foo":1}\nnot valid json\n' })
+    });
+    const viewer = ctx.createViewer();
+
+    // Populate the session with a full Takeout upload first.
+    await viewer.handleUploadFiles(makeFileList(fullTakeoutFolderFiles()), 'folder');
+    await waitUntilIdle(viewer);
+
+    const takeoutStarts = viewer.data.map(record => record.interval_start).sort();
+    const presenceBefore = host(viewer.presenceEvents);
+    const traitsBefore = host(viewer.currentTraits);
+    assert.ok(takeoutStarts.length > 0, 'Takeout upload should populate data');
+    assert.equal(presenceBefore.length, 2, 'presence populated before sample load');
+    assert.ok(Object.keys(traitsBefore).length > 0, 'traits populated before sample load');
+
+    // The response succeeds (ok/200) but contains no valid HVAC records, so
+    // loadSampleData() hits its error path. A console error is expected here,
+    // so we do not assert on consoleErrors() for this test.
+    await viewer.loadSampleData();
+    await settle(50);
+
+    assert.deepEqual(viewer.data.map(record => record.interval_start).sort(), takeoutStarts, 'data should still hold the Takeout intervals');
+    assert.deepEqual(host(viewer.presenceEvents), presenceBefore, 'presenceEvents should survive the invalid sample response');
+    assert.deepEqual(host(viewer.currentTraits), traitsBefore, 'currentTraits should survive the invalid sample response');
+    assert.equal(viewer.data.length, takeoutStarts.length, 'record count should be unchanged');
+    assert.equal(viewer.isProcessing, false, 'invalid sample response should leave isProcessing false');
 });
 
 /* ------------------------------------------------------------------ */
