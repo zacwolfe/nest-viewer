@@ -1318,10 +1318,16 @@ class NestDataViewer {
         }
     }
 
+    hasSessionMetadata() {
+        return (Array.isArray(this.presenceEvents) && this.presenceEvents.length > 0)
+            || (this.currentTraits && typeof this.currentTraits === 'object' && Object.keys(this.currentTraits).length > 0);
+    }
+
     async persistCurrentData() {
         // The restore lifecycle clears `restoringFromStorage` explicitly, so this
-        // guard only ever skips genuinely empty/pending-restore writes.
-        if (!this.data.length || this.restoringFromStorage) {
+        // guard only ever skips genuinely empty/pending-restore writes. A session
+        // with metadata only (no HVAC records) must still be persisted.
+        if (this.restoringFromStorage || (this.data.length === 0 && !this.hasSessionMetadata())) {
             this.updateClearSavedDataButton();
             return;
         }
@@ -1456,7 +1462,10 @@ class NestDataViewer {
                 }
             }
 
-            if (!state || !Array.isArray(state.data) || !state.data.length) {
+            const hasRestoredMetadata = (Array.isArray(state && state.presenceEvents) && state.presenceEvents.length > 0)
+                || (state && state.currentTraits && typeof state.currentTraits === 'object' && Object.keys(state.currentTraits).length > 0);
+
+            if (!state || !Array.isArray(state.data) || (state.data.length === 0 && !hasRestoredMetadata)) {
                 throw new Error('Saved data is empty.');
             }
 
@@ -1483,11 +1492,19 @@ class NestDataViewer {
             this.updateAIActionState();
             this.updateClearSavedDataButton();
 
-            // The restore is complete: clear the restore flag before starting the
-            // chart pipeline so the fallback's persistCurrentData() writes the
-            // restored payload instead of being swallowed.
-            this.restoringFromStorage = false;
-            this.startChartPipeline();
+            if (this.data.length > 0) {
+                // The restore is complete: clear the restore flag before starting the
+                // chart pipeline so the fallback's persistCurrentData() writes the
+                // restored payload instead of being swallowed.
+                this.restoringFromStorage = false;
+                this.startChartPipeline();
+            } else {
+                // Metadata-only session: finish the restore without starting the
+                // chart pipeline (there are no HVAC records to chart).
+                this.restoringFromStorage = false;
+                this.showLoading(false);
+                this.isProcessing = false;
+            }
         } catch (error) {
             console.warn('Failed to restore saved data:', error);
             this.restoringFromStorage = false;
