@@ -156,6 +156,295 @@
     return merged;
   };
 
+  // Derive setpoint-change events from parsed HVAC records.
+  // Each record may carry `timestamp` (Date/number/string) or `interval_start`,
+  // plus heating_target/cooling_target/indoor_temp and optional away/schedule
+  // fields. Returns events { timestamp, field, from, to, delta, source,
+  // presenceAtEvent, indoorTemp } sorted by timestamp. Never throws.
+  utils.deriveSetpointEvents = function (records, options) {
+    if (!Array.isArray(records)) return [];
+    options = options || {};
+    var minDelta = typeof options.minDelta === 'number' && isFinite(options.minDelta)
+      ? options.minDelta
+      : 0;
+
+    function toMs(value) {
+      if (value instanceof Date) {
+        var t = value.getTime();
+        return isNaN(t) ? null : t;
+      }
+      if (typeof value === 'number') {
+        return isFinite(value) ? value : null;
+      }
+      if (typeof value === 'string' && value) {
+        var parsed = Date.parse(value);
+        return isNaN(parsed) ? null : parsed;
+      }
+      return null;
+    }
+
+    function num(value) {
+      return typeof value === 'number' && isFinite(value) ? value : null;
+    }
+
+    function presenceAt(rec) {
+      var manual = num(rec.manual_away_time);
+      var auto = num(rec.auto_away_time);
+      if (manual !== null && manual !== 0) return 'manual-away';
+      if (auto !== null && auto !== 0) return 'auto-away';
+      return 'home';
+    }
+
+    function awayActive(rec) {
+      var manual = num(rec.manual_away_time);
+      var auto = num(rec.auto_away_time);
+      return (manual !== null && manual !== 0) || (auto !== null && auto !== 0);
+    }
+
+    // Normalize records to { ms, rec }, dropping malformed entries.
+    var normalized = [];
+    for (var i = 0; i < records.length; i++) {
+      var rec = records[i];
+      if (!rec || typeof rec !== 'object') continue;
+      var ms = toMs(rec.timestamp);
+      if (ms === null) ms = toMs(rec.interval_start);
+      if (ms === null) continue;
+      normalized.push({ ms: ms, rec: rec });
+    }
+    normalized.sort(function (a, b) { return a.ms - b.ms; });
+
+    function classify(field, prev, next, rec) {
+      // null <-> number transitions are mode changes (heat-only operation
+      // must not emit spurious numeric events for a null cooling target).
+      if ((prev === null) !== (next === null)) return 'mode';
+      // Away counters take precedence over schedule comparison.
+      if (awayActive(rec)) return 'away';
+      var sched = field === 'heating'
+        ? num(rec.sched_heating_target)
+        : num(rec.sched_cooling_target);
+      if (sched !== null && next === sched) return 'scheduled';
+      return 'manual';
+    }
+
+    var events = [];
+    var prevHeating = null;
+    var prevCooling = null;
+
+    for (i = 0; i < normalized.length; i++) {
+      var rec2 = normalized[i].rec;
+      var ms = normalized[i].ms;
+
+      var fields = [
+        { field: 'heating', value: num(rec2.heating_target), prev: prevHeating },
+        { field: 'cooling', value: num(rec2.cooling_target), prev: prevCooling }
+      ];
+
+      for (var f = 0; f < fields.length; f++) {
+        var entry = fields[f];
+        var prev = entry.prev;
+        var next = entry.value;
+
+        // null->null or equal numeric values emit nothing.
+        if (prev === next) continue;
+        if (prev === null && next === null) continue;
+
+        var delta = (prev === null || next === null) ? null : next - prev;
+        var source = classify(entry.field, prev, next, rec2);
+        if (source !== 'mode' && delta !== null && Math.abs(delta) < minDelta) {
+          source = 'gradual';
+        }
+
+        events.push({
+          timestamp: new Date(ms).toISOString(),
+          field: entry.field,
+          from: prev,
+          to: next,
+          delta: delta,
+          source: source,
+          presenceAtEvent: presenceAt(rec2),
+          indoorTemp: num(rec2.indoor_temp)
+        });
+      }
+
+      prevHeating = fields[0].value;
+      prevCooling = fields[1].value;
+    }
+
+    events.sort(function (a, b) {
+      return Date.parse(a.timestamp) - Date.parse(b.timestamp);
+    });
+    return events;
+  };
+
+  // Serialize app state into a v2 persisted payload:
+  // { version, savedAt, recordCount, data, presenceEvents, currentTraits }.
+  // Records become JSON-safe (Date timestamps -> ISO strings); everything
+  // else is kept verbatim. Pure: no DOM/localStorage access.
+  utils.serializePersistedState = function (state) {
+    state = state || {};
+
+    var records = Array.isArray(state.data)
+      ? state.data
+      : (Array.isArray(state.hvacRecords) ? state.hvacRecords : []);
+
+    var data = records.map(function (record) {
+      if (!record || typeof record !== 'object') return record;
+      var out = {};
+      var keys = Object.keys(record);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        var value = record[key];
+        if (key === 'timestamp' && value instanceof Date) {
+          out[key] = value.toISOString();
+        } else {
+          out[key] = value;
+        }
+      }
+      return out;
+    });
+
+    var presenceEvents = Array.isArray(state.presenceEvents)
+      ? state.presenceEvents.slice()
+      : [];
+    presenceEvents.sort(function (a, b) {
+      var at = a && a.timestampMs;
+      var bt = b && b.timestampMs;
+      if (typeof at !== 'number' || isNaN(at)) return 1;
+      if (typeof bt !== 'number' || isNaN(bt)) return -1;
+      return at - bt;
+    });
+
+    var currentTraits = (state.currentTraits && typeof state.currentTraits === 'object')
+      ? state.currentTraits
+      : {};
+
+    var savedAt = state.savedAt;
+    if (savedAt instanceof Date) {
+      savedAt = savedAt.toISOString();
+    } else if (typeof savedAt !== 'string' || !savedAt) {
+      savedAt = new Date().toISOString();
+    }
+
+    return {
+      version: 2,
+      savedAt: savedAt,
+      recordCount: data.length,
+      data: data,
+      presenceEvents: presenceEvents,
+      currentTraits: currentTraits
+    };
+  };
+
+  // Deserialize a persisted payload (JSON string or parsed object) into a
+  // normalized state { version, data, presenceEvents, currentTraits, migrated }.
+  // Handles v2 payloads (with or without presenceEvents/currentTraits),
+  // v2 payloads whose `data` is a JSON string, and legacy v1
+  // { version: 1, text: '<jsonl>' } payloads. Returns null for
+  // unsupported/unparseable input; never throws.
+  utils.deserializePersistedState = function (raw) {
+    if (raw === null || raw === undefined) return null;
+
+    var payload = raw;
+    if (typeof raw === 'string') {
+      var trimmed = raw.trim();
+      if (!trimmed) return null;
+      try {
+        payload = JSON.parse(trimmed);
+      } catch (e) {
+        return null;
+      }
+    }
+    if (!payload || typeof payload !== 'object') return null;
+
+    function reviveRecords(records) {
+      if (!Array.isArray(records)) return null;
+      var out = [];
+      for (var i = 0; i < records.length; i++) {
+        var record = records[i];
+        if (!record || typeof record !== 'object') continue;
+        var ts = record.timestamp;
+        if (ts instanceof Date) {
+          // keep as-is
+        } else if (typeof ts === 'string' || typeof ts === 'number') {
+          var d = new Date(ts);
+          if (isNaN(d.getTime())) continue;
+          record = Object.assign({}, record, { timestamp: d });
+        } else if (record.interval_start) {
+          var d2 = new Date(record.interval_start);
+          if (isNaN(d2.getTime())) continue;
+          record = Object.assign({}, record, { timestamp: d2 });
+        } else {
+          continue;
+        }
+        out.push(record);
+      }
+      return out;
+    }
+
+    // Legacy v1: { version: 1, text: '<jsonl>' }
+    if (payload.version === 1) {
+      if (typeof payload.text !== 'string' || !payload.text.trim()) return null;
+      var lines = payload.text.trim().split(/\r?\n/);
+      var records = [];
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line) continue;
+        var record = utils.decodeJsonLine(line);
+        if (!record || typeof record !== 'object') continue;
+        // Same validation as app.js parseJSONL(): interval_start present and
+        // indoor_temp non-null.
+        if (!record.interval_start) continue;
+        if (record.indoor_temp === undefined || record.indoor_temp === null) continue;
+        var d = new Date(record.interval_start);
+        if (isNaN(d.getTime())) continue;
+        record.timestamp = d;
+        records.push(record);
+      }
+      return {
+        version: 1,
+        data: records,
+        presenceEvents: [],
+        currentTraits: {},
+        migrated: true
+      };
+    }
+
+    // v2 payloads (default path).
+    if (payload.version !== 2) return null;
+
+    var data = payload.data;
+    if (typeof data === 'string') {
+      var parsedData = null;
+      try {
+        parsedData = JSON.parse(data);
+      } catch (e) {
+        parsedData = null;
+      }
+      data = parsedData;
+    }
+    if (!Array.isArray(data)) return null;
+
+    var revived = reviveRecords(data);
+    if (revived === null) return null;
+
+    var presenceEvents = Array.isArray(payload.presenceEvents)
+      ? payload.presenceEvents
+      : [];
+    var currentTraits = (payload.currentTraits && typeof payload.currentTraits === 'object')
+      ? payload.currentTraits
+      : {};
+    var migrated = !Array.isArray(payload.presenceEvents) ||
+      !payload.currentTraits || typeof payload.currentTraits !== 'object';
+
+    return {
+      version: 2,
+      data: revived,
+      presenceEvents: presenceEvents,
+      currentTraits: currentTraits,
+      migrated: migrated
+    };
+  };
+
   if (typeof globalThis !== 'undefined') {
     globalThis.PresenceUtils = utils;
   }
