@@ -2816,7 +2816,14 @@ class NestDataViewer {
             const tbody = document.getElementById('presenceEventTableBody');
             if (!tbody) return;
 
-            tbody.innerHTML = '';
+            // Clear previous rows. replaceChildren() (with no arguments) is
+            // the DOM-standard clear and is what the headless test stub
+            // supports; innerHTML stays as the fallback for exotic stubs.
+            if (typeof tbody.replaceChildren === 'function') {
+                tbody.replaceChildren();
+            } else {
+                tbody.innerHTML = '';
+            }
 
             this.renderedPresenceEventTable.forEach((row) => {
                 const tr = document.createElement('tr');

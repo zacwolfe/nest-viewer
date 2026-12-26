@@ -968,3 +968,93 @@ test('resetAllChartsZoom also hides out-of-window presence events', async () => 
     assert.equal(points.length, viewer.data.length,
         'a zoom reset should restore all records to the chart data');
 });
+
+/* ------------------------------------------------------------------ */
+/* 8) #presenceEventSection visibility + rendered tbody rows           */
+/* ------------------------------------------------------------------ */
+
+test('presence event table section is shown and populated after preparation and after a range change', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    const section = ctx.document.getElementById('presenceEventSection');
+    const tbody = ctx.document.getElementById('presenceEventTableBody');
+
+    // --- After preparation: section visible, one tbody row per event. ---
+    assert.equal(section.style.display, 'block',
+        'the presence event section should be revealed once rows are rendered');
+    assert.ok(Array.isArray(viewer.renderedPresenceEventTable),
+        'renderedPresenceEventTable should be an array after preparation');
+    assert.ok(viewer.renderedPresenceEventTable.length >= 1,
+        'the seeded presence log should render at least one row');
+    assert.equal(tbody.children.length, viewer.renderedPresenceEventTable.length,
+        'tbody should hold exactly one row per rendered presence event');
+    assert.equal(tbody.children.length, viewer.renderedChartExtras.presenceEvents.length,
+        'tbody row count should match the delivered presence events');
+
+    // Row structure: [time cell, state/reason cell].
+    const firstRow = tbody.children[0];
+    assert.equal(firstRow.children.length, 2, 'each row should carry a time cell and a state cell');
+    const firstEvent = viewer.renderedChartExtras.presenceEvents[0];
+    const expectedTime = typeof firstEvent.timestampMs === 'number'
+        ? new Date(firstEvent.timestampMs).toLocaleString()
+        : String(firstEvent.timestamp);
+    assert.equal(firstRow.children[0].textContent, expectedTime,
+        'the first cell should carry the event time text');
+    assert.ok(firstRow.children[1].textContent.includes(String(firstEvent.structureMode)),
+        `the state cell should carry the event structureMode (${firstEvent.structureMode})`);
+    if (firstEvent.changeReason) {
+        assert.ok(firstRow.children[1].textContent.includes(String(firstEvent.changeReason)),
+            'the state cell should carry the event changeReason');
+    }
+
+    // --- Narrow the window: the table re-renders to the restricted set. ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    const inRange = viewer.renderedChartExtras.presenceEvents;
+    assert.equal(inRange.length, 1, 'the middle window should keep exactly one presence event');
+    assert.equal(tbody.children.length, viewer.renderedPresenceEventTable.length,
+        'tbody should be re-rendered to the restricted row set');
+    assert.equal(tbody.children.length, inRange.length,
+        'tbody rows should equal the in-range presence events');
+    assert.equal(section.style.display, 'block',
+        'the section stays visible while rows remain');
+    const narrowedRow = tbody.children[0];
+    assert.equal(narrowedRow.children.length, 2);
+    assert.ok(narrowedRow.children[1].textContent.includes(String(inRange[0].structureMode)),
+        'the re-rendered row should describe the in-range event');
+
+    // --- A window with no presence events hides the section and empties tbody. ---
+    // Window holding HVAC records (00:00) but no presence event (first is 06:00).
+    ctx.document.getElementById('startDate').value = '2025-01-01T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-01T05:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.equal(viewer.renderedChartExtras.presenceEvents.length, 0,
+        'this window should contain no presence events');
+    assert.equal(tbody.children.length, 0, 'tbody should be emptied when no events are in range');
+    assert.equal(tbody.children.length, viewer.renderedPresenceEventTable.length);
+    assert.equal(section.style.display, 'none',
+        'the section should hide when the active range yields no presence events');
+});
+
+test('showSections() reveals the presence event section once rows are rendered', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    const section = ctx.document.getElementById('presenceEventSection');
+    assert.ok(viewer.renderedPresenceEventTable.length > 0,
+        'preparation should have rendered presence event rows');
+
+    viewer.showSections();
+    assert.equal(section.style.display, 'block',
+        'showSections() should reveal the presence event section when rows exist');
+
+    // No rows rendered => the section hides again.
+    viewer.renderedPresenceEventTable = [];
+    viewer.renderPresenceEventTable({ setpointEvents: [], presenceSpans: [], presenceEvents: [] });
+    assert.equal(viewer.renderedPresenceEventTable.length, 0);
+    assert.equal(section.style.display, 'none',
+        'the section should hide again once no rows are rendered');
+});
