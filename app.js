@@ -1020,7 +1020,7 @@ class NestDataViewer {
                 if (this.mergeOnNextParse && !this.restoringFromStorage && this.data.length > 0) {
                     this.data = this.mergeWithExistingData(data);
                 } else {
-                    this.data = this.sortDataByTimestamp(data);
+                    this.data = this.dedupeHvacRecords(data);
                 }
                 this.applyPendingTakeoutMetadata();
                 this.filteredData = [...this.data];
@@ -1691,9 +1691,10 @@ class NestDataViewer {
                         data: { text: uploadInput.text }
                     });
                 } else {
-                    // Fallback for browsers without Worker support
-                    this.data = this.parseJSONL(uploadInput.text);
-                    this.data = this.mergeOnNextParse ? this.mergeWithExistingData(this.data) : this.sortDataByTimestamp(this.data);
+                    // Fallback for browsers without Worker support. Parse into a
+                    // local first so merge mode still sees the previous dataset.
+                    const incoming = this.parseJSONL(uploadInput.text);
+                    this.data = this.mergeOnNextParse ? this.mergeWithExistingData(incoming) : this.dedupeHvacRecords(incoming);
                     this.applyPendingTakeoutMetadata();
                     this.prepareChartDataFallback();
                 }
@@ -1923,14 +1924,23 @@ class NestDataViewer {
     }
 
     mergeWithExistingData(incomingData) {
-        const deduped = new Map();
-        const addRecord = (record) => {
-            const key = this.getRecordDedupeKey(record);
-            deduped.set(key, record);
-        };
+        return this.dedupeHvacRecords([...this.data, ...(incomingData || [])]);
+    }
 
-        this.data.forEach(addRecord);
-        incomingData.forEach(addRecord);
+    /**
+     * Dedupe HVAC records by `getRecordDedupeKey()` (interval_start, falling
+     * back to timestamp), keeping the first-seen record on conflict, then sort
+     * ascending by timestamp. Used by both merge and replace paths so charts,
+     * persistence, and restore all agree on one record per interval.
+     */
+    dedupeHvacRecords(records) {
+        const deduped = new Map();
+        (records || []).forEach((record) => {
+            const key = this.getRecordDedupeKey(record);
+            if (!deduped.has(key)) {
+                deduped.set(key, record);
+            }
+        });
         return this.sortDataByTimestamp(Array.from(deduped.values()));
     }
 
