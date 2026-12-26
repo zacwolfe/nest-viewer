@@ -1717,8 +1717,8 @@ class NestDataViewer {
 
         try {
             const uploadInput = await this.prepareUploadInput(files, source);
-            const hasExistingData = this.data.length > 0;
-            this.mergeOnNextParse = this.uploadMode === 'merge' && hasExistingData;
+            const hasExistingSession = this.data.length > 0 || this.hasSessionMetadata();
+            this.mergeOnNextParse = this.uploadMode === 'merge' && hasExistingSession;
             this.uploadWarnings = uploadInput.warnings || [];
             this.pendingPresenceEvents = uploadInput.presenceEvents || [];
             this.pendingTraits = uploadInput.traits || {};
