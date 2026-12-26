@@ -578,10 +578,13 @@ test('applyDateFilterFromChart() and onChartInteraction() restrict extras to the
     assert.equal(viewer.activeDateRange.endMs, endMs);
 });
 
-test('resetDateFilter() and resetAllChartsZoom() restore full extras as copies and clear the range', async () => {
+test('resetDateFilter() and resetAllChartsZoom() restore the record-window extras view as copies and clear the range', async () => {
     const { ctx, viewer } = await makeRangeViewer();
 
     const fullExtras = viewer.chartExtras;
+    const { startMs: windowStartMs, endMs: windowEndMs } = viewer.getRecordWindowMs(viewer.data);
+    assert.ok(typeof windowStartMs === 'number' && typeof windowEndMs === 'number',
+        'the record window should be finite for this dataset');
 
     // Narrow first so there is something to reset.
     ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
@@ -592,20 +595,37 @@ test('resetDateFilter() and resetAllChartsZoom() restore full extras as copies a
     viewer.resetDateFilter();
     assert.equal(viewer.activeDateRange, null, 'resetDateFilter clears the active range');
     const restored = viewer.filteredChartExtras;
-    assert.equal(restored.presenceSpans.length, fullExtras.presenceSpans.length);
+    // The reset view is clipped to the HVAC record window: it never exceeds
+    // the full bundle, and every span lies inside [firstRecordMs, lastRecordMs].
+    assert.ok(restored.presenceSpans.length > 0,
+        'the reset view keeps the spans overlapping the record window');
+    assert.ok(restored.presenceSpans.length <= fullExtras.presenceSpans.length,
+        'the reset view never carries more spans than the full bundle');
+    for (const span of restored.presenceSpans) {
+        assert.ok(span.startMs >= windowStartMs && span.endMs <= windowEndMs,
+            `reset span ${new Date(span.startMs).toISOString()}..${new Date(span.endMs).toISOString()} escaped the record window`);
+    }
     assert.equal(restored.setpointEvents.length, fullExtras.setpointEvents.length);
     assert.equal(restored.presenceEvents.length, fullExtras.presenceEvents.length);
     // Copies, not aliases: mutating the restored arrays cannot touch the full bundle.
     assert.notEqual(restored.presenceSpans, fullExtras.presenceSpans);
     assert.notEqual(restored.setpointEvents, fullExtras.setpointEvents);
     assert.notEqual(restored.presenceEvents, fullExtras.presenceEvents);
+    const restoredSpanCount = restored.presenceSpans.length;
+    const fullSpanCount = fullExtras.presenceSpans.length;
     restored.presenceSpans.push({ state: 'mutated' });
-    assert.equal(fullExtras.presenceSpans.length, viewer.chartExtras.presenceSpans.length);
-    assert.equal(restored.presenceSpans.length, fullExtras.presenceSpans.length + 1);
+    assert.equal(fullExtras.presenceSpans.length, fullSpanCount,
+        'mutating the reset view cannot touch the full bundle spans');
+    assert.equal(viewer.chartExtras.presenceSpans.length, fullSpanCount,
+        'the full bundle on the viewer is unchanged by the mutation');
+    assert.equal(restored.presenceSpans.length, restoredSpanCount + 1);
     assert.equal(restored.currentTraits, fullExtras.currentTraits);
-    // With no active range the consumer getter serves the full bundle again.
-    assert.equal(viewer.getFilteredChartExtras(), viewer.chartExtras);
-    assert.equal(viewer.getFilteredChartExtras().presenceSpans.length, fullExtras.presenceSpans.length);
+    // With no active range the consumer getter serves the record-window view
+    // (never the raw full bundle), and all records are visible again.
+    assert.equal(viewer.getFilteredChartExtras(), viewer.filteredChartExtras);
+    assert.notEqual(viewer.getFilteredChartExtras(), viewer.chartExtras);
+    assert.equal(viewer.getFilteredTimeSeriesData().length, viewer.data.length,
+        'reset should restore all records to the chart data');
 
     // Narrow again, then reset through resetAllChartsZoom().
     ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
@@ -614,12 +634,18 @@ test('resetDateFilter() and resetAllChartsZoom() restore full extras as copies a
     viewer.resetAllChartsZoom();
     assert.equal(viewer.activeDateRange, null, 'resetAllChartsZoom clears the active range');
     const zoomRestored = viewer.filteredChartExtras;
-    assert.equal(zoomRestored.presenceSpans.length, fullExtras.presenceSpans.length);
+    assert.ok(zoomRestored.presenceSpans.length > 0 && zoomRestored.presenceSpans.length <= fullExtras.presenceSpans.length);
+    for (const span of zoomRestored.presenceSpans) {
+        assert.ok(span.startMs >= windowStartMs && span.endMs <= windowEndMs,
+            'zoom-reset spans stay clipped to the record window');
+    }
     assert.equal(zoomRestored.setpointEvents.length, fullExtras.setpointEvents.length);
     assert.equal(zoomRestored.presenceEvents.length, fullExtras.presenceEvents.length);
     assert.notEqual(zoomRestored.presenceSpans, fullExtras.presenceSpans);
     assert.notEqual(zoomRestored.setpointEvents, fullExtras.setpointEvents);
     assert.notEqual(zoomRestored.presenceEvents, fullExtras.presenceEvents);
+    assert.equal(viewer.getFilteredTimeSeriesData().length, viewer.data.length,
+        'a zoom reset should restore all records to the chart data');
 });
 
 test('filterDerivedExtras() treats open/NaN bounds as unfiltered and degrades safely without chartExtras', async () => {
@@ -662,4 +688,283 @@ test('filterDerivedExtras() treats open/NaN bounds as unfiltered and degrades sa
     assert.equal(degradedOpen.presenceSpans.length, 0);
     assert.equal(degradedOpen.setpointEvents.length, 0);
     assert.equal(degradedOpen.presenceEvents.length, 0);
+});
+
+/* ------------------------------------------------------------------ */
+/* 7) Consumer delivery: renderedChartExtras / renderedPresenceEventTable */
+/*    stay in sync with the filtered bundle across range changes, and   */
+/*    reset hides presence events outside the HVAC record window.       */
+/* ------------------------------------------------------------------ */
+
+/** Stub chart for exercising the derived-extras plugin draw hooks. */
+function makeStubDrawChart() {
+    return {
+        ctx: {},
+        chartArea: { left: 0, right: 100, top: 0, bottom: 100 },
+        scales: { x: { getPixelForValue: (v) => v } },
+    };
+}
+
+test('shading, markers and event table consume the filtered extras before and after a range change', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    // --- Initial delivery: rendered snapshot mirrors the full bundle. ---
+    assert.ok(viewer.renderedChartExtras && typeof viewer.renderedChartExtras === 'object',
+        'renderedChartExtras should be populated after chart preparation');
+    const fullFiltered = viewer.getFilteredChartExtras();
+    assert.deepEqual(viewer.renderedChartExtras.presenceSpans, fullFiltered.presenceSpans,
+        'rendered presenceSpans should deep-equal the filtered bundle spans');
+    assert.deepEqual(viewer.renderedChartExtras.setpointEvents, viewer.chartExtras.setpointEvents,
+        'rendered setpointEvents should deep-equal the full setpoint events');
+    assert.ok(Array.isArray(viewer.renderedPresenceEventTable),
+        'renderedPresenceEventTable should be an array');
+    assert.equal(viewer.renderedPresenceEventTable.length, viewer.renderedChartExtras.presenceEvents.length,
+        'event table rows should match the delivered presence events one-for-one');
+    const firstRow = viewer.renderedPresenceEventTable[0];
+    assert.ok('timestamp' in firstRow, 'event table rows should carry a timestamp field');
+    assert.ok('structureMode' in firstRow, 'event table rows should carry a structureMode field');
+    assert.equal(firstRow.timestampMs, Date.parse('2025-01-01T06:00:00Z'));
+    assert.equal(firstRow.structureMode, 'away');
+
+    const beforeSpans = viewer.renderedChartExtras.presenceSpans.length;
+    const beforeSetpoints = viewer.renderedChartExtras.setpointEvents.length;
+    const beforePresence = viewer.renderedChartExtras.presenceEvents.length;
+    assert.ok(beforeSpans > 0 && beforeSetpoints > 0 && beforePresence > 0,
+        'the full delivery should carry spans, setpoint events and presence events');
+
+    // --- Narrow via applyDateFilter(): delivery must be restricted. ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    assert.notEqual(viewer.renderedChartExtras.presenceSpans.length, beforeSpans,
+        'rendered spans should change after the range change');
+    assert.ok(viewer.renderedChartExtras.presenceSpans.length < beforeSpans,
+        'delivered span count should shrink after narrowing');
+    assert.ok(viewer.renderedChartExtras.setpointEvents.length < beforeSetpoints,
+        'delivered setpoint event count should shrink after narrowing');
+    assert.ok(viewer.renderedChartExtras.presenceEvents.length < beforePresence,
+        'delivered presence event count should shrink after narrowing');
+    assertExtrasRestrictedToWindow(viewer.renderedChartExtras, MS_0102, MS_0103);
+    assert.deepEqual(viewer.renderedChartExtras.presenceSpans,
+        viewer.getFilteredChartExtras().presenceSpans,
+        'rendered spans should match the filtered bundle after applyDateFilter');
+    assert.deepEqual(viewer.renderedChartExtras.setpointEvents,
+        viewer.getFilteredChartExtras().setpointEvents,
+        'rendered setpoint events should match the filtered bundle after applyDateFilter');
+    assert.deepEqual(viewer.renderedChartExtras.presenceEvents,
+        viewer.getFilteredChartExtras().presenceEvents,
+        'rendered presence events should match the filtered bundle after applyDateFilter');
+    assert.equal(viewer.renderedPresenceEventTable.length,
+        viewer.renderedChartExtras.presenceEvents.length,
+        'event table should track the restricted delivery');
+
+    // --- Zoom via applyDateFilterFromChart(): synchronous restriction. ---
+    const zoomStart = new Date(Date.parse('2025-01-02T03:00:00Z'));
+    const zoomEnd = new Date(Date.parse('2025-01-02T15:00:00Z'));
+    const zoomStartMs = zoomStart.getTime();
+    const zoomEndMs = zoomEnd.getTime();
+    viewer.applyDateFilterFromChart(zoomStart, zoomEnd);
+
+    assert.equal(viewer.activeDateRange.startMs, zoomStartMs);
+    assert.equal(viewer.activeDateRange.endMs, zoomEndMs);
+    assertExtrasRestrictedToWindow(viewer.renderedChartExtras, zoomStartMs, zoomEndMs);
+    assert.deepEqual(viewer.renderedChartExtras.presenceSpans,
+        viewer.getFilteredChartExtras().presenceSpans,
+        'rendered spans should match the filtered bundle after applyDateFilterFromChart');
+    assert.equal(viewer.renderedPresenceEventTable.length,
+        viewer.renderedChartExtras.presenceEvents.length,
+        'event table should track the zoom delivery');
+
+    // --- onChartInteraction(): synchronous delivery already restricted. ---
+    viewer.onChartInteraction({ scales: { x: { min: zoomStartMs, max: zoomEndMs } } });
+
+    assert.equal(viewer.activeDateRange.startMs, zoomStartMs);
+    assert.equal(viewer.activeDateRange.endMs, zoomEndMs);
+    assertExtrasRestrictedToWindow(viewer.renderedChartExtras, zoomStartMs, zoomEndMs);
+    assert.deepEqual(viewer.renderedChartExtras.presenceSpans,
+        viewer.getFilteredChartExtras().presenceSpans,
+        'rendered spans should match the filtered bundle after onChartInteraction');
+    assert.equal(viewer.renderedPresenceEventTable.length,
+        viewer.renderedChartExtras.presenceEvents.length,
+        'event table should track the interaction delivery');
+
+    // Let the debounced applyDateFilterFromChart from onChartInteraction run
+    // so it cannot clobber the assertions above with a stale window.
+    await sleep(150);
+    assertExtrasRestrictedToWindow(viewer.renderedChartExtras, zoomStartMs, zoomEndMs);
+
+    // --- Plugin draw hooks: ids and non-throwing against a stub chart. ---
+    const plugins = viewer.getDerivedExtrasPlugins();
+    assert.ok(Array.isArray(plugins), 'getDerivedExtrasPlugins should return an array');
+    // Compare element-wise: the plugins array comes from the VM realm, so a
+    // deepStrictEqual against a test-realm literal would compare prototypes.
+    assert.equal(plugins.length, 2);
+    assert.equal(plugins[0] && plugins[0].id, 'presenceShading',
+        'the first plugin should be the presence shading plugin');
+    assert.equal(plugins[1] && plugins[1].id, 'setpointMarkers',
+        'the second plugin should be the setpoint markers plugin');
+    const stubChart = makeStubDrawChart();
+    for (const plugin of plugins) {
+        assert.ok(plugin && typeof plugin === 'object', 'each plugin should be an object');
+        if (typeof plugin.beforeDraw === 'function') {
+            assert.doesNotThrow(() => plugin.beforeDraw(stubChart),
+                `plugin ${plugin.id} beforeDraw should not throw against a stub chart`);
+        }
+        if (typeof plugin.afterDatasetsDraw === 'function') {
+            assert.doesNotThrow(() => plugin.afterDatasetsDraw(stubChart),
+                `plugin ${plugin.id} afterDatasetsDraw should not throw against a stub chart`);
+        }
+    }
+    // The shading plugin specifically owns beforeDraw, the markers afterDatasetsDraw.
+    const [shading, markers] = plugins;
+    assert.equal(typeof shading.beforeDraw, 'function');
+    assert.equal(typeof markers.afterDatasetsDraw, 'function');
+});
+
+test('reset restores the HVAC window and hides out-of-window presence events', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    // HVAC record window: 2025-01-01T00:00Z .. 2025-01-03T18:00Z.
+    const firstRecordMs = Date.parse('2025-01-01T00:00:00Z');
+    const lastRecordMs = Date.parse('2025-01-03T18:00:00Z');
+
+    // Seed a presence log straddling the record window: BEFORE the first
+    // record, INSIDE the window, and AFTER the last record.
+    const beforeEvent = { timestampMs: Date.parse('2024-12-31T12:00:00Z'), structureMode: 'home' };
+    const insideEvent = { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away' };
+    const afterEvent = { timestampMs: Date.parse('2025-01-04T12:00:00Z'), structureMode: 'home' };
+    viewer.presenceEvents = [beforeEvent, insideEvent, afterEvent];
+
+    viewer.prepareChartDataFallback();
+    await settle();
+
+    // The full bundle keeps the exact seeded log, verbatim and unmutated.
+    assert.equal(viewer.chartExtras.presenceEvents.length, 3,
+        'chartExtras should carry the full seeded presence log');
+    assert.equal(viewer.chartExtras.presenceEvents, viewer.presenceEvents,
+        'chartExtras.presenceEvents should be echoed verbatim');
+    const fullLogLength = viewer.chartExtras.presenceEvents.length;
+    const fullLog = viewer.chartExtras.presenceEvents;
+
+    // Apply a narrow date filter, then reset.
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+    assert.ok(viewer.activeDateRange, 'the narrow filter should be active before reset');
+
+    viewer.resetDateFilter();
+
+    // Range cleared; the full log is untouched.
+    assert.equal(viewer.activeDateRange, null, 'resetDateFilter clears the active range');
+    assert.equal(viewer.chartExtras.presenceEvents.length, fullLogLength,
+        'chartExtras.presenceEvents must keep the exact full log length');
+    assert.equal(viewer.chartExtras.presenceEvents, fullLog,
+        'chartExtras.presenceEvents must not be mutated or replaced by the reset');
+    const fullLogMs = viewer.chartExtras.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(fullLogMs.includes(beforeEvent.timestampMs), 'the full log keeps the pre-window event');
+    assert.ok(fullLogMs.includes(afterEvent.timestampMs), 'the full log keeps the post-window event');
+
+    // The consumer view is clipped to the HVAC record window.
+    const filtered = viewer.getFilteredChartExtras();
+    const filteredMs = filtered.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(!filteredMs.includes(beforeEvent.timestampMs),
+        'the presence event before the first HVAC record must be hidden after reset');
+    assert.ok(!filteredMs.includes(afterEvent.timestampMs),
+        'the presence event after the last HVAC record must be hidden after reset');
+    assert.ok(filteredMs.includes(insideEvent.timestampMs),
+        'the in-window presence event should survive the reset');
+    for (const event of filtered.presenceEvents) {
+        const ms = typeof event.timestampMs === 'number' ? event.timestampMs : Date.parse(event.timestamp);
+        assert.ok(ms >= firstRecordMs && ms <= lastRecordMs,
+            `filtered presence event at ${new Date(ms).toISOString()} escaped the record window`);
+    }
+
+    // Every delivered span lies inside the record window.
+    for (const span of viewer.renderedChartExtras.presenceSpans) {
+        assert.ok(span.startMs >= firstRecordMs,
+            `delivered span start ${new Date(span.startMs).toISOString()} precedes the first record`);
+        assert.ok(span.endMs <= lastRecordMs,
+            `delivered span end ${new Date(span.endMs).toISOString()} follows the last record`);
+    }
+
+    // No aliasing between the filtered view and the full bundle.
+    assert.notEqual(viewer.filteredChartExtras.presenceEvents, viewer.chartExtras.presenceEvents,
+        'filteredChartExtras.presenceEvents must be a distinct array from chartExtras.presenceEvents');
+    assert.notEqual(viewer.filteredChartExtras.presenceSpans, viewer.chartExtras.presenceSpans,
+        'filteredChartExtras.presenceSpans must be a distinct array from chartExtras.presenceSpans');
+
+    // The rendered delivery matches the filtered bundle.
+    assert.deepEqual(viewer.renderedChartExtras.presenceEvents, filtered.presenceEvents,
+        'rendered presence events should match the filtered bundle after reset');
+    assert.equal(viewer.renderedPresenceEventTable.length, filtered.presenceEvents.length,
+        'the event table should only render in-window events after reset');
+
+    // All records are visible again.
+    const points = viewer.getFilteredTimeSeriesData();
+    assert.equal(points.length, viewer.data.length,
+        'reset should restore all records to the chart data');
+});
+
+test('resetAllChartsZoom also hides out-of-window presence events', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    const firstRecordMs = Date.parse('2025-01-01T00:00:00Z');
+    const lastRecordMs = Date.parse('2025-01-03T18:00:00Z');
+
+    // Same straddling presence log as the reset test.
+    const beforeEvent = { timestampMs: Date.parse('2024-12-31T12:00:00Z'), structureMode: 'home' };
+    const insideEvent = { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away' };
+    const afterEvent = { timestampMs: Date.parse('2025-01-04T12:00:00Z'), structureMode: 'home' };
+    viewer.presenceEvents = [beforeEvent, insideEvent, afterEvent];
+
+    viewer.prepareChartDataFallback();
+    await settle();
+
+    const fullLogLength = viewer.chartExtras.presenceEvents.length;
+    assert.equal(fullLogLength, 3);
+
+    // Zoom to a narrow window through the chart path.
+    const zoomStart = new Date(Date.parse('2025-01-02T03:00:00Z'));
+    const zoomEnd = new Date(Date.parse('2025-01-02T15:00:00Z'));
+    viewer.applyDateFilterFromChart(zoomStart, zoomEnd);
+    assert.ok(viewer.activeDateRange, 'the zoom should set an active range');
+
+    // Reset the zoom: the restricted view must survive, not the full log.
+    viewer.resetAllChartsZoom();
+
+    assert.equal(viewer.activeDateRange, null, 'resetAllChartsZoom clears the active range');
+    assert.equal(viewer.chartExtras.presenceEvents.length, fullLogLength,
+        'chartExtras keeps the exact full presence log');
+
+    const filtered = viewer.getFilteredChartExtras();
+    const filteredMs = filtered.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(!filteredMs.includes(beforeEvent.timestampMs),
+        'the pre-window presence event stays hidden after a zoom reset');
+    assert.ok(!filteredMs.includes(afterEvent.timestampMs),
+        'the post-window presence event stays hidden after a zoom reset');
+    assert.ok(filteredMs.includes(insideEvent.timestampMs),
+        'the in-window presence event survives the zoom reset');
+    for (const event of filtered.presenceEvents) {
+        const ms = typeof event.timestampMs === 'number' ? event.timestampMs : Date.parse(event.timestamp);
+        assert.ok(ms >= firstRecordMs && ms <= lastRecordMs,
+            `filtered presence event at ${new Date(ms).toISOString()} escaped the record window`);
+    }
+
+    for (const span of viewer.renderedChartExtras.presenceSpans) {
+        assert.ok(span.startMs >= firstRecordMs && span.endMs <= lastRecordMs,
+            'delivered spans stay clipped to the record window after a zoom reset');
+    }
+
+    assert.notEqual(viewer.filteredChartExtras.presenceEvents, viewer.chartExtras.presenceEvents,
+        'filteredChartExtras.presenceEvents must not alias chartExtras.presenceEvents after a zoom reset');
+    assert.deepEqual(viewer.renderedChartExtras.presenceEvents, filtered.presenceEvents,
+        'rendered presence events should match the filtered bundle after a zoom reset');
+    assert.equal(viewer.renderedPresenceEventTable.length, filtered.presenceEvents.length,
+        'the event table should only render in-window events after a zoom reset');
+
+    const points = viewer.getFilteredTimeSeriesData();
+    assert.equal(points.length, viewer.data.length,
+        'a zoom reset should restore all records to the chart data');
 });
