@@ -2565,11 +2565,17 @@ class NestDataViewer {
         this.createHumidityChart(dataToUse);
         this.createRuntimeChart(dataToUse);
         this.createCorrelationChart(dataToUse);
+
+        // Deliver the derived extras bundle to shading/markers/table.
+        this.deliverDerivedExtrasToConsumers();
     }
 
     createChartsProgressively() {
         this.destroyExistingCharts();
         const dataToUse = this.getFilteredTimeSeriesData();
+
+        // Synchronous first delivery so consumers have a bundle immediately.
+        this.deliverDerivedExtrasToConsumers();
         
         const charts = [
             { name: 'Temperature Chart', method: () => this.createTemperatureChart(dataToUse) },
@@ -2594,6 +2600,7 @@ class NestDataViewer {
                 }, 50);
             } else {
                 // All charts created
+                this.deliverDerivedExtrasToConsumers();
                 this.updateProgressStep('complete');
                 setTimeout(() => {
                     this.showLoading(false);
@@ -2644,6 +2651,176 @@ class NestDataViewer {
     // this instead of this.chartExtras directly.
     getFilteredChartExtras() {
         return this.activeChartExtras;
+    }
+
+    // Chart.js plugins that render the derived extras bundle (presence
+    // shading + setpoint markers). Built fresh from getFilteredChartExtras()
+    // so every chart construction and every re-delivery picks up the current
+    // filtered bundle. Defensive: stub charts in tests never throw.
+    getDerivedExtrasPlugins() {
+        const viewer = this;
+        const extras = this.getFilteredChartExtras();
+
+        const presenceShading = {
+            id: 'presenceShading',
+            beforeDraw: (chart) => {
+                try {
+                    if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
+                    const spans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
+                    if (!spans.length) return;
+
+                    const ctx = chart.ctx;
+                    const area = chart.chartArea;
+                    const xScale = chart.scales.x;
+                    const viewMin = xScale.min;
+                    const viewMax = xScale.max;
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+                    ctx.clip();
+                    ctx.fillStyle = 'rgba(102, 126, 234, 0.10)';
+
+                    spans.forEach((span) => {
+                        if (!span || typeof span !== 'object') return;
+                        const startMs = span.startMs;
+                        const endMs = span.endMs;
+                        if (typeof startMs !== 'number' || !isFinite(startMs)) return;
+                        if (typeof endMs !== 'number' || !isFinite(endMs)) return;
+                        if (typeof viewMin === 'number' && endMs < viewMin) return;
+                        if (typeof viewMax === 'number' && startMs > viewMax) return;
+
+                        const clampedStart = Math.max(startMs, typeof viewMin === 'number' ? viewMin : startMs);
+                        const clampedEnd = Math.min(endMs, typeof viewMax === 'number' ? viewMax : endMs);
+                        const startPx = xScale.getPixelForValue(clampedStart);
+                        const endPx = xScale.getPixelForValue(clampedEnd);
+                        const left = Math.max(area.left, Math.min(startPx, endPx));
+                        const right = Math.min(area.right, Math.max(startPx, endPx));
+                        if (right <= left) return;
+                        ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
+                    });
+
+                    ctx.restore();
+                } catch (err) {
+                    // Never let a rendering hiccup break the chart.
+                }
+            }
+        };
+
+        const setpointMarkers = {
+            id: 'setpointMarkers',
+            afterDatasetsDraw: (chart) => {
+                try {
+                    if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
+                    const events = (extras && Array.isArray(extras.setpointEvents)) ? extras.setpointEvents : [];
+                    if (!events.length) return;
+
+                    const ctx = chart.ctx;
+                    const area = chart.chartArea;
+                    const xScale = chart.scales.x;
+                    const viewMin = xScale.min;
+                    const viewMax = xScale.max;
+
+                    ctx.save();
+                    ctx.strokeStyle = 'rgba(46, 204, 113, 0.85)';
+                    ctx.lineWidth = 2;
+
+                    events.forEach((event) => {
+                        if (!event || typeof event !== 'object') return;
+                        let tsMs = null;
+                        if (typeof event.timestampMs === 'number' && isFinite(event.timestampMs)) {
+                            tsMs = event.timestampMs;
+                        } else if (typeof event.timestamp === 'number' && isFinite(event.timestamp)) {
+                            tsMs = event.timestamp;
+                        } else if (typeof event.timestamp === 'string' && event.timestamp) {
+                            const parsed = Date.parse(event.timestamp);
+                            if (!isNaN(parsed)) tsMs = parsed;
+                        }
+                        if (tsMs === null) return;
+                        if (typeof viewMin === 'number' && tsMs < viewMin) return;
+                        if (typeof viewMax === 'number' && tsMs > viewMax) return;
+
+                        const px = xScale.getPixelForValue(tsMs);
+                        if (!isFinite(px)) return;
+                        const x = Math.max(area.left, Math.min(area.right, px));
+                        ctx.beginPath();
+                        ctx.moveTo(x, area.bottom);
+                        ctx.lineTo(x, area.bottom - 8);
+                        ctx.stroke();
+                    });
+
+                    ctx.restore();
+                } catch (err) {
+                    // Never let a rendering hiccup break the chart.
+                }
+            }
+        };
+
+        return [presenceShading, setpointMarkers];
+    }
+
+    // Renderer for the presence/setpoint event table. Always sets
+    // this.renderedPresenceEventTable (never undefined) and only touches the
+    // DOM when #presenceEventTableBody actually resolves to an element.
+    renderPresenceEventTable(extras) {
+        const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
+        this.renderedPresenceEventTable = events.map(ev => ({
+            timestamp: ev ? ev.timestamp : undefined,
+            timestampMs: ev ? ev.timestampMs : undefined,
+            structureMode: ev ? ev.structureMode : undefined,
+            changeReason: ev ? ev.changeReason : undefined
+        }));
+
+        try {
+            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+            const tbody = document.getElementById('presenceEventTableBody');
+            if (!tbody) return;
+
+            tbody.innerHTML = '';
+
+            this.renderedPresenceEventTable.forEach((row) => {
+                const tr = document.createElement('tr');
+                const timeCell = document.createElement('td');
+                const stateCell = document.createElement('td');
+
+                let timeText = '';
+                if (typeof row.timestampMs === 'number' && isFinite(row.timestampMs)) {
+                    timeText = new Date(row.timestampMs).toLocaleString();
+                } else if (row.timestamp) {
+                    timeText = String(row.timestamp);
+                }
+                timeCell.textContent = timeText;
+
+                let stateText = '';
+                if (row.structureMode) stateText += String(row.structureMode);
+                if (row.changeReason) {
+                    stateText += stateText ? ` — ${row.changeReason}` : String(row.changeReason);
+                }
+                stateCell.textContent = stateText;
+
+                tr.appendChild(timeCell);
+                tr.appendChild(stateCell);
+                tbody.appendChild(tr);
+            });
+        } catch (err) {
+            // DOM may be unavailable (tests) — the rendered array above is
+            // still the testable contract.
+        }
+    }
+
+    // Single orchestrating delivery path: snapshot the filtered extras bundle
+    // and hand it to every consumer (shading/markers re-read via
+    // getFilteredChartExtras(), the event table via renderPresenceEventTable).
+    deliverDerivedExtrasToConsumers() {
+        const extras = this.getFilteredChartExtras();
+        this.renderedChartExtras = {
+            setpointEvents: Array.isArray(extras.setpointEvents) ? extras.setpointEvents.slice() : [],
+            presenceSpans: Array.isArray(extras.presenceSpans) ? extras.presenceSpans.slice() : [],
+            presenceEvents: Array.isArray(extras.presenceEvents) ? extras.presenceEvents.slice() : [],
+            currentTraits: extras.currentTraits || {}
+        };
+        this.renderPresenceEventTable(this.renderedChartExtras);
+        return this.renderedChartExtras;
     }
 
     createTemperatureChart(timeSeriesData) {
@@ -2755,7 +2932,7 @@ class NestDataViewer {
                 datasets
             },
             options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
-            plugins: [temperatureBackgroundPlugin, this.createAnomalyMarkerPlugin()]
+            plugins: [temperatureBackgroundPlugin, this.createAnomalyMarkerPlugin(), ...this.getDerivedExtrasPlugins()]
         });
     }
 
@@ -2821,7 +2998,8 @@ class NestDataViewer {
                     }
                 ]
             },
-            options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`)
+            options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
+            plugins: this.getDerivedExtrasPlugins()
         });
     }
 
@@ -2950,7 +3128,7 @@ class NestDataViewer {
                     }
                 }
             },
-            plugins: [this.createAnomalyMarkerPlugin()]
+            plugins: [this.createAnomalyMarkerPlugin(), ...this.getDerivedExtrasPlugins()]
         });
     }
 
@@ -3166,7 +3344,8 @@ class NestDataViewer {
                         }
                     }
                 }
-            }
+            },
+            plugins: this.getDerivedExtrasPlugins()
         });
     }
 
@@ -3513,6 +3692,7 @@ class NestDataViewer {
             endMs: isFinite(endMs) ? endMs : null
         };
         this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+        this.deliverDerivedExtrasToConsumers();
         
         // Update the date filter inputs to reflect the chart selection
         const startInput = document.getElementById('startDate');
@@ -3548,6 +3728,7 @@ class NestDataViewer {
             endMs: isFinite(endMs) ? endMs : null
         };
         this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+        this.deliverDerivedExtrasToConsumers();
         
         this.hideError();
         this.updateStats();
@@ -3736,6 +3917,7 @@ class NestDataViewer {
         // Keep the derived chart extras consistent with the visible window.
         this.activeDateRange = { startMs: startDate.getTime(), endMs: endDate.getTime() };
         this.filteredChartExtras = this.filterDerivedExtras(startDate.getTime(), endDate.getTime());
+        this.deliverDerivedExtrasToConsumers();
         
         this.hideError();
         this.updateStats();
@@ -3757,6 +3939,7 @@ class NestDataViewer {
                 ? fullExtras.currentTraits
                 : {}
         };
+        this.deliverDerivedExtrasToConsumers();
         this.setupDateFilter(); // Reset date inputs to full range
         this.hideError();
         this.updateStats();
@@ -3787,6 +3970,7 @@ class NestDataViewer {
         // Keep the derived chart extras consistent with the visible window.
         this.activeDateRange = { startMs: startDate.getTime(), endMs: endDate.getTime() };
         this.filteredChartExtras = this.filterDerivedExtras(startDate.getTime(), endDate.getTime());
+        this.deliverDerivedExtrasToConsumers();
         
         // Update the date inputs to reflect the quick filter
         document.getElementById('startDate').value = this.formatDateForInput(startDate);
