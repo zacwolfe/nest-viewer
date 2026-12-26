@@ -845,6 +845,84 @@ test('standalone trait upload on a fresh session persists and reloads', async ()
     assert.equal(consoleErrors.length, 0, 'reload of trait-only payload should produce no console errors');
 });
 
+test('merge upload into a restored metadata-only session keeps restored presence events', async () => {
+    // 1) Context A: build a metadata-only session (presence, no HVAC records).
+    const ctxA = createContext();
+    const viewerA = ctxA.createViewer();
+    await viewerA.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', [
+            presenceLine('2026-03-01T10:00:00', 'home'),
+            presenceLine('2026-03-01T14:00:00', 'away')
+        ].join('\n'))
+    ]), 'file');
+    await settle();
+
+    const storageKey = viewerA.storageKey;
+    const raw = ctxA.localStorage.getItem(storageKey);
+    assert.ok(typeof raw === 'string' && raw.length > 0, 'metadata-only payload should be persisted');
+    const parsedA = JSON.parse(raw);
+    assert.equal(parsedA.version, 2);
+    assert.ok(Array.isArray(parsedA.data));
+    assert.equal(parsedA.data.length, 0, 'metadata-only session persists no HVAC records');
+    assert.equal(parsedA.presenceEvents.length, 2);
+
+    // 2) Context B: restore the metadata-only session from storage.
+    const ctxB = createContext();
+    ctxB.localStorage.setItem(storageKey, raw);
+    const merged = ctxB.createViewer();
+    await waitForRestoreIdle(merged);
+
+    assert.equal(merged.data.length, 0, 'restored session has no HVAC records');
+    assert.equal(merged.presenceEvents.length, 2, 'restored presence events are loaded');
+
+    // 3) Select Merge and upload a folder with HVAC records plus a different
+    //    metadata type, but NO presence file.
+    merged.uploadMode = 'merge';
+    await merged.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime.jsonl', hvacLine('2026-03-01T08:00:00') + '\n' + hvacLine('2026-03-01T09:00:00'),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/HvacRuntime.jsonl' }),
+        makeFile('EcoModeStateTrait.jsonl', traitFileContent({ eco: { mode: 'auto-eco', away_mode: 'eco' } }),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' })
+    ]), 'folder');
+    await waitForIdle(merged);
+    await settle();
+
+    // 4) The merged viewer keeps the restored presence history and applies the
+    //    incoming HVAC records + trait snapshot.
+    assert.equal(merged.data.length, 2);
+    assert.deepEqual(
+        host(merged.currentTraits.ecoModeState),
+        { eco: { mode: 'auto-eco', away_mode: 'eco' } }
+    );
+    assert.equal(merged.presenceEvents.length, 2, 'restored presence events survive the merge');
+    assert.equal(merged.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(merged.presenceEvents[0].structureMode, 'home');
+    assert.equal(merged.presenceEvents[1].timestampMs, Date.parse('2026-03-01T14:00:00Z'));
+    assert.equal(merged.presenceEvents[1].structureMode, 'away');
+    assert.equal(merged.isProcessing, false);
+
+    const consoleErrors = ctxB.logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'merge into a restored session should produce no console errors');
+
+    // 5) The persisted v2 payload contains both the HVAC records and the
+    //    restored presence events (the merge persist did not drop them).
+    const stored = JSON.parse(ctxB.localStorage.getItem(storageKey));
+    assert.equal(stored.version, 2);
+    assert.ok(Array.isArray(stored.data));
+    assert.equal(stored.data.length, 2);
+    assert.equal(stored.presenceEvents.length, 2, 'restored presence events were persisted, not lost');
+    assert.deepEqual(host(stored.currentTraits.ecoModeState), { eco: { mode: 'auto-eco', away_mode: 'eco' } });
+
+    // 6) No duplicate presence events.
+    const seen = new Set();
+    for (const event of merged.presenceEvents) {
+        const key = `${event.timestampMs}|${event.structureMode}|${event.changeReason}`;
+        assert.ok(!seen.has(key), `duplicate presence event: ${key}`);
+        seen.add(key);
+    }
+    assert.equal(seen.size, merged.presenceEvents.length);
+});
+
 test('HVAC-only upload via worker parseComplete message applies empty presence state', () => {
     const { createViewer, logs } = createContext();
     const viewer = createViewer();
