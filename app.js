@@ -1957,20 +1957,23 @@ class NestDataViewer {
     }
 
     mergeWithExistingData(incomingData) {
-        return this.dedupeHvacRecords([...this.data, ...(incomingData || [])]);
+        return this.dedupeHvacRecords([...this.data, ...(incomingData || [])], { preferIncoming: true });
     }
 
     /**
      * Dedupe HVAC records by `getRecordDedupeKey()` (interval_start, falling
-     * back to timestamp), keeping the first-seen record on conflict, then sort
-     * ascending by timestamp. Used by both merge and replace paths so charts,
-     * persistence, and restore all agree on one record per interval.
+     * back to timestamp), then sort ascending by timestamp. Used by both merge
+     * and replace paths so charts, persistence, and restore all agree on one
+     * record per interval. With `options.preferIncoming` true, later records
+     * overwrite earlier ones for the same key; by default the first-seen
+     * record wins (replace-mode behavior).
      */
-    dedupeHvacRecords(records) {
+    dedupeHvacRecords(records, options = {}) {
+        const preferIncoming = Boolean(options && options.preferIncoming);
         const deduped = new Map();
         (records || []).forEach((record) => {
             const key = this.getRecordDedupeKey(record);
-            if (!deduped.has(key)) {
+            if (!deduped.has(key) || preferIncoming) {
                 deduped.set(key, record);
             }
         });
