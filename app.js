@@ -2846,6 +2846,22 @@ class NestDataViewer {
             // DOM may be unavailable (tests) — the rendered array above is
             // still the testable contract.
         }
+
+        this.syncPresenceEventSection(this.renderedPresenceEventTable.length > 0);
+    }
+
+    // Single owner of #presenceEventSection visibility: reveal the section
+    // when the event table has rows, hide it otherwise. Guarded so stub
+    // documents in tests never throw.
+    syncPresenceEventSection(hasRows) {
+        try {
+            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+            const section = document.getElementById('presenceEventSection');
+            if (!section) return;
+            section.style.display = hasRows ? 'block' : 'none';
+        } catch (err) {
+            // DOM may be unavailable (tests) — visibility is best-effort.
+        }
     }
 
     // Single orchestrating delivery path: snapshot the filtered extras bundle
@@ -3852,6 +3868,7 @@ class NestDataViewer {
         document.getElementById('filterSection').style.display = 'block';
         document.getElementById('statsSection').style.display = 'grid';
         document.getElementById('chartsSection').style.display = 'block';
+        this.syncPresenceEventSection(Array.isArray(this.renderedPresenceEventTable) && this.renderedPresenceEventTable.length > 0);
         this.setUploadCollapsed(true);
     }
 
