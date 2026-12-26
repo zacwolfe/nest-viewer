@@ -1673,17 +1673,35 @@ class NestDataViewer {
             this.pendingPresenceEvents = uploadInput.presenceEvents || [];
             this.pendingTraits = uploadInput.traits || {};
 
-            if (this.dataWorker) {
-                this.dataWorker.postMessage({
-                    type: 'parseJSONL',
-                    data: { text: uploadInput.text }
-                });
+            const hasHvacText = typeof uploadInput.text === 'string' && uploadInput.text.trim().length > 0;
+            const hasMetadata = (this.pendingPresenceEvents.length > 0) || (Object.keys(this.pendingTraits).length > 0);
+
+            if (!hasHvacText && hasMetadata) {
+                // Metadata-only upload (e.g. a standalone structuremode.jsonl or trait
+                // file): apply the parsed metadata without touching the existing HVAC
+                // records or dispatching an empty parse to the worker.
+                await this.applyMetadataOnlyUpload();
+                return;
+            }
+
+            if (hasHvacText) {
+                if (this.dataWorker) {
+                    this.dataWorker.postMessage({
+                        type: 'parseJSONL',
+                        data: { text: uploadInput.text }
+                    });
+                } else {
+                    // Fallback for browsers without Worker support
+                    this.data = this.parseJSONL(uploadInput.text);
+                    this.data = this.mergeOnNextParse ? this.mergeWithExistingData(this.data) : this.sortDataByTimestamp(this.data);
+                    this.applyPendingTakeoutMetadata();
+                    this.prepareChartDataFallback();
+                }
             } else {
-                // Fallback for browsers without Worker support
-                this.data = this.parseJSONL(uploadInput.text);
-                this.data = this.mergeOnNextParse ? this.mergeWithExistingData(this.data) : this.sortDataByTimestamp(this.data);
-                this.applyPendingTakeoutMetadata();
-                this.prepareChartDataFallback();
+                // Nothing parseable and nothing to stage: finish cleanly.
+                this.mergeOnNextParse = false;
+                this.showLoading(false);
+                this.isProcessing = false;
             }
             
         } catch (error) {
@@ -1980,6 +1998,38 @@ class NestDataViewer {
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
         this.invalidateSetpointEvents();
+    }
+
+    /**
+     * Finish a metadata-only upload (no HVAC runtime records in the payload).
+     *
+     * Applies the freshly parsed presence/trait metadata through
+     * `applyPendingTakeoutMetadata()` without replacing `this.data` or
+     * `this.filteredData`, refreshes the UI/persistence when HVAC records are
+     * already loaded, and always clears the processing state.
+     */
+    async applyMetadataOnlyUpload() {
+        this.applyPendingTakeoutMetadata();
+
+        if (this.data.length > 0) {
+            this.parseStats = null;
+            this.hideValidationWarning();
+            this.updateAIDataPreview();
+            this.updateAIActionState();
+            this.updateDownloadButton();
+            await this.persistCurrentData();
+        }
+
+        this.mergeOnNextParse = false;
+        this.showLoading(false);
+        this.isProcessing = false;
+
+        if (this.uploadWarnings.length > 0) {
+            this.showUploadNotice(this.uploadWarnings.join(' '));
+        } else {
+            this.hideUploadNotice();
+        }
+        this.uploadWarnings = [];
     }
 
     /**
