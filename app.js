@@ -1068,17 +1068,12 @@ class NestDataViewer {
             case 'chartDataReady':
                 this.updateProgressStep('stats');
                 this.timeSeriesData = data;
-                this.chartExtras = {
+                this.installInitialChartExtras({
                     setpointEvents: message.setpointEvents || [],
                     presenceSpans: message.presenceSpans || [],
                     presenceEvents: message.presenceEvents || this.presenceEvents || [],
                     currentTraits: message.currentTraits || this.currentTraits || {}
-                };
-                this.activeDateRange = null;
-                this.filteredChartExtras = {
-                    setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
-                };
-                this.derivedExtrasFiltered = false;
+                });
                 
                 // Break up the work into smaller chunks
                 setTimeout(() => {
@@ -2092,6 +2087,10 @@ class NestDataViewer {
         const hasEnd = typeof endMs === 'number' && isFinite(endMs);
 
         // Open/unbounded range: pass everything through (spans unclipped).
+        // Each array is returned as a fresh copy via slice(), so the derived
+        // view never aliases the installed chartExtras arrays (consumers may
+        // mutate it without touching the full bundle). currentTraits is
+        // passed through by reference by design (identity-preserved).
         if (!hasStart && !hasEnd) {
             return {
                 setpointEvents: setpointEvents.slice(),
@@ -2152,6 +2151,22 @@ class NestDataViewer {
             presenceEvents: filteredPresenceEvents,
             currentTraits: currentTraits
         };
+    }
+
+    // Installs a freshly built full extras bundle as the initial consumer
+    // view. The bundle is kept verbatim on this.chartExtras (arrays are never
+    // mutated or filtered here, so echoed presenceEvents keep their identity
+    // with this.presenceEvents), the active date range is cleared, and
+    // filteredChartExtras is derived from the HVAC record window so the very
+    // first render never exposes events outside the record window. Safe when
+    // this.data is empty/invalid: getRecordWindowMs() returns null bounds and
+    // filterDerivedExtras() then passes everything through as fresh copies.
+    installInitialChartExtras(extras) {
+        this.chartExtras = extras;
+        this.activeDateRange = null;
+        const { startMs, endMs } = this.getRecordWindowMs(this.data);
+        this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+        this.derivedExtrasFiltered = true;
     }
 
     // Consumers of the derived arrays should read this getter: the filtered
@@ -2402,22 +2417,16 @@ class NestDataViewer {
 
         this.updateProgressStep('processing');
         this.filteredData = [...this.data];
-        this.activeDateRange = null;
-        this.filteredChartExtras = {
-            setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
-        };
-        this.derivedExtrasFiltered = false;
+        // Install the initial derived extras view up front (record-window
+        // derived, full bundle kept verbatim) so no stale state survives and
+        // the first render never exposes out-of-window events.
+        this.installInitialChartExtras(this.buildChartExtras(this.data));
         this.persistCurrentData();
 
         // Prepare chart data synchronously (fallback)
         setTimeout(() => {
             this.timeSeriesData = this.data.map(d => this.buildPreparedPoint(d));
-            this.chartExtras = this.buildChartExtras(this.data);
-            this.activeDateRange = null;
-            this.filteredChartExtras = {
-                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
-            };
-            this.derivedExtrasFiltered = false;
+            this.installInitialChartExtras(this.buildChartExtras(this.data));
             
             this.updateProgressStep('stats');
             setTimeout(() => {
