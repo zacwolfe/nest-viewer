@@ -80,6 +80,8 @@ class NestDataViewer {
         this.presenceEvents = [];
         this.currentTraits = {};
         this.chartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
+        this.filteredChartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
+        this.activeDateRange = null;
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
         this._setpointEventsCache = null;
@@ -1067,6 +1069,10 @@ class NestDataViewer {
                     presenceSpans: message.presenceSpans || [],
                     presenceEvents: message.presenceEvents || this.presenceEvents || [],
                     currentTraits: message.currentTraits || this.currentTraits || {}
+                };
+                this.activeDateRange = null;
+                this.filteredChartExtras = {
+                    setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
                 };
                 
                 // Break up the work into smaller chunks
@@ -2056,6 +2062,106 @@ class NestDataViewer {
         };
     }
 
+    // Canonical range filter for the derived chart extras. Returns a bundle
+    // { setpointEvents, presenceSpans, presenceEvents, currentTraits } that is
+    // consistent with the visible point window [startMs, endMs]:
+    //  - setpointEvents: kept when their timestamp falls inside the range
+    //    (numeric timestamp preferred, else Date.parse(timestamp));
+    //  - presenceSpans: kept when they overlap the range and clipped to it so
+    //    shading never extends past the visible window;
+    //  - presenceEvents: kept when timestampMs (fallback Date.parse(timestamp))
+    //    falls inside the range;
+    //  - currentTraits: passed through unchanged.
+    // Missing/NaN bounds are treated as open (no filtering), and a missing
+    // this.chartExtras degrades safely to empty arrays.
+    filterDerivedExtras(startMs, endMs) {
+        const extras = this.chartExtras || {};
+        const setpointEvents = Array.isArray(extras.setpointEvents) ? extras.setpointEvents : [];
+        const presenceSpans = Array.isArray(extras.presenceSpans) ? extras.presenceSpans : [];
+        const presenceEvents = Array.isArray(extras.presenceEvents) ? extras.presenceEvents : [];
+        const currentTraits = (extras.currentTraits && typeof extras.currentTraits === 'object')
+            ? extras.currentTraits
+            : {};
+
+        const hasStart = typeof startMs === 'number' && isFinite(startMs);
+        const hasEnd = typeof endMs === 'number' && isFinite(endMs);
+
+        // Open/unbounded range: pass everything through (spans unclipped).
+        if (!hasStart && !hasEnd) {
+            return {
+                setpointEvents: setpointEvents.slice(),
+                presenceSpans: presenceSpans.slice(),
+                presenceEvents: presenceEvents.slice(),
+                currentTraits: currentTraits
+            };
+        }
+
+        const toEventMs = (event) => {
+            if (!event || typeof event !== 'object') return null;
+            if (typeof event.timestampMs === 'number' && isFinite(event.timestampMs)) {
+                return event.timestampMs;
+            }
+            if (typeof event.timestamp === 'number' && isFinite(event.timestamp)) {
+                return event.timestamp;
+            }
+            if (typeof event.timestamp === 'string' && event.timestamp) {
+                const parsed = Date.parse(event.timestamp);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+
+        const inRange = (ms) => {
+            if (ms === null) return false;
+            if (hasStart && ms < startMs) return false;
+            if (hasEnd && ms > endMs) return false;
+            return true;
+        };
+
+        const filteredSetpoints = setpointEvents.filter(event => inRange(toEventMs(event)));
+
+        const clippedSpans = [];
+        for (const span of presenceSpans) {
+            if (!span || typeof span !== 'object') continue;
+            const spanStart = typeof span.startMs === 'number' && isFinite(span.startMs) ? span.startMs : null;
+            const spanEnd = typeof span.endMs === 'number' && isFinite(span.endMs) ? span.endMs : null;
+            if (spanStart === null || spanEnd === null) continue;
+            // Overlap test: span.endMs > startMs && span.startMs < endMs.
+            if (hasStart && spanEnd <= startMs) continue;
+            if (hasEnd && spanStart >= endMs) continue;
+            const clippedStart = hasStart ? Math.max(spanStart, startMs) : spanStart;
+            const clippedEnd = hasEnd ? Math.min(spanEnd, endMs) : spanEnd;
+            clippedSpans.push(Object.assign({}, span, {
+                startMs: clippedStart,
+                endMs: clippedEnd,
+                start: new Date(clippedStart).toISOString(),
+                end: new Date(clippedEnd).toISOString()
+            }));
+        }
+
+        const filteredPresenceEvents = presenceEvents.filter(event => inRange(toEventMs(event)));
+
+        return {
+            setpointEvents: filteredSetpoints,
+            presenceSpans: clippedSpans,
+            presenceEvents: filteredPresenceEvents,
+            currentTraits: currentTraits
+        };
+    }
+
+    // Consumers of the derived arrays should read this getter: the filtered
+    // bundle while a date range is active, the full bundle otherwise.
+    get activeChartExtras() {
+        if (this.activeDateRange) {
+            return this.filteredChartExtras || this.chartExtras || {
+                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+            };
+        }
+        return this.chartExtras || {
+            setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+        };
+    }
+
     buildChartExtras(records = this.data) {
         let setpointEvents = [];
         let presenceSpans = [];
@@ -2258,12 +2364,20 @@ class NestDataViewer {
 
         this.updateProgressStep('processing');
         this.filteredData = [...this.data];
+        this.activeDateRange = null;
+        this.filteredChartExtras = {
+            setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+        };
         this.persistCurrentData();
 
         // Prepare chart data synchronously (fallback)
         setTimeout(() => {
             this.timeSeriesData = this.data.map(d => this.buildPreparedPoint(d));
             this.chartExtras = this.buildChartExtras(this.data);
+            this.activeDateRange = null;
+            this.filteredChartExtras = {
+                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+            };
             
             this.updateProgressStep('stats');
             setTimeout(() => {
@@ -2498,15 +2612,38 @@ class NestDataViewer {
             return dataToUse.map(d => this.buildPreparedPoint(d));
         }
         
-        // Filter existing time series data if we have time filtering
-        const startTime = dataToUse[0]?.timestamp;
-        const endTime = dataToUse[dataToUse.length - 1]?.timestamp;
+        // Filter existing time series data if we have time filtering.
+        // When a range is active (date filter or chart zoom), use the active
+        // range bounds so points, presence shading and setpoint markers all
+        // describe the same window as the filtered derived bundle.
+        let startTime = dataToUse[0]?.timestamp;
+        let endTime = dataToUse[dataToUse.length - 1]?.timestamp;
+        
+        if (this.activeDateRange) {
+            const rangeStart = this.activeDateRange.startMs;
+            const rangeEnd = this.activeDateRange.endMs;
+            if (typeof rangeStart === 'number' && isFinite(rangeStart)) {
+                startTime = new Date(rangeStart);
+            }
+            if (typeof rangeEnd === 'number' && isFinite(rangeEnd)) {
+                endTime = new Date(rangeEnd);
+            }
+        }
         
         if (!startTime || !endTime) return this.timeSeriesData;
         
         return this.timeSeriesData.filter(d => 
             d.x >= startTime && d.x <= endTime
         );
+    }
+    
+    // Consumer-facing accessor for the derived chart extras: the filtered
+    // bundle (presence spans, setpoint events, presence events, traits)
+    // when a date range is active, the full unfiltered bundle otherwise.
+    // Presence shading, setpoint markers and the event table should read
+    // this instead of this.chartExtras directly.
+    getFilteredChartExtras() {
+        return this.activeChartExtras;
     }
 
     createTemperatureChart(timeSeriesData) {
@@ -3367,6 +3504,16 @@ class NestDataViewer {
         const startTime = new Date(xScale.min);
         const endTime = new Date(xScale.max);
         
+        // Keep the derived chart extras consistent with the zoomed window
+        // immediately (the debounced point filter below catches up).
+        const startMs = startTime instanceof Date ? startTime.getTime() : Number(startTime);
+        const endMs = endTime instanceof Date ? endTime.getTime() : Number(endTime);
+        this.activeDateRange = {
+            startMs: isFinite(startMs) ? startMs : null,
+            endMs: isFinite(endMs) ? endMs : null
+        };
+        this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+        
         // Update the date filter inputs to reflect the chart selection
         const startInput = document.getElementById('startDate');
         const endInput = document.getElementById('endDate');
@@ -3393,6 +3540,15 @@ class NestDataViewer {
             return;
         }
         
+        // Keep the derived chart extras consistent with the visible window.
+        const startMs = startDate instanceof Date ? startDate.getTime() : Number(startDate);
+        const endMs = endDate instanceof Date ? endDate.getTime() : Number(endDate);
+        this.activeDateRange = {
+            startMs: isFinite(startMs) ? startMs : null,
+            endMs: isFinite(endMs) ? endMs : null
+        };
+        this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+        
         this.hideError();
         this.updateStats();
         this.updateAIDataPreview();
@@ -3409,6 +3565,19 @@ class NestDataViewer {
                 chart.resetZoom();
             }
         });
+        
+        // Restore the full unfiltered derived arrays (copies, not aliases)
+        // and clear the active range before the date filter reset runs.
+        this.activeDateRange = null;
+        const fullExtras = this.chartExtras || {};
+        this.filteredChartExtras = {
+            setpointEvents: Array.isArray(fullExtras.setpointEvents) ? fullExtras.setpointEvents.slice() : [],
+            presenceSpans: Array.isArray(fullExtras.presenceSpans) ? fullExtras.presenceSpans.slice() : [],
+            presenceEvents: Array.isArray(fullExtras.presenceEvents) ? fullExtras.presenceEvents.slice() : [],
+            currentTraits: (fullExtras.currentTraits && typeof fullExtras.currentTraits === 'object')
+                ? fullExtras.currentTraits
+                : {}
+        };
         
         // Reset the date filter
         this.resetDateFilter();
@@ -3564,6 +3733,10 @@ class NestDataViewer {
             return;
         }
         
+        // Keep the derived chart extras consistent with the visible window.
+        this.activeDateRange = { startMs: startDate.getTime(), endMs: endDate.getTime() };
+        this.filteredChartExtras = this.filterDerivedExtras(startDate.getTime(), endDate.getTime());
+        
         this.hideError();
         this.updateStats();
         this.createCharts();
@@ -3573,6 +3746,17 @@ class NestDataViewer {
 
     resetDateFilter() {
         this.filteredData = [...this.data];
+        // Restore the full unfiltered derived arrays (copies, not aliases).
+        this.activeDateRange = null;
+        const fullExtras = this.chartExtras || {};
+        this.filteredChartExtras = {
+            setpointEvents: Array.isArray(fullExtras.setpointEvents) ? fullExtras.setpointEvents.slice() : [],
+            presenceSpans: Array.isArray(fullExtras.presenceSpans) ? fullExtras.presenceSpans.slice() : [],
+            presenceEvents: Array.isArray(fullExtras.presenceEvents) ? fullExtras.presenceEvents.slice() : [],
+            currentTraits: (fullExtras.currentTraits && typeof fullExtras.currentTraits === 'object')
+                ? fullExtras.currentTraits
+                : {}
+        };
         this.setupDateFilter(); // Reset date inputs to full range
         this.hideError();
         this.updateStats();
@@ -3599,6 +3783,10 @@ class NestDataViewer {
         this.filteredData = this.data.filter(record => 
             record.timestamp >= startDate && record.timestamp <= endDate
         );
+        
+        // Keep the derived chart extras consistent with the visible window.
+        this.activeDateRange = { startMs: startDate.getTime(), endMs: endDate.getTime() };
+        this.filteredChartExtras = this.filterDerivedExtras(startDate.getTime(), endDate.getTime());
         
         // Update the date inputs to reflect the quick filter
         document.getElementById('startDate').value = this.formatDateForInput(startDate);
