@@ -848,6 +848,52 @@ test('reset restores the HVAC window and hides out-of-window presence events', a
     const fullLogLength = viewer.chartExtras.presenceEvents.length;
     const fullLog = viewer.chartExtras.presenceEvents;
 
+    // --- Initial post-prepare consumer view (before any range is applied). ---
+    // The raw bundle keeps the whole log, but the derived consumer view is
+    // already clipped to the HVAC record window on the very first render.
+    assert.equal(viewer.chartExtras.presenceEvents.length, 3,
+        'the initial bundle keeps all three seeded events');
+    const initialFullMs = viewer.chartExtras.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(initialFullMs.includes(beforeEvent.timestampMs),
+        'the initial bundle keeps the pre-window event');
+    assert.ok(initialFullMs.includes(afterEvent.timestampMs),
+        'the initial bundle keeps the post-window event');
+
+    assert.equal(viewer.activeDateRange, null,
+        'no date range is active right after preparation');
+    assert.equal(viewer.derivedExtrasFiltered, true,
+        'the initial consumer view is a derived (record-window) view');
+
+    const initialFiltered = viewer.getFilteredChartExtras();
+    const initialFilteredMs = initialFiltered.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(initialFilteredMs.includes(insideEvent.timestampMs),
+        'the initial filtered view keeps the in-window event');
+    assert.ok(!initialFilteredMs.includes(beforeEvent.timestampMs),
+        'the initial filtered view already hides the pre-window event');
+    assert.ok(!initialFilteredMs.includes(afterEvent.timestampMs),
+        'the initial filtered view already hides the post-window event');
+
+    for (const event of viewer.renderedChartExtras.presenceEvents) {
+        const ms = typeof event.timestampMs === 'number' ? event.timestampMs : Date.parse(event.timestamp);
+        assert.ok(ms >= firstRecordMs && ms <= lastRecordMs,
+            `initially delivered presence event at ${new Date(ms).toISOString()} escaped the record window`);
+    }
+    assert.equal(viewer.renderedPresenceEventTable.length, viewer.renderedChartExtras.presenceEvents.length,
+        'the initial event table matches the initially delivered presence events');
+    const initialRowMs = viewer.renderedPresenceEventTable.map(row => row.timestampMs);
+    assert.ok(!initialRowMs.includes(beforeEvent.timestampMs),
+        'the initial event table has no row for the pre-window event');
+    assert.ok(!initialRowMs.includes(afterEvent.timestampMs),
+        'the initial event table has no row for the post-window event');
+    assert.ok(initialRowMs.includes(insideEvent.timestampMs),
+        'the initial event table has a row for the in-window event');
+
+    assert.notEqual(viewer.filteredChartExtras.presenceEvents, viewer.chartExtras.presenceEvents,
+        'the initial filtered view is a distinct array from the full bundle');
+
+    // Row set that must survive a Reset unchanged.
+    const initialTableRows = viewer.renderedPresenceEventTable.length;
+
     // Apply a narrow date filter, then reset.
     ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
     ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
@@ -900,6 +946,8 @@ test('reset restores the HVAC window and hides out-of-window presence events', a
         'rendered presence events should match the filtered bundle after reset');
     assert.equal(viewer.renderedPresenceEventTable.length, filtered.presenceEvents.length,
         'the event table should only render in-window events after reset');
+    assert.equal(viewer.renderedPresenceEventTable.length, initialTableRows,
+        'the event table row set does not change when the user clicks Reset');
 
     // All records are visible again.
     const points = viewer.getFilteredTimeSeriesData();
@@ -924,6 +972,35 @@ test('resetAllChartsZoom also hides out-of-window presence events', async () => 
 
     const fullLogLength = viewer.chartExtras.presenceEvents.length;
     assert.equal(fullLogLength, 3);
+
+    // --- Initial pre-zoom consumer view: out-of-window events already hidden. ---
+    assert.equal(viewer.activeDateRange, null,
+        'no date range is active right after preparation');
+    assert.equal(viewer.derivedExtrasFiltered, true,
+        'the initial consumer view is a derived (record-window) view');
+    const initialFullMs = viewer.chartExtras.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(initialFullMs.includes(beforeEvent.timestampMs) && initialFullMs.includes(afterEvent.timestampMs),
+        'the initial bundle keeps both out-of-window events');
+
+    const initialFiltered = viewer.getFilteredChartExtras();
+    const initialFilteredMs = initialFiltered.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(!initialFilteredMs.includes(beforeEvent.timestampMs),
+        'the pre-window event is hidden before any zoom');
+    assert.ok(!initialFilteredMs.includes(afterEvent.timestampMs),
+        'the post-window event is hidden before any zoom');
+    assert.ok(initialFilteredMs.includes(insideEvent.timestampMs),
+        'the in-window event survives before any zoom');
+    for (const event of viewer.renderedChartExtras.presenceEvents) {
+        const ms = typeof event.timestampMs === 'number' ? event.timestampMs : Date.parse(event.timestamp);
+        assert.ok(ms >= firstRecordMs && ms <= lastRecordMs,
+            `initially delivered presence event at ${new Date(ms).toISOString()} escaped the record window`);
+    }
+    assert.equal(viewer.renderedPresenceEventTable.length, viewer.renderedChartExtras.presenceEvents.length,
+        'the pre-zoom event table matches the pre-zoom delivery');
+    const initialTableRows = viewer.renderedPresenceEventTable.length;
+    const initialRowMs = viewer.renderedPresenceEventTable.map(row => row.timestampMs);
+    assert.ok(!initialRowMs.includes(beforeEvent.timestampMs) && !initialRowMs.includes(afterEvent.timestampMs),
+        'the pre-zoom event table has no out-of-window rows');
 
     // Zoom to a narrow window through the chart path.
     const zoomStart = new Date(Date.parse('2025-01-02T03:00:00Z'));
@@ -963,10 +1040,131 @@ test('resetAllChartsZoom also hides out-of-window presence events', async () => 
         'rendered presence events should match the filtered bundle after a zoom reset');
     assert.equal(viewer.renderedPresenceEventTable.length, filtered.presenceEvents.length,
         'the event table should only render in-window events after a zoom reset');
+    assert.equal(viewer.renderedPresenceEventTable.length, initialTableRows,
+        'the event table row set does not change when the zoom is reset');
 
     const points = viewer.getFilteredTimeSeriesData();
     assert.equal(points.length, viewer.data.length,
         'a zoom reset should restore all records to the chart data');
+});
+
+/* ------------------------------------------------------------------ */
+/* 7b) chartDataReady worker path: initial render is record-window     */
+/*     derived, exactly like the in-page fallback path.                */
+/* ------------------------------------------------------------------ */
+
+/** Minimal Worker stub: records postMessage payloads, never auto-responds. */
+function installWorkerStub(ctx) {
+    ctx.sandbox.Worker = class WorkerStub {
+        constructor(url) {
+            this.url = url;
+            this.onmessage = null;
+            this.onerror = null;
+            this.messages = [];
+        }
+        postMessage(message) {
+            this.messages.push(message);
+        }
+        terminate() {}
+    };
+}
+
+/** Viewer built with both the Chart and Worker stubs installed up front. */
+function makeWorkerViewer() {
+    const ctx = createAppContext();
+    assert.equal(ctx.bootError, null, 'app.js should boot without error');
+    installChartStub(ctx);
+    installWorkerStub(ctx);
+    const viewer = ctx.createViewer();
+    viewer.temperatureUnit = 'C';
+    return { ctx, viewer };
+}
+
+test('chartDataReady installs the record-window derived view on initial worker render', async () => {
+    const { viewer } = makeWorkerViewer();
+
+    // HVAC record window: 2025-01-01T00:00Z .. 2025-01-03T00:00Z.
+    const firstRecordMs = Date.parse('2025-01-01T00:00:00Z');
+    const lastRecordMs = Date.parse('2025-01-03T00:00:00Z');
+
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-02T00:00:00Z', heating_target: 18 }),
+        makeRecord({ interval_start: '2025-01-03T00:00:00Z' }),
+    ];
+    viewer.filteredData = [...viewer.data];
+
+    // Same straddling presence log as the fallback-path tests.
+    const beforeEvent = { timestampMs: Date.parse('2024-12-31T12:00:00Z'), structureMode: 'home' };
+    const insideEvent = { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away' };
+    const afterEvent = { timestampMs: Date.parse('2025-01-04T12:00:00Z'), structureMode: 'home' };
+    viewer.presenceEvents = [beforeEvent, insideEvent, afterEvent];
+    viewer.currentTraits = { home_occupancy: false };
+
+    // Wire the real handler onto the stub worker, then feed it the payload a
+    // real dataWorker.js would post for the first render.
+    viewer.prepareChartData();
+    assert.ok(viewer.dataWorker, 'the worker stub should be installed on the viewer');
+    const prepareMessages = viewer.dataWorker.messages.filter(message => message.type === 'prepareChartData');
+    assert.equal(prepareMessages.length, 1, 'prepareChartData() should hand off exactly one worker message');
+
+    const timeSeriesData = viewer.getFilteredTimeSeriesData();
+    assert.ok(timeSeriesData.length > 0, 'the worker payload should carry prepared points');
+
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: timeSeriesData,
+            setpointEvents: [],
+            presenceSpans: [],
+            presenceEvents: viewer.presenceEvents,
+            currentTraits: {},
+        },
+    });
+    await settle();
+
+    // The full bundle keeps the seeded log verbatim.
+    assert.equal(viewer.chartExtras.presenceEvents.length, 3,
+        'chartExtras should carry the full seeded presence log');
+    const fullMs = viewer.chartExtras.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(fullMs.includes(beforeEvent.timestampMs), 'the bundle keeps the pre-window event');
+    assert.ok(fullMs.includes(insideEvent.timestampMs), 'the bundle keeps the in-window event');
+    assert.ok(fullMs.includes(afterEvent.timestampMs), 'the bundle keeps the post-window event');
+
+    // The derived consumer view is already clipped to the record window.
+    assert.equal(viewer.activeDateRange, null,
+        'the first worker render leaves no active date range');
+    assert.equal(viewer.derivedExtrasFiltered, true,
+        'chartDataReady installs a derived record-window view');
+
+    const filtered = viewer.getFilteredChartExtras();
+    const filteredMs = filtered.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(filteredMs.includes(insideEvent.timestampMs),
+        'the worker-delivered filtered view keeps the in-window event');
+    assert.ok(!filteredMs.includes(beforeEvent.timestampMs),
+        'the worker-delivered filtered view hides the pre-window event');
+    assert.ok(!filteredMs.includes(afterEvent.timestampMs),
+        'the worker-delivered filtered view hides the post-window event');
+
+    for (const event of viewer.renderedChartExtras.presenceEvents) {
+        const ms = typeof event.timestampMs === 'number' ? event.timestampMs : Date.parse(event.timestamp);
+        assert.ok(ms >= firstRecordMs && ms <= lastRecordMs,
+            `worker-delivered presence event at ${new Date(ms).toISOString()} escaped the record window`);
+    }
+    assert.deepEqual(viewer.renderedChartExtras.presenceEvents, filtered.presenceEvents,
+        'the delivered snapshot matches the filtered bundle');
+
+    assert.equal(viewer.renderedPresenceEventTable.length, viewer.renderedChartExtras.presenceEvents.length,
+        'the worker-rendered event table matches the delivered presence events');
+    const rowMs = viewer.renderedPresenceEventTable.map(row => row.timestampMs);
+    assert.ok(!rowMs.includes(beforeEvent.timestampMs), 'no table row for the pre-window event');
+    assert.ok(!rowMs.includes(afterEvent.timestampMs), 'no table row for the post-window event');
+    assert.ok(rowMs.includes(insideEvent.timestampMs), 'a table row exists for the in-window event');
+
+    assert.notEqual(viewer.filteredChartExtras.presenceEvents, viewer.chartExtras.presenceEvents,
+        'the filtered view does not alias the full bundle');
+    assert.equal(viewer.getFilteredTimeSeriesData().length, viewer.data.length,
+        'the first worker render exposes every record');
 });
 
 /* ------------------------------------------------------------------ */
