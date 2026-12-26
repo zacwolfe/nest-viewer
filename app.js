@@ -77,6 +77,12 @@ class NestDataViewer {
         this.uploadMode = 'replace';
         this.mergeOnNextParse = false;
         this.uploadWarnings = [];
+        this.presenceEvents = [];
+        this.currentTraits = {};
+        this.pendingPresenceEvents = [];
+        this.pendingTraits = {};
+        this._setpointEventsCache = null;
+        this._setpointEventsSource = null;
         this.settings = this.loadSettings();
         this.applyLoadedSettings();
         this.initializeEventListeners();
@@ -1758,6 +1764,28 @@ class NestDataViewer {
         return [...files].sort((a, b) => rank(a.name) - rank(b.name));
     }
 
+    classifyTakeoutFile(fileName) {
+        if (typeof fileName !== 'string' || !fileName) return 'unknown';
+        const normalized = fileName.replace(/\\/g, '/');
+        const segments = normalized.split('/');
+        const basename = (segments[segments.length - 1] || '').toLowerCase();
+        const lowerPath = normalized.toLowerCase();
+
+        if (basename.endsWith('hvacruntime.jsonl')) return 'hvac';
+        if (lowerPath.endsWith('homeaway_history/structuremode.jsonl') || basename === 'structuremode.jsonl') {
+            return 'presence';
+        }
+        if (basename === 'targettemperaturesettingstrait.jsonl') return 'trait:targetTemperatureSettings';
+        if (basename === 'setpointschedulesettingstrait.jsonl') return 'trait:setPointScheduleSettings';
+        if (basename === 'structuremodetrait.jsonl') return 'trait:structureMode';
+        if (basename === 'ecomodestatetrait.jsonl') return 'trait:ecoModeState';
+        return 'unknown';
+    }
+
+    getUploadFileLabel(file) {
+        return file?.webkitRelativePath || file?.name || '';
+    }
+
     buildUnsupportedFileWarnings(files) {
         if (!files.length) return [];
         const preview = files.slice(0, 4).map(file => file.name).join(', ');
@@ -1788,6 +1816,32 @@ class NestDataViewer {
 
     sortDataByTimestamp(records) {
         return [...records].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+    }
+
+    get setpointEvents() {
+        if (this._setpointEventsSource === this.data && Array.isArray(this._setpointEventsCache)) {
+            return this._setpointEventsCache;
+        }
+        let events = [];
+        try {
+            const utils = globalThis.PresenceUtils;
+            if (utils && typeof utils.deriveSetpointEvents === 'function') {
+                const derived = utils.deriveSetpointEvents(this.data);
+                if (Array.isArray(derived)) {
+                    events = derived;
+                }
+            }
+        } catch (error) {
+            events = [];
+        }
+        this._setpointEventsCache = events;
+        this._setpointEventsSource = this.data;
+        return events;
+    }
+
+    invalidateSetpointEvents() {
+        this._setpointEventsCache = null;
+        this._setpointEventsSource = null;
     }
 
     prepareChartData() {
