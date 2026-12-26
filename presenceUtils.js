@@ -296,8 +296,8 @@
   // ascending and classified with presenceStateFromRecord; consecutive
   // records sharing the same state merge into one span. Returns spans
   // { startMs, endMs, start, end, state } sorted by startMs, contiguous and
-  // non-overlapping; the final span ends at its record's startMs +
-  // intervalMs (options.defaultIntervalMs when a finite number, else
+  // non-overlapping; the final span ends at the LAST normalized record's
+  // timestamp + intervalMs (options.defaultIntervalMs when a finite number, else
   // 900000). `start`/`end` are ISO strings so spans survive postMessage/JSON.
   // Non-array input returns []. Never throws.
   utils.buildPresenceSpans = function (records, options) {
@@ -359,10 +359,11 @@
       }
     }
 
-    // Final span ends at its record's startMs + intervalMs.
+    // Final span ends at the LAST normalized record's timestamp + intervalMs.
     if (spans.length > 0) {
+      var lastRecordMs = normalized[normalized.length - 1].ms;
       var finalSpan = spans[spans.length - 1];
-      finalSpan.endMs = finalSpan.startMs + intervalMs;
+      finalSpan.endMs = lastRecordMs + intervalMs;
       finalSpan.end = new Date(finalSpan.endMs).toISOString();
     }
 

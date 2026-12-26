@@ -386,10 +386,36 @@ test('buildPresenceSpans merges consecutive same-state records into one span', (
     assert.equal(spans.length, 1);
     assert.equal(spans[0].state, 'home');
     assert.equal(spans[0].startMs, Date.parse('2026-01-01T00:00:00Z'));
-    // Final span ends at its record's startMs + default 15-min interval.
-    assert.equal(spans[0].endMs, Date.parse('2026-01-01T00:00:00Z') + 900000);
+    // Final span ends at the LAST record's timestamp + default 15-min interval.
+    assert.equal(spans[0].endMs, Date.parse('2026-01-01T00:30:00Z') + 900000);
     assert.equal(spans[0].start, '2026-01-01T00:00:00.000Z');
-    assert.equal(spans[0].end, '2026-01-01T00:15:00.000Z');
+    assert.equal(spans[0].end, '2026-01-01T00:45:00.000Z');
+});
+
+test('buildPresenceSpans final span covers the whole trailing merged run', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    const records = [
+        { timestamp: new Date('2026-01-01T00:00:00Z'), auto_away_time: 3600 },
+        { timestamp: new Date('2026-01-01T00:15:00Z') },
+        { timestamp: new Date('2026-01-01T00:30:00Z') },
+        { timestamp: new Date('2026-01-01T00:45:00Z') }
+    ];
+    const spans = buildPresenceSpans(records);
+    assert.equal(spans.length, 2);
+    const last = spans[spans.length - 1];
+    assert.equal(last.state, 'home');
+    assert.equal(last.startMs, Date.parse('2026-01-01T00:15:00Z'));
+    assert.equal(last.endMs, Date.parse('2026-01-01T00:45:00Z') + 900000);
+    assert.equal(last.end, new Date(last.endMs).toISOString());
+    // Final span end strictly covers every record in the trailing run.
+    for (const rec of records.slice(1)) {
+        assert.ok(last.endMs > rec.timestamp.getTime());
+    }
+    // Spans stay contiguous and non-overlapping.
+    for (let i = 0; i < spans.length - 1; i++) {
+        assert.equal(spans[i].endMs, spans[i + 1].startMs);
+        assert.equal(spans[i].end, spans[i + 1].start);
+    }
 });
 
 test('buildPresenceSpans produces separate spans for state alternation', () => {
