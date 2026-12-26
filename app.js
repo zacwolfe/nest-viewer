@@ -1610,6 +1610,11 @@ class NestDataViewer {
         if (this.isProcessing) return;
 
         this.mergeOnNextParse = false;
+        this.presenceEvents = [];
+        this.currentTraits = {};
+        this.pendingPresenceEvents = [];
+        this.pendingTraits = {};
+        this.invalidateSetpointEvents();
         this.hideUploadNotice();
 
         this.showLoading(true);
@@ -1681,6 +1686,8 @@ class NestDataViewer {
             this.isProcessing = false;
             this.mergeOnNextParse = false;
             this.uploadWarnings = [];
+            this.pendingPresenceEvents = [];
+            this.pendingTraits = {};
         }
     }
 
@@ -1944,19 +1951,25 @@ class NestDataViewer {
 
     applyPendingTakeoutMetadata() {
         const utils = globalThis.PresenceUtils;
+        const mergeIntoExisting = Boolean(this.mergeOnNextParse) && !this.restoringFromStorage;
         const pendingPresence = Array.isArray(this.pendingPresenceEvents) ? this.pendingPresenceEvents : [];
         const pendingTraits = this.pendingTraits && typeof this.pendingTraits === 'object' ? this.pendingTraits : {};
 
-        if (pendingPresence.length && utils && typeof utils.mergePresenceEvents === 'function') {
-            this.presenceEvents = utils.mergePresenceEvents(this.presenceEvents, pendingPresence);
+        if (utils && typeof utils.mergePresenceEvents === 'function') {
+            this.presenceEvents = utils.mergePresenceEvents(mergeIntoExisting ? this.presenceEvents : [], pendingPresence);
+        } else {
+            this.presenceEvents = mergeIntoExisting ? this.presenceEvents.concat(pendingPresence) : pendingPresence.slice();
         }
 
+        const baseTraits = mergeIntoExisting ? this.currentTraits : {};
+        const nextTraits = Object.assign({}, baseTraits);
         Object.keys(pendingTraits).forEach(key => {
             const value = pendingTraits[key];
             if (value !== null && value !== undefined) {
-                this.currentTraits = Object.assign({}, this.currentTraits, { [key]: value });
+                nextTraits[key] = value;
             }
         });
+        this.currentTraits = nextTraits;
 
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
