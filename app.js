@@ -1022,6 +1022,7 @@ class NestDataViewer {
                 } else {
                     this.data = this.sortDataByTimestamp(data);
                 }
+                this.applyPendingTakeoutMetadata();
                 this.filteredData = [...this.data];
                 this.parseStats = stats; // Store parsing statistics
                 this.showValidationWarning(); // Show warning if there were skipped lines
@@ -1613,6 +1614,8 @@ class NestDataViewer {
             const hasExistingData = this.data.length > 0;
             this.mergeOnNextParse = this.uploadMode === 'merge' && hasExistingData;
             this.uploadWarnings = uploadInput.warnings || [];
+            this.pendingPresenceEvents = uploadInput.presenceEvents || [];
+            this.pendingTraits = uploadInput.traits || {};
 
             if (this.dataWorker) {
                 this.dataWorker.postMessage({
@@ -1623,6 +1626,7 @@ class NestDataViewer {
                 // Fallback for browsers without Worker support
                 this.data = this.parseJSONL(uploadInput.text);
                 this.data = this.mergeOnNextParse ? this.mergeWithExistingData(this.data) : this.sortDataByTimestamp(this.data);
+                this.applyPendingTakeoutMetadata();
                 this.prepareChartDataFallback();
             }
             
@@ -1697,21 +1701,44 @@ class NestDataViewer {
 
         const prioritized = this.prioritizeRuntimeFiles(jsonlCandidates);
         const textParts = [];
+        let presenceEvents = [];
+        let traits = {};
+        const unknownFiles = [];
+        const utils = globalThis.PresenceUtils;
 
         for (const file of prioritized) {
+            const role = this.classifyTakeoutFile(this.getUploadFileLabel(file));
             const text = await this.readFile(file);
-            if (typeof text === 'string' && text.trim()) {
-                textParts.push(text.trim());
+            const readable = typeof text === 'string' && text.trim();
+
+            if (role === 'hvac') {
+                if (readable) textParts.push(text.trim());
+            } else if (role === 'presence') {
+                if (readable && utils && typeof utils.parsePresenceEvents === 'function') {
+                    presenceEvents = utils.mergePresenceEvents(presenceEvents, utils.parsePresenceEvents(text));
+                }
+            } else if (role.startsWith('trait:')) {
+                if (readable && utils && typeof utils.parseTraitSnapshot === 'function') {
+                    const traitKey = role.slice('trait:'.length);
+                    const snapshot = utils.parseTraitSnapshot(text);
+                    if (snapshot && typeof snapshot === 'object') {
+                        traits = Object.assign({}, traits, { [traitKey]: snapshot });
+                    }
+                }
+            } else {
+                unknownFiles.push(file);
             }
         }
 
-        if (!textParts.length) {
+        if (!textParts.length && !presenceEvents.length && !Object.keys(traits).length) {
             throw new Error('No readable JSONL content was found in the selected files.');
         }
 
         return {
             text: textParts.join('\n'),
-            warnings: this.buildUnsupportedFileWarnings(unsupportedFiles)
+            warnings: this.buildUnsupportedFileWarnings([...unsupportedFiles, ...unknownFiles]),
+            presenceEvents,
+            traits
         };
     }
 
@@ -1735,22 +1762,48 @@ class NestDataViewer {
 
         const prioritized = this.prioritizeRuntimeFiles(jsonlEntries);
         const textParts = [];
+        let presenceEvents = [];
+        let traits = {};
+        const unknownEntries = [];
+        const utils = globalThis.PresenceUtils;
 
         for (const entry of prioritized) {
+            const role = this.classifyTakeoutFile(entry.name);
             const text = await entry.async('string');
-            if (text && text.trim()) {
-                textParts.push(text.trim());
+            const readable = typeof text === 'string' && text.trim();
+
+            if (role === 'hvac') {
+                if (readable) textParts.push(text.trim());
+            } else if (role === 'presence') {
+                if (readable && utils && typeof utils.parsePresenceEvents === 'function') {
+                    presenceEvents = utils.mergePresenceEvents(presenceEvents, utils.parsePresenceEvents(text));
+                }
+            } else if (role.startsWith('trait:')) {
+                if (readable && utils && typeof utils.parseTraitSnapshot === 'function') {
+                    const traitKey = role.slice('trait:'.length);
+                    const snapshot = utils.parseTraitSnapshot(text);
+                    if (snapshot && typeof snapshot === 'object') {
+                        traits = Object.assign({}, traits, { [traitKey]: snapshot });
+                    }
+                }
+            } else {
+                unknownEntries.push(entry);
             }
         }
 
-        if (!textParts.length) {
+        if (!textParts.length && !presenceEvents.length && !Object.keys(traits).length) {
             throw new Error('No readable JSONL content was found in the zip archive.');
         }
 
-        const unsupported = entries.filter(entry => !entry.name.toLowerCase().endsWith('.jsonl'));
+        const unsupported = [
+            ...entries.filter(entry => !entry.name.toLowerCase().endsWith('.jsonl')),
+            ...unknownEntries
+        ];
         return {
             text: textParts.join('\n'),
-            warnings: this.buildUnsupportedFileWarnings(unsupported.map(entry => ({ name: entry.name })))
+            warnings: this.buildUnsupportedFileWarnings(unsupported.map(entry => ({ name: entry.name }))),
+            presenceEvents,
+            traits
         };
     }
 
@@ -1842,6 +1895,27 @@ class NestDataViewer {
     invalidateSetpointEvents() {
         this._setpointEventsCache = null;
         this._setpointEventsSource = null;
+    }
+
+    applyPendingTakeoutMetadata() {
+        const utils = globalThis.PresenceUtils;
+        const pendingPresence = Array.isArray(this.pendingPresenceEvents) ? this.pendingPresenceEvents : [];
+        const pendingTraits = this.pendingTraits && typeof this.pendingTraits === 'object' ? this.pendingTraits : {};
+
+        if (pendingPresence.length && utils && typeof utils.mergePresenceEvents === 'function') {
+            this.presenceEvents = utils.mergePresenceEvents(this.presenceEvents, pendingPresence);
+        }
+
+        Object.keys(pendingTraits).forEach(key => {
+            const value = pendingTraits[key];
+            if (value !== null && value !== undefined) {
+                this.currentTraits = Object.assign({}, this.currentTraits, { [key]: value });
+            }
+        });
+
+        this.pendingPresenceEvents = [];
+        this.pendingTraits = {};
+        this.invalidateSetpointEvents();
     }
 
     prepareChartData() {
