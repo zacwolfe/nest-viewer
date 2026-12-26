@@ -644,6 +644,207 @@ test('metadata-only uploads are never reported as parse failures', async () => {
     assert.deepEqual(parseFailureLogs, [], 'no log entry may contain "No valid data found" for metadata-only uploads');
 });
 
+/* ------------------------------------------------------------------ */
+/* 7) Sequential standalone metadata uploads patch, never clobber      */
+/* ------------------------------------------------------------------ */
+
+test('sequential standalone trait uploads patch only the supplied trait', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // Full Takeout folder upload establishes the baseline session.
+    await viewer.handleUploadFiles(makeFileList(fullTakeoutFolderFiles()), 'folder');
+    await waitForIdle(viewer);
+
+    const hvacBefore = host(viewer.data.map(record => record.interval_start).sort());
+    assert.equal(hvacBefore.length, 2);
+    assert.equal(viewer.presenceEvents.length, 2);
+    assert.equal(viewer.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(viewer.presenceEvents[1].timestampMs, Date.parse('2026-03-01T14:00:00Z'));
+
+    // Standalone trait upload with a DIFFERENT ecoModeState payload.
+    const newEcoPayload = { eco: { mode: 'auto-eco', away_mode: 'eco' } };
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('EcoModeStateTrait.jsonl', traitFileContent(newEcoPayload))
+    ]), 'file');
+    await settle();
+
+    // HVAC records untouched.
+    assert.deepEqual(host(viewer.data.map(record => record.interval_start).sort()), hvacBefore);
+
+    // Presence events survive with unchanged timestamps.
+    assert.equal(viewer.presenceEvents.length, 2);
+    assert.equal(viewer.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(viewer.presenceEvents[0].structureMode, 'home');
+    assert.equal(viewer.presenceEvents[1].timestampMs, Date.parse('2026-03-01T14:00:00Z'));
+    assert.equal(viewer.presenceEvents[1].structureMode, 'away');
+
+    // The other three trait snapshots survive unchanged...
+    assert.deepEqual(
+        host(viewer.currentTraits.targetTemperatureSettings),
+        TRAIT_PAYLOADS.targetTemperatureSettings
+    );
+    assert.deepEqual(
+        host(viewer.currentTraits.setPointScheduleSettings),
+        TRAIT_PAYLOADS.setPointScheduleSettings
+    );
+    assert.deepEqual(host(viewer.currentTraits.structureMode), TRAIT_PAYLOADS.structureMode);
+
+    // ...while ecoModeState is patched to the new payload.
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), newEcoPayload);
+
+    assert.equal(viewer.isProcessing, false);
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'standalone trait patch should produce no console errors');
+});
+
+test('sequential standalone presence upload keeps the other traits', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList(fullTakeoutFolderFiles()), 'folder');
+    await waitForIdle(viewer);
+
+    const hvacBefore = host(viewer.data.map(record => record.interval_start).sort());
+    assert.equal(hvacBefore.length, 2);
+
+    // Standalone presence upload: one new event plus one duplicate of the
+    // existing 10:00 home event (deduped by (timestampMs, structureMode, changeReason)).
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', [
+            presenceLine('2026-03-01T10:00:00', 'home'),
+            presenceLine('2026-03-01T16:00:00', 'away')
+        ].join('\n'))
+    ]), 'file');
+    await settle();
+
+    // All four trait snapshots still present and unchanged.
+    assert.deepEqual(
+        host(viewer.currentTraits.targetTemperatureSettings),
+        TRAIT_PAYLOADS.targetTemperatureSettings
+    );
+    assert.deepEqual(
+        host(viewer.currentTraits.setPointScheduleSettings),
+        TRAIT_PAYLOADS.setPointScheduleSettings
+    );
+    assert.deepEqual(host(viewer.currentTraits.structureMode), TRAIT_PAYLOADS.structureMode);
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), TRAIT_PAYLOADS.ecoModeState);
+
+    // HVAC records untouched.
+    assert.deepEqual(host(viewer.data.map(record => record.interval_start).sort()), hvacBefore);
+
+    // Presence events: original two plus the new 16:00 event; the duplicated
+    // 10:00 home event collapses (no duplicate (timestampMs, mode, reason)).
+    assert.equal(viewer.presenceEvents.length, 3);
+    assert.equal(viewer.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(viewer.presenceEvents[0].structureMode, 'home');
+    assert.equal(viewer.presenceEvents[1].timestampMs, Date.parse('2026-03-01T14:00:00Z'));
+    assert.equal(viewer.presenceEvents[1].structureMode, 'away');
+    assert.equal(viewer.presenceEvents[2].timestampMs, Date.parse('2026-03-01T16:00:00Z'));
+    assert.equal(viewer.presenceEvents[2].structureMode, 'away');
+
+    const seen = new Set();
+    for (const event of viewer.presenceEvents) {
+        const key = `${event.timestampMs}|${event.structureMode}|${event.changeReason}`;
+        assert.ok(!seen.has(key), `duplicate presence event: ${key}`);
+        seen.add(key);
+    }
+
+    assert.equal(viewer.isProcessing, false);
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'standalone presence patch should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 8) Fresh-session metadata-only uploads persist and reload           */
+/* ------------------------------------------------------------------ */
+
+/** Poll until the viewer is no longer restoring/processing. */
+async function waitForRestoreIdle(viewer, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (!viewer.isProcessing && !viewer.restoringFromStorage) {
+            return;
+        }
+        await settle(25);
+    }
+    throw new Error('Viewer never finished restoring persisted data');
+}
+
+test('standalone presence upload on a fresh session persists a metadata-only payload that reloads', async () => {
+    const ctx = createContext();
+    const { createViewer, logs } = ctx;
+    const viewer = createViewer();
+    const storageKey = viewer.storageKey;
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', presenceLine('2026-03-01T10:00:00', 'home'))
+    ]), 'file');
+    await settle();
+
+    // A version-2 payload with empty data and one presence event was written.
+    const raw = ctx.localStorage.getItem(storageKey);
+    assert.ok(typeof raw === 'string' && raw.length > 0, 'persisted payload should be written');
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.version, 2);
+    assert.ok(Array.isArray(parsed.data), 'persisted data must be an array');
+    assert.equal(parsed.data.length, 0, 'metadata-only session persists no HVAC records');
+    assert.equal(parsed.presenceEvents.length, 1);
+    assert.equal(parsed.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(parsed.presenceEvents[0].structureMode, 'home');
+
+    // Second context: seed the same payload and reload.
+    const second = createContext();
+    second.localStorage.setItem(storageKey, raw);
+    const secondViewer = second.createViewer();
+    await waitForRestoreIdle(secondViewer);
+
+    assert.equal(secondViewer.data.length, 0);
+    assert.equal(secondViewer.presenceEvents.length, 1);
+    assert.equal(secondViewer.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(secondViewer.presenceEvents[0].structureMode, 'home');
+    assert.equal(secondViewer.isProcessing, false);
+
+    const consoleErrors = second.logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'reload of metadata-only payload should produce no console errors');
+});
+
+test('standalone trait upload on a fresh session persists and reloads', async () => {
+    const ctx = createContext();
+    const { createViewer } = ctx;
+    const viewer = createViewer();
+    const storageKey = viewer.storageKey;
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('TargetTemperatureSettingsTrait.jsonl',
+            traitFileContent(TRAIT_PAYLOADS.targetTemperatureSettings))
+    ]), 'file');
+    await settle();
+
+    const raw = ctx.localStorage.getItem(storageKey);
+    assert.ok(typeof raw === 'string' && raw.length > 0, 'persisted payload should be written');
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.version, 2);
+    assert.ok(Array.isArray(parsed.data));
+    assert.equal(parsed.data.length, 0);
+
+    // Second context: seed the same payload and reload.
+    const second = createContext();
+    second.localStorage.setItem(storageKey, raw);
+    const secondViewer = second.createViewer();
+    await waitForRestoreIdle(secondViewer);
+
+    assert.equal(secondViewer.data.length, 0);
+    assert.deepEqual(
+        host(secondViewer.currentTraits.targetTemperatureSettings),
+        TRAIT_PAYLOADS.targetTemperatureSettings
+    );
+    assert.equal(secondViewer.isProcessing, false);
+
+    const consoleErrors = second.logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'reload of trait-only payload should produce no console errors');
+});
+
 test('HVAC-only upload via worker parseComplete message applies empty presence state', () => {
     const { createViewer, logs } = createContext();
     const viewer = createViewer();
