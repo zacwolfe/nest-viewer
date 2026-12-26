@@ -2027,6 +2027,44 @@ class NestDataViewer {
     }
 
     /**
+     * Apply the staged metadata (`pendingPresenceEvents` / `pendingTraits`) as a
+     * patch onto the existing session instead of replacing it. Presence events are
+     * merged (or appended) with whatever is already loaded, and only pending trait
+     * keys with a non-null value overwrite the current snapshot, so unrelated
+     * presence history and trait snapshots survive a metadata-only upload.
+     */
+    applyTakeoutMetadataPatch() {
+        try {
+            const utils = globalThis.PresenceUtils;
+            const pendingPresence = Array.isArray(this.pendingPresenceEvents) ? this.pendingPresenceEvents : [];
+            const pendingTraits = this.pendingTraits && typeof this.pendingTraits === 'object' ? this.pendingTraits : {};
+            const existingPresence = Array.isArray(this.presenceEvents) ? this.presenceEvents : [];
+
+            if (utils && typeof utils.mergePresenceEvents === 'function') {
+                this.presenceEvents = utils.mergePresenceEvents(existingPresence, pendingPresence);
+            } else {
+                this.presenceEvents = existingPresence.concat(pendingPresence);
+            }
+
+            const nextTraits = Object.assign({}, this.currentTraits && typeof this.currentTraits === 'object' ? this.currentTraits : {});
+            Object.keys(pendingTraits).forEach(key => {
+                const value = pendingTraits[key];
+                if (value !== null && value !== undefined) {
+                    nextTraits[key] = value;
+                }
+            });
+            this.currentTraits = nextTraits;
+
+            this.pendingPresenceEvents = [];
+            this.pendingTraits = {};
+            this.invalidateSetpointEvents();
+        } catch (err) {
+            this.pendingPresenceEvents = [];
+            this.pendingTraits = {};
+        }
+    }
+
+    /**
      * Finish a metadata-only upload (no HVAC runtime records in the payload).
      *
      * Applies the freshly parsed presence/trait metadata through
@@ -2035,7 +2073,7 @@ class NestDataViewer {
      * already loaded, and always clears the processing state.
      */
     async applyMetadataOnlyUpload() {
-        this.applyPendingTakeoutMetadata();
+        this.applyTakeoutMetadataPatch();
 
         if (this.data.length > 0) {
             this.parseStats = null;
@@ -2043,8 +2081,9 @@ class NestDataViewer {
             this.updateAIDataPreview();
             this.updateAIActionState();
             this.updateDownloadButton();
-            await this.persistCurrentData();
         }
+
+        await this.persistCurrentData();
 
         this.mergeOnNextParse = false;
         this.showLoading(false);
