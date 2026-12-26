@@ -13,6 +13,11 @@
  *     logs no console errors.
  *  5) A failed upload clears the pending presence/trait staging slots so a
  *     subsequent sample load/upload cannot inherit them.
+ *  6) Replace-mode uploads of overlapping runtime files in different nested
+ *     paths keep one record per unique interval_start, both before and after
+ *     persisting/restoring the deduped payload.
+ *  7) A failed loadSampleData() preserves the previously loaded data,
+ *     presence events, and traits, and leaves isProcessing false.
  *
  * Uses node:test + node:assert/strict and drives the real app.js through the
  * shared VM harness. The harness leaves Worker undefined, so uploads run the
@@ -139,11 +144,11 @@ function fullTakeoutFolderFiles() {
 }
 
 /** HVAC-only file list (single HvacRuntime.jsonl). */
-function hvacOnlyFiles(intervalStart = '2026-04-01T08:00:00') {
+function hvacOnlyFiles(intervalStart = '2026-04-01T08:00:00', secondInterval = '2026-04-01T09:00:00') {
     return makeFileList([
         makeFile('HvacRuntime.jsonl', [
             hvacLine(intervalStart, { indoor_temp: 19.9 }),
-            hvacLine('2026-04-01T09:00:00', { indoor_temp: 20.2 })
+            hvacLine(secondInterval, { indoor_temp: 20.2 })
         ].join('\n'))
     ]);
 }
@@ -210,20 +215,20 @@ async function waitUntilIdle(viewer) {
 }
 
 /**
- * The harness leaves Worker undefined, so the constructor's auto-restore runs
- * restorePersistedData() -> prepareChartData(), which is a no-op without a
- * worker and leaves isProcessing/restoringFromStorage set. In a real browser
- * the worker pipeline would clear those flags; here we drive the same
- * non-worker fallback pipeline (which also resets restoringFromStorage via
- * persistCurrentData) so a subsequent upload is not short-circuited by the
- * isProcessing guard.
+ * Wait for the constructor's automatic restore to finish on its own: the
+ * workerless session runs restorePersistedData() -> startChartPipeline() ->
+ * prepareChartDataFallback(), and the fallback's chart chain ends with a
+ * 500ms setTimeout that flips isProcessing back to false. restoringFromStorage
+ * is cleared before the chart pipeline starts, so a subsequent upload is not
+ * short-circuited by the isProcessing guard.
  */
-async function finishRestorePipeline(viewer) {
-    const restored = await waitFor(() => viewer.data.length > 0, 10000);
-    if (!restored) return false;
-    viewer.prepareChartDataFallback();
-    await waitUntilIdle(viewer);
-    return !viewer.isProcessing && !viewer.restoringFromStorage;
+async function waitUntilRestoreIdle(viewer) {
+    const restored = await waitFor(
+        () => viewer.data.length > 0 && !viewer.isProcessing && !viewer.restoringFromStorage,
+        10000
+    );
+    await settle(50);
+    return restored;
 }
 
 function consoleErrors(ctx) {
@@ -242,10 +247,12 @@ test('HVAC-only upload after restoring a v2 payload with presence/traits resets 
     const viewer = ctx.createViewer();
 
     // The constructor kicks off restorePersistedData() without awaiting it.
-    // Drive the non-worker fallback pipeline to clear isProcessing so the
-    // subsequent upload is not short-circuited (see finishRestorePipeline).
-    const restored = await finishRestorePipeline(viewer);
-    assert.ok(restored, `v2 restore should populate data and finish (data=${viewer.data.length}, isProcessing=${viewer.isProcessing})`);
+    // The workerless session must reach the idle state on its own — no manual
+    // prepareChartDataFallback() driving (see waitUntilRestoreIdle).
+    const restored = await waitUntilRestoreIdle(viewer);
+    assert.ok(restored, `v2 restore should populate data and finish on its own (data=${viewer.data.length}, isProcessing=${viewer.isProcessing}, restoringFromStorage=${viewer.restoringFromStorage})`);
+    assert.equal(viewer.isProcessing, false, 'restore should leave isProcessing false');
+    assert.equal(viewer.restoringFromStorage, false, 'restore should leave restoringFromStorage false');
     assert.equal(viewer.data.length, seeded.data.length, 'restored record count should match the seeded payload');
 
     // Session is populated with the restored presence events and traits.
@@ -314,11 +321,20 @@ test('merge-mode HVAC-only upload retains previously loaded presence events and 
     assert.equal(viewer.presenceEvents.length, 2);
     assert.ok(viewer.currentTraits.ecoModeState, 'traits populated before merge upload');
 
-    // Merge mode must NOT reset: existing presence/traits survive.
+    // Merge mode must NOT reset: existing presence/traits survive. The second
+    // upload uses intervals that do NOT overlap the Takeout upload's
+    // (2026-03-01T08:00/09:00), so every record from both uploads must
+    // survive the merge in this workerless session.
+    const takeoutStarts = ['2026-03-01T08:00:00', '2026-03-01T09:00:00'];
+    const mergeStarts = ['2026-05-01T08:00:00', '2026-05-01T09:00:00'];
     viewer.uploadMode = 'merge';
-    await viewer.handleUploadFiles(hvacOnlyFiles(), 'file');
+    await viewer.handleUploadFiles(hvacOnlyFiles('2026-05-01T08:00:00', '2026-05-01T09:00:00'), 'file');
     await waitUntilIdle(viewer);
 
+    const expectedUnion = [...takeoutStarts, ...mergeStarts].sort();
+    const actualStarts = host(viewer.data.map(record => record.interval_start).sort());
+    assert.deepEqual(actualStarts, expectedUnion, 'merge should keep interval_start values from BOTH uploads');
+    assert.equal(viewer.data.length, new Set(expectedUnion).size, 'merged record count should equal the unique union');
     assert.ok(viewer.data.length > 0, 'data should be present after merge upload');
     assert.equal(viewer.presenceEvents.length, 2, 'merge mode should retain presence events');
     assert.equal(viewer.presenceEvents[0].structureMode, 'home');
@@ -328,6 +344,91 @@ test('merge-mode HVAC-only upload retains previously loaded presence events and 
     assert.deepEqual(host(viewer.currentTraits.ecoModeState), TRAIT_PAYLOADS.ecoModeState);
     assert.deepEqual(host(viewer.currentTraits.structureMode), TRAIT_PAYLOADS.structureMode);
     assert.equal(consoleErrors(ctx).length, 0, 'no console errors expected');
+});
+
+/* ------------------------------------------------------------------ */
+/* 3b) Replace-mode dedupe across nested runtime files               */
+/* ------------------------------------------------------------------ */
+
+test('replace-mode overlapping runtime files keep one record per unique interval_start, before and after persistence', async () => {
+    const ctx = createContext();
+    const viewer = ctx.createViewer();
+
+    // Two recognized runtime files in different nested paths with overlapping
+    // intervals: A+B in 2026, B+C in 2025. Replace mode must dedupe to 3
+    // unique interval_start values (B appears once), not 4.
+    const overlapFiles = makeFileList([
+        makeFile('HvacRuntime.jsonl', [
+            hvacLine('2026-01-01T08:00:00', { indoor_temp: 21.1 }),
+            hvacLine('2026-01-01T09:00:00', { indoor_temp: 21.2 })
+        ].join('\n'), { webkitRelativePath: 'Takeout/Nest/2026/HvacRuntime.jsonl' }),
+        makeFile('HvacRuntime.jsonl', [
+            hvacLine('2026-01-01T09:00:00', { indoor_temp: 22.2 }),
+            hvacLine('2026-01-01T10:00:00', { indoor_temp: 21.3 })
+        ].join('\n'), { webkitRelativePath: 'Takeout/Nest/2025/HvacRuntime.jsonl' })
+    ]);
+
+    viewer.uploadMode = 'replace';
+    await viewer.handleUploadFiles(overlapFiles, 'folder');
+    await waitUntilIdle(viewer);
+
+    const expectedStarts = ['2026-01-01T08:00:00', '2026-01-01T09:00:00', '2026-01-01T10:00:00'];
+    const startsBefore = viewer.data.map(record => record.interval_start);
+    assert.equal(viewer.data.length, 3, 'overlapping intervals should collapse to 3 unique records');
+    assert.deepEqual([...startsBefore].sort(), expectedStarts, 'unique interval_start set should match the union');
+    assert.equal(new Set(startsBefore).size, startsBefore.length, 'no interval_start should repeat');
+    assert.equal(viewer.isProcessing, false, 'replace upload should finish idle');
+
+    // Persist the deduped session and restore it into a fresh viewer: the
+    // restored payload must not collapse further or duplicate anything.
+    await viewer.persistCurrentData();
+    const storedPayload = ctx.localStorage.getItem(viewer.storageKey);
+    assert.ok(storedPayload, 'persistCurrentData should store the deduped payload');
+
+    const ctx2 = createContext();
+    ctx2.localStorage.setItem(viewer.storageKey, storedPayload);
+    const viewer2 = ctx2.createViewer();
+    const restored = await waitUntilRestoreIdle(viewer2);
+    assert.ok(restored, 'fresh viewer should restore the deduped payload on its own');
+
+    assert.equal(viewer2.data.length, 3, 'restored record count should match the deduped payload');
+    assert.deepEqual(host(viewer2.data.map(record => record.interval_start).sort()), expectedStarts, 'restored interval set should be identical (no post-restore collapse)');
+    const presence2 = host(viewer2.presenceEvents);
+    assert.equal(new Set(presence2.map(event => event.timestampMs)).size, presence2.length, 'restored presenceEvents should not be duplicated');
+    assert.equal(consoleErrors(ctx2).length, 0, 'restore should not log console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 3c) Failed sample load preserves the active session               */
+/* ------------------------------------------------------------------ */
+
+test('failed loadSampleData preserves previously loaded data, presence events, and traits', async () => {
+    const ctx = createContext({
+        fetch: async () => ({ ok: false, status: 500, text: async () => '' })
+    });
+    const viewer = ctx.createViewer();
+
+    // Populate the session with a full Takeout upload first.
+    await viewer.handleUploadFiles(makeFileList(fullTakeoutFolderFiles()), 'folder');
+    await waitUntilIdle(viewer);
+
+    const takeoutStarts = viewer.data.map(record => record.interval_start).sort();
+    const presenceBefore = host(viewer.presenceEvents);
+    const traitsBefore = host(viewer.currentTraits);
+    assert.ok(takeoutStarts.length > 0, 'Takeout upload should populate data');
+    assert.equal(presenceBefore.length, 2, 'presence populated before failed sample load');
+    assert.ok(Object.keys(traitsBefore).length > 0, 'traits populated before failed sample load');
+
+    // The harness fetch rejects/returns 500, so loadSampleData() hits its
+    // error path. A console error is expected here, so we do not assert on
+    // consoleErrors() for this test.
+    await viewer.loadSampleData();
+    await settle(50);
+
+    assert.deepEqual(viewer.data.map(record => record.interval_start).sort(), takeoutStarts, 'data should still hold the Takeout intervals');
+    assert.deepEqual(host(viewer.presenceEvents), presenceBefore, 'presenceEvents should survive the failed sample load');
+    assert.deepEqual(host(viewer.currentTraits), traitsBefore, 'currentTraits should survive the failed sample load');
+    assert.equal(viewer.isProcessing, false, 'failed sample load should leave isProcessing false');
 });
 
 /* ------------------------------------------------------------------ */
