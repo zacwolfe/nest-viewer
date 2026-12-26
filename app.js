@@ -79,6 +79,7 @@ class NestDataViewer {
         this.uploadWarnings = [];
         this.presenceEvents = [];
         this.currentTraits = {};
+        this.chartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
         this._setpointEventsCache = null;
@@ -1061,6 +1062,12 @@ class NestDataViewer {
             case 'chartDataReady':
                 this.updateProgressStep('stats');
                 this.timeSeriesData = data;
+                this.chartExtras = {
+                    setpointEvents: message.setpointEvents || [],
+                    presenceSpans: message.presenceSpans || [],
+                    presenceEvents: message.presenceEvents || this.presenceEvents || [],
+                    currentTraits: message.currentTraits || this.currentTraits || {}
+                };
                 
                 // Break up the work into smaller chunks
                 setTimeout(() => {
@@ -2010,6 +2017,77 @@ class NestDataViewer {
         return [...records].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
     }
 
+    getPresenceUtils() {
+        return typeof PresenceUtils !== 'undefined' ? PresenceUtils : (globalThis && globalThis.PresenceUtils) || null;
+    }
+
+    buildPreparedPoint(d) {
+        const utils = this.getPresenceUtils();
+        let presenceState = 'home';
+        if (utils && typeof utils.presenceStateFromRecord === 'function') {
+            presenceState = utils.presenceStateFromRecord(d);
+        } else {
+            const manual = d.manual_away_time;
+            const auto = d.auto_away_time;
+            if (typeof manual === 'number' && isFinite(manual) && manual !== 0) {
+                presenceState = 'manual-away';
+            } else if (typeof auto === 'number' && isFinite(auto) && auto !== 0) {
+                presenceState = 'auto-away';
+            }
+        }
+        const optionalTemp = (value) => (value === null || value === undefined) ? null : this.getTemperatureForDisplay(value);
+        return {
+            x: d.timestamp,
+            indoorTemp: this.getTemperatureForDisplay(d.indoor_temp),
+            outdoorTemp: this.getTemperatureForDisplay(d.outdoor_temp),
+            coolingTarget: this.getTemperatureForDisplay(d.cooling_target),
+            heatingTarget: this.getTemperatureForDisplay(d.heating_target),
+            indoorHumidity: d.indoor_humidity,
+            outdoorHumidity: d.outdoor_humidity,
+            coolingTime: d.cooling_time / 60,
+            heatingTime: d.heating_time / 60,
+            autoAwayTime: (typeof d.auto_away_time === 'number' && isFinite(d.auto_away_time)) ? d.auto_away_time : 0,
+            manualAwayTime: (typeof d.manual_away_time === 'number' && isFinite(d.manual_away_time)) ? d.manual_away_time : 0,
+            presenceState: presenceState,
+            schedHeatingTarget: optionalTemp(d.sched_heating_target),
+            schedCoolingTarget: optionalTemp(d.sched_cooling_target),
+            awayHeatingTemp: optionalTemp(d.away_heating_temp),
+            awayCoolingTemp: optionalTemp(d.away_cooling_temp)
+        };
+    }
+
+    buildChartExtras(records = this.data) {
+        let setpointEvents = [];
+        let presenceSpans = [];
+        try {
+            const utils = this.getPresenceUtils();
+            if (utils && typeof utils.deriveSetpointEvents === 'function') {
+                const derived = utils.deriveSetpointEvents(records);
+                if (Array.isArray(derived)) {
+                    setpointEvents = derived;
+                }
+            }
+            if (utils && typeof utils.buildPresenceSpans === 'function') {
+                const spans = utils.buildPresenceSpans(records);
+                if (Array.isArray(spans)) {
+                    presenceSpans = spans;
+                }
+            }
+        } catch (error) {
+            setpointEvents = [];
+            presenceSpans = [];
+        }
+        if (setpointEvents.length === 0 && Array.isArray(this.setpointEvents)) {
+            setpointEvents = this.setpointEvents;
+        }
+        return {
+            setpointEvents: setpointEvents,
+            presenceSpans: presenceSpans,
+            presenceEvents: this.presenceEvents || [],
+            currentTraits: this.currentTraits || {}
+        };
+    }
+
     get setpointEvents() {
         if (this._setpointEventsSource === this.data && Array.isArray(this._setpointEventsCache)) {
             return this._setpointEventsCache;
@@ -2165,7 +2243,9 @@ class NestDataViewer {
                 type: 'prepareChartData',
                 data: {
                     rawData: this.data,
-                    temperatureUnit: this.temperatureUnit
+                    temperatureUnit: this.temperatureUnit,
+                    presenceEvents: this.presenceEvents || [],
+                    currentTraits: this.currentTraits || {}
                 }
             });
         }
@@ -2182,17 +2262,8 @@ class NestDataViewer {
 
         // Prepare chart data synchronously (fallback)
         setTimeout(() => {
-            this.timeSeriesData = this.data.map(d => ({
-                x: d.timestamp,
-                indoorTemp: this.getTemperatureForDisplay(d.indoor_temp),
-                outdoorTemp: this.getTemperatureForDisplay(d.outdoor_temp),
-                coolingTarget: this.getTemperatureForDisplay(d.cooling_target),
-                heatingTarget: this.getTemperatureForDisplay(d.heating_target),
-                indoorHumidity: d.indoor_humidity,
-                outdoorHumidity: d.outdoor_humidity,
-                coolingTime: d.cooling_time / 60,
-                heatingTime: d.heating_time / 60
-            }));
+            this.timeSeriesData = this.data.map(d => this.buildPreparedPoint(d));
+            this.chartExtras = this.buildChartExtras(this.data);
             
             this.updateProgressStep('stats');
             setTimeout(() => {
@@ -2424,17 +2495,7 @@ class NestDataViewer {
         const dataToUse = this.filteredData.length > 0 ? this.filteredData : this.data;
         if (this.timeSeriesData.length === 0 || this.timeSeriesData.length !== dataToUse.length) {
             // Regenerate time series data if needed
-            return dataToUse.map(d => ({
-                x: d.timestamp,
-                indoorTemp: this.getTemperatureForDisplay(d.indoor_temp),
-                outdoorTemp: this.getTemperatureForDisplay(d.outdoor_temp),
-                coolingTarget: this.getTemperatureForDisplay(d.cooling_target),
-                heatingTarget: this.getTemperatureForDisplay(d.heating_target),
-                indoorHumidity: d.indoor_humidity,
-                outdoorHumidity: d.outdoor_humidity,
-                coolingTime: d.cooling_time / 60,
-                heatingTime: d.heating_time / 60
-            }));
+            return dataToUse.map(d => this.buildPreparedPoint(d));
         }
         
         // Filter existing time series data if we have time filtering
