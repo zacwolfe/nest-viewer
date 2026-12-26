@@ -333,3 +333,333 @@ test('prepared points keep the chart-consumed shape and unit conversions', async
     assert.equal(point.indoorHumidity, record.indoor_humidity);
     assert.equal(point.outdoorHumidity, record.outdoor_humidity);
 });
+/* ------------------------------------------------------------------ */
+/* 6) Range filtering: applyDateFilter / applyQuickFilter /            */
+/*    applyDateFilterFromChart / onChartInteraction / reset paths      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Build a viewer whose records span three days with presence alternating
+ * home -> auto-away -> manual-away -> home and heating-target transitions, so
+ * chartExtras.presenceSpans has multiple spans and setpoint/presence events
+ * land both inside and outside a middle window.
+ */
+async function makeRangeViewer() {
+    const { ctx, viewer } = makeViewer();
+
+    const specs = [
+        // [interval_start, heating_target, presence]
+        ['2025-01-01T00:00:00Z', 20, 'home'],
+        ['2025-01-01T06:00:00Z', 20, 'auto-away'],
+        ['2025-01-01T12:00:00Z', 18, 'manual-away'],
+        ['2025-01-01T18:00:00Z', 18, 'home'],
+        ['2025-01-02T00:00:00Z', 22, 'home'],
+        ['2025-01-02T06:00:00Z', 22, 'auto-away'],
+        ['2025-01-02T12:00:00Z', 22, 'manual-away'],
+        ['2025-01-02T18:00:00Z', 22, 'home'],
+        ['2025-01-03T00:00:00Z', 22, 'home'],
+        ['2025-01-03T06:00:00Z', 19, 'auto-away'],
+        ['2025-01-03T12:00:00Z', 19, 'manual-away'],
+        ['2025-01-03T18:00:00Z', 19, 'home'],
+    ];
+    viewer.data = specs.map(([intervalStart, heatingTarget, presence]) => makeRecord({
+        interval_start: intervalStart,
+        heating_target: heatingTarget,
+        auto_away_time: presence === 'auto-away' ? 600 : 0,
+        manual_away_time: presence === 'manual-away' ? 900 : 0,
+    }));
+
+    // Presence events straddling the middle window (01-02T00:00 .. 01-03T00:00).
+    viewer.presenceEvents = [
+        { timestampMs: Date.parse('2025-01-01T06:00:00Z'), structureMode: 'away' },
+        { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away' },
+        { timestampMs: Date.parse('2025-01-03T06:00:00Z'), structureMode: 'away' },
+    ];
+    viewer.currentTraits = { home_occupancy: false };
+
+    viewer.prepareChartDataFallback();
+    await settle();
+
+    const extras = viewer.chartExtras;
+    assert.ok(extras.presenceSpans.length >= 4, 'records should derive multiple presence spans');
+    assert.ok(extras.setpointEvents.length >= 3, 'heating-target changes should derive setpoint events');
+    assert.equal(extras.presenceEvents.length, 3);
+    return { ctx, viewer };
+}
+
+const MS_0102 = Date.parse('2025-01-02T00:00:00Z');
+const MS_0103 = Date.parse('2025-01-03T00:00:00Z');
+
+/** Assert a filtered extras bundle restricts AND clips spans/events to [startMs, endMs]. */
+function assertExtrasRestrictedToWindow(extras, startMs, endMs, { expectSome = true } = {}) {
+    assert.ok(Array.isArray(extras.presenceSpans));
+    assert.ok(Array.isArray(extras.setpointEvents));
+    assert.ok(Array.isArray(extras.presenceEvents));
+
+    for (const span of extras.presenceSpans) {
+        assert.ok(span.startMs >= startMs, `clipped span start ${span.startMs} escaped below range start ${startMs}`);
+        assert.ok(span.endMs <= endMs, `clipped span end ${span.endMs} escaped above range end ${endMs}`);
+        assert.equal(span.start, new Date(span.startMs).toISOString());
+        assert.equal(span.end, new Date(span.endMs).toISOString());
+        assert.ok(['home', 'auto-away', 'manual-away'].includes(span.state));
+    }
+    if (expectSome) {
+        assert.ok(extras.presenceSpans.length > 0, 'the middle window should keep at least one overlapping span');
+    }
+
+    const eventMs = (event) => {
+        if (typeof event.timestampMs === 'number') return event.timestampMs;
+        if (typeof event.timestamp === 'number') return event.timestamp;
+        return Date.parse(event.timestamp);
+    };
+    for (const event of extras.setpointEvents) {
+        const ms = eventMs(event);
+        assert.ok(ms >= startMs && ms <= endMs,
+            `setpoint event at ${new Date(ms).toISOString()} escaped the window`);
+    }
+    for (const event of extras.presenceEvents) {
+        const ms = eventMs(event);
+        assert.ok(ms >= startMs && ms <= endMs,
+            `presence event at ${new Date(ms).toISOString()} escaped the window`);
+    }
+}
+
+test('applyDateFilter() restricts and clips spans and events to the middle window', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    const fullSpans = viewer.chartExtras.presenceSpans;
+    const fullSetpoints = viewer.chartExtras.setpointEvents;
+    const fullPresenceEvents = viewer.chartExtras.presenceEvents;
+    const traitsBefore = viewer.chartExtras.currentTraits;
+
+    // Narrow the date inputs to the middle window (UTC-explicit ISO values).
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    assert.equal(viewer.activeDateRange.startMs, MS_0102);
+    assert.equal(viewer.activeDateRange.endMs, MS_0103);
+
+    const filtered = viewer.filteredChartExtras;
+    assertExtrasRestrictedToWindow(filtered, MS_0102, MS_0103);
+
+    // Spans entirely outside the window are dropped; overlapping ones clipped.
+    // Full spans overlapping [01-02T00:00, 01-03T00:00]:
+    //   home [01-01T18:00, 01-02T06:00) -> clipped to [01-02T00:00, 01-02T06:00)
+    //   auto-away [01-02T06:00, 01-02T12:00) kept whole
+    //   manual-away [01-02T12:00, 01-02T18:00) kept whole
+    //   home [01-02T18:00, 01-03T00:00) kept whole
+    assert.equal(filtered.presenceSpans.length, 4);
+    const expected = [
+        ['home', MS_0102, Date.parse('2025-01-02T06:00:00Z')],
+        ['auto-away', Date.parse('2025-01-02T06:00:00Z'), Date.parse('2025-01-02T12:00:00Z')],
+        ['manual-away', Date.parse('2025-01-02T12:00:00Z'), Date.parse('2025-01-02T18:00:00Z')],
+        ['home', Date.parse('2025-01-02T18:00:00Z'), MS_0103],
+    ];
+    filtered.presenceSpans.forEach((span, index) => {
+        const [state, startMs, endMs] = expected[index];
+        assert.equal(span.state, state, `span ${index} state`);
+        assert.equal(span.startMs, startMs, `span ${index} clipped startMs`);
+        assert.equal(span.endMs, endMs, `span ${index} clipped endMs`);
+        assert.equal(span.start, new Date(startMs).toISOString());
+        assert.equal(span.end, new Date(endMs).toISOString());
+    });
+
+    // The first surviving span is a clipped copy of the full home span that
+    // straddled the window start — proof clipping recomputes ISO bounds.
+    const straddling = fullSpans.find(span => span.startMs < MS_0102 && span.endMs > MS_0102);
+    assert.ok(straddling, 'the full bundle should contain a span straddling the window start');
+    assert.equal(filtered.presenceSpans[0].startMs, MS_0102);
+    assert.notEqual(filtered.presenceSpans[0].start, straddling.start);
+
+    // Events restricted to the window: setpoint 18->22 at 01-02T00:00 only;
+    // presence event at 01-02T06:00 only.
+    assert.equal(filtered.setpointEvents.length, 1);
+    assert.equal(Date.parse(filtered.setpointEvents[0].timestamp), MS_0102);
+    assert.equal(filtered.presenceEvents.length, 1);
+    assert.equal(filtered.presenceEvents[0].timestampMs, Date.parse('2025-01-02T06:00:00Z'));
+
+    // currentTraits passes through unchanged.
+    assert.equal(filtered.currentTraits, traitsBefore);
+    assert.equal(filtered.currentTraits, viewer.currentTraits);
+
+    // Full bundle untouched.
+    assert.equal(viewer.chartExtras.presenceSpans.length, fullSpans.length);
+    assert.equal(viewer.chartExtras.setpointEvents.length, fullSetpoints.length);
+    assert.equal(viewer.chartExtras.presenceEvents.length, fullPresenceEvents.length);
+});
+
+test('applyQuickFilter() matches the equivalent date filter and keeps points/extras on one window', async () => {
+    // Baseline: date filter on the same window the quick filter produces
+    // (last record 2025-01-03T18:00Z, one day back => 2025-01-02T18:00Z).
+    const base = await makeRangeViewer();
+    base.ctx.document.getElementById('startDate').value = '2025-01-02T18:00:00Z';
+    base.ctx.document.getElementById('endDate').value = '2025-01-03T18:00:00Z';
+    base.viewer.applyDateFilter();
+    const dateFiltered = base.viewer.filteredChartExtras;
+
+    // Same window through the quick filter: 1 day back from the last record.
+    const { viewer } = await makeRangeViewer();
+    viewer.applyQuickFilter(1);
+
+    assert.ok(viewer.activeDateRange, 'applyQuickFilter should set an active range');
+    const lastMs = viewer.data[viewer.data.length - 1].timestamp.getTime();
+    assert.equal(viewer.activeDateRange.endMs, lastMs);
+    assert.equal(viewer.activeDateRange.startMs, lastMs - 24 * 60 * 60 * 1000);
+
+    const quickFiltered = viewer.filteredChartExtras;
+    assertExtrasRestrictedToWindow(quickFiltered,
+        viewer.activeDateRange.startMs, viewer.activeDateRange.endMs);
+
+    // Same window => same span/event counts as the equivalent date filter.
+    assert.equal(quickFiltered.presenceSpans.length, dateFiltered.presenceSpans.length);
+    assert.equal(quickFiltered.setpointEvents.length, dateFiltered.setpointEvents.length);
+    assert.equal(quickFiltered.presenceEvents.length, dateFiltered.presenceEvents.length);
+    quickFiltered.presenceSpans.forEach((span, index) => {
+        assert.equal(span.state, dateFiltered.presenceSpans[index].state);
+        assert.equal(span.startMs, dateFiltered.presenceSpans[index].startMs);
+        assert.equal(span.endMs, dateFiltered.presenceSpans[index].endMs);
+    });
+
+    // Filtered points describe the same window as the extras bundle.
+    const points = viewer.getFilteredTimeSeriesData();
+    assert.ok(points.length > 0);
+    const { startMs, endMs } = viewer.activeDateRange;
+    for (const point of points) {
+        const x = point.x.getTime();
+        assert.ok(x >= startMs && x <= endMs,
+            `filtered point x ${new Date(x).toISOString()} escaped the quick-filter window`);
+    }
+
+    // getFilteredChartExtras() is the active (filtered) bundle while a range
+    // is set, and every surviving span overlaps at least one filtered point.
+    const extras = viewer.getFilteredChartExtras();
+    assert.equal(extras, quickFiltered);
+    const pointTimes = points.map(p => p.x.getTime());
+    for (const span of extras.presenceSpans) {
+        const overlapsPoint = pointTimes.some(t => t >= span.startMs && t <= span.endMs);
+        assert.ok(overlapsPoint,
+            `span [${new Date(span.startMs).toISOString()}, ${new Date(span.endMs).toISOString()}] overlaps no filtered point`);
+    }
+});
+
+test('applyDateFilterFromChart() and onChartInteraction() restrict extras to the zoomed bounds', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    const zoomStart = new Date(Date.parse('2025-01-02T03:00:00Z'));
+    const zoomEnd = new Date(Date.parse('2025-01-02T15:00:00Z'));
+    const startMs = zoomStart.getTime();
+    const endMs = zoomEnd.getTime();
+
+    // applyDateFilterFromChart: synchronous restriction of spans/events.
+    viewer.applyDateFilterFromChart(zoomStart, zoomEnd);
+    assert.ok(viewer.activeDateRange);
+    assert.equal(viewer.activeDateRange.startMs, startMs);
+    assert.equal(viewer.activeDateRange.endMs, endMs);
+    assertExtrasRestrictedToWindow(viewer.filteredChartExtras, startMs, endMs);
+    assert.ok(viewer.filteredChartExtras.presenceSpans.length > 0);
+
+    // onChartInteraction: reads chart.scales.x.min/max and assigns the
+    // synchronous filteredChartExtras immediately.
+    viewer.onChartInteraction({
+        scales: { x: { min: startMs, max: endMs } },
+    });
+    assert.equal(viewer.activeDateRange.startMs, startMs);
+    assert.equal(viewer.activeDateRange.endMs, endMs);
+    assertExtrasRestrictedToWindow(viewer.filteredChartExtras, startMs, endMs);
+
+    // Flush the debounced applyDateFilterFromChart and re-assert the same
+    // window is still in force.
+    await sleep(150);
+    assertExtrasRestrictedToWindow(viewer.filteredChartExtras, startMs, endMs);
+    assert.equal(viewer.activeDateRange.startMs, startMs);
+    assert.equal(viewer.activeDateRange.endMs, endMs);
+});
+
+test('resetDateFilter() and resetAllChartsZoom() restore full extras as copies and clear the range', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    const fullExtras = viewer.chartExtras;
+
+    // Narrow first so there is something to reset.
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+    assert.ok(viewer.filteredChartExtras.presenceSpans.length < fullExtras.presenceSpans.length);
+
+    viewer.resetDateFilter();
+    assert.equal(viewer.activeDateRange, null, 'resetDateFilter clears the active range');
+    const restored = viewer.filteredChartExtras;
+    assert.equal(restored.presenceSpans.length, fullExtras.presenceSpans.length);
+    assert.equal(restored.setpointEvents.length, fullExtras.setpointEvents.length);
+    assert.equal(restored.presenceEvents.length, fullExtras.presenceEvents.length);
+    // Copies, not aliases: mutating the restored arrays cannot touch the full bundle.
+    assert.notEqual(restored.presenceSpans, fullExtras.presenceSpans);
+    assert.notEqual(restored.setpointEvents, fullExtras.setpointEvents);
+    assert.notEqual(restored.presenceEvents, fullExtras.presenceEvents);
+    restored.presenceSpans.push({ state: 'mutated' });
+    assert.equal(fullExtras.presenceSpans.length, viewer.chartExtras.presenceSpans.length);
+    assert.equal(restored.presenceSpans.length, fullExtras.presenceSpans.length + 1);
+    assert.equal(restored.currentTraits, fullExtras.currentTraits);
+    // With no active range the consumer getter serves the full bundle again.
+    assert.equal(viewer.getFilteredChartExtras(), viewer.chartExtras);
+    assert.equal(viewer.getFilteredChartExtras().presenceSpans.length, fullExtras.presenceSpans.length);
+
+    // Narrow again, then reset through resetAllChartsZoom().
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+    viewer.resetAllChartsZoom();
+    assert.equal(viewer.activeDateRange, null, 'resetAllChartsZoom clears the active range');
+    const zoomRestored = viewer.filteredChartExtras;
+    assert.equal(zoomRestored.presenceSpans.length, fullExtras.presenceSpans.length);
+    assert.equal(zoomRestored.setpointEvents.length, fullExtras.setpointEvents.length);
+    assert.equal(zoomRestored.presenceEvents.length, fullExtras.presenceEvents.length);
+    assert.notEqual(zoomRestored.presenceSpans, fullExtras.presenceSpans);
+    assert.notEqual(zoomRestored.setpointEvents, fullExtras.setpointEvents);
+    assert.notEqual(zoomRestored.presenceEvents, fullExtras.presenceEvents);
+});
+
+test('filterDerivedExtras() treats open/NaN bounds as unfiltered and degrades safely without chartExtras', async () => {
+    const { viewer } = await makeRangeViewer();
+    const fullExtras = viewer.chartExtras;
+
+    // Open bounds: everything passes through (unclipped copies).
+    const open = viewer.filterDerivedExtras(undefined, undefined);
+    assert.equal(open.presenceSpans.length, fullExtras.presenceSpans.length);
+    assert.equal(open.setpointEvents.length, fullExtras.setpointEvents.length);
+    assert.equal(open.presenceEvents.length, fullExtras.presenceEvents.length);
+    open.presenceSpans.forEach((span, index) => {
+        assert.equal(span.startMs, fullExtras.presenceSpans[index].startMs);
+        assert.equal(span.endMs, fullExtras.presenceSpans[index].endMs);
+    });
+
+    // NaN bounds: same open-range behavior.
+    const nan = viewer.filterDerivedExtras(NaN, NaN);
+    assert.equal(nan.presenceSpans.length, fullExtras.presenceSpans.length);
+    assert.equal(nan.setpointEvents.length, fullExtras.setpointEvents.length);
+    assert.equal(nan.presenceEvents.length, fullExtras.presenceEvents.length);
+
+    // Half-open bounds still filter on the bounded side only.
+    const halfOpen = viewer.filterDerivedExtras(MS_0102, undefined);
+    for (const span of halfOpen.presenceSpans) {
+        assert.ok(span.endMs > MS_0102, 'half-open filtering keeps only spans past the start bound');
+    }
+    assert.ok(halfOpen.presenceSpans.length > 0);
+
+    // Missing chartExtras degrades to empty arrays without throwing.
+    const bare = makeViewer().viewer;
+    bare.chartExtras = undefined;
+    const degraded = bare.filterDerivedExtras(MS_0102, MS_0103);
+    assert.equal(degraded.presenceSpans.length, 0);
+    assert.equal(degraded.setpointEvents.length, 0);
+    assert.equal(degraded.presenceEvents.length, 0);
+    assert.equal(degraded.currentTraits && typeof degraded.currentTraits, 'object');
+    assert.equal(Object.keys(degraded.currentTraits).length, 0);
+    const degradedOpen = bare.filterDerivedExtras(undefined, undefined);
+    assert.equal(degradedOpen.presenceSpans.length, 0);
+    assert.equal(degradedOpen.setpointEvents.length, 0);
+    assert.equal(degradedOpen.presenceEvents.length, 0);
+});
