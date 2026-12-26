@@ -492,6 +492,158 @@ test('HVAC-only upload leaves presenceEvents empty, currentTraits empty, no cons
     assert.equal(consoleErrors.length, 0, 'HVAC-only upload should produce no console errors');
 });
 
+/* ------------------------------------------------------------------ */
+/* 6) Standalone metadata-only uploads via handleUploadFiles          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Poll until the viewer finishes processing after an upload. The fallback
+ * chart pipeline clears `isProcessing` only after its setTimeout chain
+ * completes, so tests wait for that instead of assuming a fixed delay.
+ */
+async function waitForIdle(viewer, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (viewer.data.length > 0 && !viewer.isProcessing) {
+            return;
+        }
+        await settle(25);
+    }
+    throw new Error('Viewer never became idle after upload');
+}
+
+test('standalone presence upload after HVAC upload leaves HVAC records unchanged and applies presence', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // First upload: HVAC runtime records.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime.jsonl', [
+            hvacLine('2026-03-01T08:00:00'),
+            hvacLine('2026-03-01T09:00:00')
+        ].join('\n'))
+    ]), 'file');
+    await waitForIdle(viewer);
+
+    const hvacBefore = viewer.data.map(record => record.interval_start).sort();
+    assert.equal(hvacBefore.length, 2);
+
+    // Second upload: presence metadata only, no HVAC text.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', [
+            presenceLine('2026-03-01T10:00:00', 'home'),
+            presenceLine('2026-03-01T14:00:00', 'away')
+        ].join('\n'))
+    ]), 'file');
+    await settle();
+
+    // HVAC records are untouched: same count and same sorted interval_start values.
+    assert.equal(viewer.data.length, 2);
+    assert.deepEqual(viewer.data.map(record => record.interval_start).sort(), hvacBefore);
+
+    // Presence metadata applied with UTC timestamps (time lacks trailing Z).
+    assert.equal(viewer.presenceEvents.length, 2);
+    assert.equal(viewer.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(viewer.presenceEvents[0].structureMode, 'home');
+    assert.equal(viewer.presenceEvents[1].timestampMs, Date.parse('2026-03-01T14:00:00Z'));
+    assert.equal(viewer.presenceEvents[1].structureMode, 'away');
+
+    assert.equal(viewer.isProcessing, false);
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'metadata-only upload should produce no console errors');
+});
+
+test('standalone trait upload after HVAC upload leaves HVAC records unchanged and applies the trait', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // First upload: HVAC runtime records.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime.jsonl', [
+            hvacLine('2026-03-01T08:00:00'),
+            hvacLine('2026-03-01T09:00:00')
+        ].join('\n'))
+    ]), 'file');
+    await waitForIdle(viewer);
+
+    const hvacBefore = viewer.data.map(record => record.interval_start).sort();
+    assert.equal(hvacBefore.length, 2);
+
+    // Second upload: trait snapshot only, no HVAC text.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('TargetTemperatureSettingsTrait.jsonl',
+            traitFileContent(TRAIT_PAYLOADS.targetTemperatureSettings))
+    ]), 'file');
+    await settle();
+
+    // HVAC records are untouched: same count and same sorted interval_start values.
+    assert.equal(viewer.data.length, 2);
+    assert.deepEqual(viewer.data.map(record => record.interval_start).sort(), hvacBefore);
+
+    // Trait snapshot landed in currentTraits.
+    assert.deepEqual(
+        host(viewer.currentTraits.targetTemperatureSettings),
+        TRAIT_PAYLOADS.targetTemperatureSettings
+    );
+
+    assert.equal(viewer.isProcessing, false);
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'metadata-only upload should produce no console errors');
+});
+
+test('standalone metadata upload on a fresh session completes with empty data and applied metadata', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // Fresh session: no prior HVAC data at all.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', presenceLine('2026-03-01T10:00:00', 'home'))
+    ]), 'file');
+    await settle();
+
+    assert.equal(viewer.isProcessing, false);
+    assert.equal(viewer.data.length, 0);
+    assert.equal(viewer.presenceEvents.length, 1);
+    assert.equal(viewer.presenceEvents[0].timestampMs, Date.parse('2026-03-01T10:00:00Z'));
+    assert.equal(viewer.presenceEvents[0].structureMode, 'home');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'metadata-only upload on a fresh session should produce no console errors');
+});
+
+test('metadata-only uploads are never reported as parse failures', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // Fresh session: standalone presence file.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', presenceLine('2026-03-01T10:00:00', 'home'))
+    ]), 'file');
+    await settle();
+
+    // Session with HVAC data: standalone trait file.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime.jsonl', hvacLine('2026-03-01T08:00:00'))
+    ]), 'file');
+    await waitForIdle(viewer);
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('TargetTemperatureSettingsTrait.jsonl',
+            traitFileContent(TRAIT_PAYLOADS.targetTemperatureSettings))
+    ]), 'file');
+    await settle();
+
+    // Session with HVAC data: standalone presence file.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('structuremode.jsonl', presenceLine('2026-03-01T14:00:00', 'away'))
+    ]), 'file');
+    await settle();
+
+    const parseFailureLogs = logs.filter(entry =>
+        JSON.stringify(entry.args).includes('No valid data found')
+    );
+    assert.deepEqual(parseFailureLogs, [], 'no log entry may contain "No valid data found" for metadata-only uploads');
+});
+
 test('HVAC-only upload via worker parseComplete message applies empty presence state', () => {
     const { createViewer, logs } = createContext();
     const viewer = createViewer();
