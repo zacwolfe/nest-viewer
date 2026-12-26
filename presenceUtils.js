@@ -156,6 +156,23 @@
     return merged;
   };
 
+  // Classify a single record's presence state. Precedence is manual > auto
+  // > home: 'manual-away' when manual_away_time is a finite non-zero number,
+  // else 'auto-away' when auto_away_time is a finite non-zero number, else
+  // 'home'. Non-object input and missing/zero/NaN/non-numeric counters all
+  // resolve to 'home'. Never throws.
+  utils.presenceStateFromRecord = function (record) {
+    if (!record || typeof record !== 'object') return 'home';
+
+    function awayActive(value) {
+      return typeof value === 'number' && isFinite(value) && value !== 0;
+    }
+
+    if (awayActive(record.manual_away_time)) return 'manual-away';
+    if (awayActive(record.auto_away_time)) return 'auto-away';
+    return 'home';
+  };
+
   // Derive setpoint-change events from parsed HVAC records.
   // Each record may carry `timestamp` (Date/number/string) or `interval_start`,
   // plus heating_target/cooling_target/indoor_temp and optional away/schedule
@@ -188,11 +205,7 @@
     }
 
     function presenceAt(rec) {
-      var manual = num(rec.manual_away_time);
-      var auto = num(rec.auto_away_time);
-      if (manual !== null && manual !== 0) return 'manual-away';
-      if (auto !== null && auto !== 0) return 'auto-away';
-      return 'home';
+      return utils.presenceStateFromRecord(rec);
     }
 
     function awayActive(rec) {
@@ -274,6 +287,86 @@
       return Date.parse(a.timestamp) - Date.parse(b.timestamp);
     });
     return events;
+  };
+
+  // Build contiguous presence spans from HVAC records. Timestamps are
+  // normalized exactly like deriveSetpointEvents (rec.timestamp else
+  // rec.interval_start; Date/number/string accepted); records with
+  // unparseable timestamps and non-objects are dropped. Records are sorted
+  // ascending and classified with presenceStateFromRecord; consecutive
+  // records sharing the same state merge into one span. Returns spans
+  // { startMs, endMs, start, end, state } sorted by startMs, contiguous and
+  // non-overlapping; the final span ends at its record's startMs +
+  // intervalMs (options.defaultIntervalMs when a finite number, else
+  // 900000). `start`/`end` are ISO strings so spans survive postMessage/JSON.
+  // Non-array input returns []. Never throws.
+  utils.buildPresenceSpans = function (records, options) {
+    if (!Array.isArray(records)) return [];
+    options = options || {};
+    var intervalMs = typeof options.defaultIntervalMs === 'number' &&
+      isFinite(options.defaultIntervalMs)
+      ? options.defaultIntervalMs
+      : 900000;
+
+    function toMs(value) {
+      if (value instanceof Date) {
+        var t = value.getTime();
+        return isNaN(t) ? null : t;
+      }
+      if (typeof value === 'number') {
+        return isFinite(value) ? value : null;
+      }
+      if (typeof value === 'string' && value) {
+        var parsed = Date.parse(value);
+        return isNaN(parsed) ? null : parsed;
+      }
+      return null;
+    }
+
+    // Normalize records to { ms, state }, dropping malformed entries.
+    var normalized = [];
+    for (var i = 0; i < records.length; i++) {
+      var rec = records[i];
+      if (!rec || typeof rec !== 'object') continue;
+      var ms = toMs(rec.timestamp);
+      if (ms === null) ms = toMs(rec.interval_start);
+      if (ms === null) continue;
+      normalized.push({ ms: ms, state: utils.presenceStateFromRecord(rec) });
+    }
+    normalized.sort(function (a, b) { return a.ms - b.ms; });
+
+    var spans = [];
+    for (i = 0; i < normalized.length; i++) {
+      var cur = normalized[i];
+      var last = spans.length > 0 ? spans[spans.length - 1] : null;
+      if (last && last.state === cur.state) {
+        // Consecutive same-state record: extend the current span.
+        last.endMs = cur.ms;
+        last.end = new Date(cur.ms).toISOString();
+      } else {
+        // State change: close the previous span at this record's timestamp.
+        if (last) {
+          last.endMs = cur.ms;
+          last.end = new Date(cur.ms).toISOString();
+        }
+        spans.push({
+          startMs: cur.ms,
+          endMs: cur.ms,
+          start: new Date(cur.ms).toISOString(),
+          end: new Date(cur.ms).toISOString(),
+          state: cur.state
+        });
+      }
+    }
+
+    // Final span ends at its record's startMs + intervalMs.
+    if (spans.length > 0) {
+      var finalSpan = spans[spans.length - 1];
+      finalSpan.endMs = finalSpan.startMs + intervalMs;
+      finalSpan.end = new Date(finalSpan.endMs).toISOString();
+    }
+
+    return spans;
   };
 
   // Serialize app state into a v2 persisted payload:

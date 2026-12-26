@@ -340,3 +340,125 @@ test('deserializePersistedState returns null for garbage payloads', () => {
     assert.equal(deserializePersistedState({ version: 99, data: [] }), null);
     assert.equal(deserializePersistedState({ version: 2, data: 'not json' }), null);
 });
+// ---------------------------------------------------------------------------
+// presenceStateFromRecord
+// ---------------------------------------------------------------------------
+
+test('presenceStateFromRecord applies manual > auto > home precedence', () => {
+    const { presenceStateFromRecord } = require('../presenceUtils');
+    assert.equal(presenceStateFromRecord({ manual_away_time: 3600 }), 'manual-away');
+    assert.equal(presenceStateFromRecord({ auto_away_time: 3600 }), 'auto-away');
+    // Manual wins when both counters are set.
+    assert.equal(
+        presenceStateFromRecord({ manual_away_time: 100, auto_away_time: 200 }),
+        'manual-away'
+    );
+    assert.equal(presenceStateFromRecord({}), 'home');
+});
+
+test('presenceStateFromRecord resolves missing/zero/NaN/non-numeric counters to home', () => {
+    const { presenceStateFromRecord } = require('../presenceUtils');
+    assert.equal(presenceStateFromRecord({ manual_away_time: 0, auto_away_time: 0 }), 'home');
+    assert.equal(presenceStateFromRecord({ manual_away_time: NaN }), 'home');
+    assert.equal(presenceStateFromRecord({ auto_away_time: NaN }), 'home');
+    assert.equal(presenceStateFromRecord({ manual_away_time: '3600' }), 'home');
+    assert.equal(presenceStateFromRecord({ auto_away_time: null }), 'home');
+    assert.equal(presenceStateFromRecord({ manual_away_time: 0, auto_away_time: 3600 }), 'auto-away');
+    // Non-object input never throws.
+    assert.equal(presenceStateFromRecord(null), 'home');
+    assert.equal(presenceStateFromRecord(undefined), 'home');
+    assert.equal(presenceStateFromRecord(42), 'home');
+    assert.equal(presenceStateFromRecord('home'), 'home');
+});
+
+// ---------------------------------------------------------------------------
+// buildPresenceSpans
+// ---------------------------------------------------------------------------
+
+test('buildPresenceSpans merges consecutive same-state records into one span', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    const records = [
+        { timestamp: new Date('2026-01-01T00:00:00Z') },
+        { timestamp: new Date('2026-01-01T00:15:00Z') },
+        { timestamp: new Date('2026-01-01T00:30:00Z') }
+    ];
+    const spans = buildPresenceSpans(records);
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].state, 'home');
+    assert.equal(spans[0].startMs, Date.parse('2026-01-01T00:00:00Z'));
+    // Final span ends at its record's startMs + default 15-min interval.
+    assert.equal(spans[0].endMs, Date.parse('2026-01-01T00:00:00Z') + 900000);
+    assert.equal(spans[0].start, '2026-01-01T00:00:00.000Z');
+    assert.equal(spans[0].end, '2026-01-01T00:15:00.000Z');
+});
+
+test('buildPresenceSpans produces separate spans for state alternation', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    const records = [
+        { timestamp: new Date('2026-01-01T00:00:00Z') },
+        { timestamp: new Date('2026-01-01T00:15:00Z'), auto_away_time: 3600 },
+        { timestamp: new Date('2026-01-01T00:30:00Z'), auto_away_time: 7200 },
+        { timestamp: new Date('2026-01-01T00:45:00Z'), manual_away_time: 60 }
+    ];
+    const spans = buildPresenceSpans(records);
+    assert.equal(spans.length, 3);
+    assert.deepEqual(spans.map(s => s.state), ['home', 'auto-away', 'manual-away']);
+    // Contiguous and non-overlapping: each span's endMs is the next span's startMs.
+    for (let i = 0; i < spans.length - 1; i++) {
+        assert.equal(spans[i].endMs, spans[i + 1].startMs);
+        assert.equal(spans[i].end, spans[i + 1].start);
+    }
+    assert.equal(spans[0].startMs, Date.parse('2026-01-01T00:00:00Z'));
+    assert.equal(spans[1].startMs, Date.parse('2026-01-01T00:15:00Z'));
+    assert.equal(spans[2].startMs, Date.parse('2026-01-01T00:45:00Z'));
+    // Final span ends at its record's startMs + default 15-min interval.
+    assert.equal(spans[2].endMs, Date.parse('2026-01-01T00:45:00Z') + 900000);
+});
+
+test('buildPresenceSpans final span ends at last record + default 15-minute interval', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    const records = [
+        { timestamp: new Date('2026-01-01T00:00:00Z') },
+        { timestamp: new Date('2026-01-01T00:15:00Z'), auto_away_time: 3600 }
+    ];
+    const spans = buildPresenceSpans(records);
+    assert.equal(spans.length, 2);
+    const last = spans[spans.length - 1];
+    assert.equal(last.state, 'auto-away');
+    assert.equal(last.startMs, Date.parse('2026-01-01T00:15:00Z'));
+    assert.equal(last.endMs, Date.parse('2026-01-01T00:15:00Z') + 900000);
+    assert.equal(last.end, new Date(last.endMs).toISOString());
+});
+
+test('buildPresenceSpans honors a custom defaultIntervalMs for the final span', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    const records = [{ timestamp: new Date('2026-01-01T00:00:00Z') }];
+    const spans = buildPresenceSpans(records, { defaultIntervalMs: 60000 });
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].endMs, Date.parse('2026-01-01T00:01:00Z'));
+    assert.equal(spans[0].end, '2026-01-01T00:01:00.000Z');
+});
+
+test('buildPresenceSpans returns [] for non-array input', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    assert.deepEqual(buildPresenceSpans(null), []);
+    assert.deepEqual(buildPresenceSpans(undefined), []);
+    assert.deepEqual(buildPresenceSpans('nope'), []);
+    assert.deepEqual(buildPresenceSpans({}), []);
+});
+
+test('buildPresenceSpans accepts records keyed by interval_start instead of timestamp', () => {
+    const { buildPresenceSpans } = require('../presenceUtils');
+    const records = [
+        { interval_start: '2026-01-01T00:00:00Z' },
+        { interval_start: '2026-01-01T00:15:00Z', manual_away_time: 60 },
+        { interval_start: 'not-a-time' } // dropped: unparseable timestamp
+    ];
+    const spans = buildPresenceSpans(records);
+    assert.equal(spans.length, 2);
+    assert.equal(spans[0].startMs, Date.parse('2026-01-01T00:00:00Z'));
+    assert.equal(spans[0].state, 'home');
+    assert.equal(spans[1].startMs, Date.parse('2026-01-01T00:15:00Z'));
+    assert.equal(spans[1].state, 'manual-away');
+    assert.equal(spans[1].endMs, Date.parse('2026-01-01T00:15:00Z') + 900000);
+});
