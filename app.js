@@ -1017,6 +1017,17 @@ class NestDataViewer {
                 
             case 'parseComplete':
                 this.updateProgressStep('processing');
+                if (!Array.isArray(data) || data.length === 0) {
+                    // Guard: never commit an empty/invalid parse result.
+                    this.mergeOnNextParse = false;
+                    this.pendingPresenceEvents = [];
+                    this.pendingTraits = {};
+                    this.uploadWarnings = [];
+                    this.showError('No valid data found in the file');
+                    this.showLoading(false);
+                    this.isProcessing = false;
+                    break;
+                }
                 if (this.mergeOnNextParse && !this.restoringFromStorage && this.data.length > 0) {
                     this.data = this.mergeWithExistingData(data);
                 } else {
@@ -1655,14 +1666,12 @@ class NestDataViewer {
             
             const text = await response.text();
 
-            // Reset session metadata only once the sample is actually about to load.
+            // Reset staging slots and merge flag only; active metadata is reset
+            // on the successful path (worker: applyPendingTakeoutMetadata, else below).
             this.mergeOnNextParse = false;
-            this.presenceEvents = [];
-            this.currentTraits = {};
             this.pendingPresenceEvents = [];
             this.pendingTraits = {};
-            this.invalidateSetpointEvents();
-            
+
             if (this.dataWorker) {
                 this.dataWorker.postMessage({
                     type: 'parseJSONL',
@@ -1670,7 +1679,15 @@ class NestDataViewer {
                 });
             } else {
                 // Fallback for browsers without Worker support
-                this.data = this.parseJSONL(text);
+                const records = this.parseJSONL(text);
+                if (!Array.isArray(records) || records.length === 0) {
+                    throw new Error('No valid data found in the file');
+                }
+                // Commit the session only after the parsed records validate.
+                this.presenceEvents = [];
+                this.currentTraits = {};
+                this.invalidateSetpointEvents();
+                this.data = this.dedupeHvacRecords(records);
                 this.prepareChartDataFallback();
             }
             
