@@ -1615,12 +1615,14 @@ class NestDataViewer {
     async loadSampleData() {
         if (this.isProcessing) return;
 
-        this.mergeOnNextParse = false;
-        this.presenceEvents = [];
-        this.currentTraits = {};
-        this.pendingPresenceEvents = [];
-        this.pendingTraits = {};
-        this.invalidateSetpointEvents();
+        // Snapshot active session metadata so it can be restored if the fetch fails.
+        const previous = {
+            presenceEvents: Array.isArray(this.presenceEvents)
+                ? JSON.parse(JSON.stringify(this.presenceEvents))
+                : [],
+            currentTraits: JSON.parse(JSON.stringify(this.currentTraits || {}))
+        };
+
         this.hideUploadNotice();
 
         this.showLoading(true);
@@ -1635,6 +1637,14 @@ class NestDataViewer {
             }
             
             const text = await response.text();
+
+            // Reset session metadata only once the sample is actually about to load.
+            this.mergeOnNextParse = false;
+            this.presenceEvents = [];
+            this.currentTraits = {};
+            this.pendingPresenceEvents = [];
+            this.pendingTraits = {};
+            this.invalidateSetpointEvents();
             
             if (this.dataWorker) {
                 this.dataWorker.postMessage({
@@ -1648,6 +1658,12 @@ class NestDataViewer {
             }
             
         } catch (error) {
+            // Restore the previously displayed session metadata; this.data is left untouched.
+            this.presenceEvents = previous.presenceEvents;
+            this.currentTraits = previous.currentTraits;
+            this.pendingPresenceEvents = [];
+            this.pendingTraits = {};
+            this.invalidateSetpointEvents();
             console.error('Error loading sample data:', error);
             this.showError(`Failed to load sample data: ${error.message}`);
             this.showLoading(false);
