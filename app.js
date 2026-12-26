@@ -1340,19 +1340,33 @@ class NestDataViewer {
     }
 
     async buildPersistPayload() {
-        const serialized = this.data.map(record => ({
-            ...record,
-            timestamp: new Date(record.timestamp).toISOString()
-        }));
+        const presenceUtils = globalThis.PresenceUtils;
+        let basePayload;
 
-        const basePayload = {
-            version: 2,
-            savedAt: new Date().toISOString(),
-            recordCount: serialized.length
-        };
+        if (presenceUtils && typeof presenceUtils.serializePersistedState === 'function') {
+            basePayload = presenceUtils.serializePersistedState({
+                data: this.data,
+                presenceEvents: this.presenceEvents,
+                currentTraits: this.currentTraits
+            });
+        } else {
+            const serialized = this.data.map(record => ({
+                ...record,
+                timestamp: new Date(record.timestamp).toISOString()
+            }));
+
+            basePayload = {
+                version: 2,
+                savedAt: new Date().toISOString(),
+                recordCount: serialized.length,
+                data: serialized,
+                presenceEvents: Array.isArray(this.presenceEvents) ? this.presenceEvents.slice() : [],
+                currentTraits: (this.currentTraits && typeof this.currentTraits === 'object') ? this.currentTraits : {}
+            };
+        }
 
         if (typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined') {
-            const compressed = await this.gzipToBase64(JSON.stringify(serialized));
+            const compressed = await this.gzipToBase64(JSON.stringify(basePayload.data));
             return JSON.stringify({
                 ...basePayload,
                 encoding: 'gzip-base64',
@@ -1363,7 +1377,7 @@ class NestDataViewer {
         return JSON.stringify({
             ...basePayload,
             encoding: 'json',
-            data: serialized
+            data: basePayload.data
         });
     }
 
@@ -1400,45 +1414,74 @@ class NestDataViewer {
         if (this.isProcessing) return;
 
         try {
-            if (parsed.version === 2) {
-                const restoredData = await this.restoreVersionTwoPayload(parsed);
-                if (!restoredData.length) {
-                    throw new Error('Saved data is empty.');
-                }
+            let payloadForRestore = parsed;
 
-                this.restoringFromStorage = true;
-                this.showLoading(true);
-                this.hideError();
-                this.isProcessing = true;
-                this.data = this.sortDataByTimestamp(restoredData);
-                this.filteredData = [...this.data];
-                this.parseStats = null;
-                this.hideValidationWarning();
-                this.updateAIDataPreview();
-                this.updateAIActionState();
-                this.updateClearSavedDataButton();
-                this.prepareChartData();
-                return;
+            if (parsed.encoding === 'gzip-base64' && typeof parsed.data === 'string') {
+                const json = await this.gunzipFromBase64(parsed.data);
+                const decompressed = JSON.parse(json);
+                if (!Array.isArray(decompressed)) {
+                    throw new Error('Compressed saved data is invalid.');
+                }
+                payloadForRestore = { ...parsed, encoding: 'json', data: decompressed };
             }
 
-            if (parsed.version === 1 && typeof parsed.text === 'string' && parsed.text.trim()) {
-                this.restoringFromStorage = true;
-                this.showLoading(true);
-                this.hideError();
-                this.isProcessing = true;
-                if (this.dataWorker) {
-                    this.dataWorker.postMessage({
-                        type: 'parseJSONL',
-                        data: { text: parsed.text }
-                    });
+            const presenceUtils = globalThis.PresenceUtils;
+            let state = null;
+
+            if (presenceUtils && typeof presenceUtils.deserializePersistedState === 'function') {
+                state = presenceUtils.deserializePersistedState(payloadForRestore);
+            }
+
+            if (!state) {
+                // Fallback when PresenceUtils is unavailable: previous
+                // version-2 / version-1 handling.
+                if (parsed.version === 2) {
+                    const restoredData = await this.restoreVersionTwoPayload(parsed);
+                    state = {
+                        data: restoredData,
+                        presenceEvents: Array.isArray(parsed.presenceEvents) ? parsed.presenceEvents : [],
+                        currentTraits: (parsed.currentTraits && typeof parsed.currentTraits === 'object') ? parsed.currentTraits : {},
+                        migrated: false
+                    };
+                } else if (parsed.version === 1 && typeof parsed.text === 'string' && parsed.text.trim()) {
+                    state = {
+                        data: this.parseJSONL(parsed.text),
+                        presenceEvents: [],
+                        currentTraits: {},
+                        migrated: true
+                    };
                 } else {
-                    this.data = this.parseJSONL(parsed.text);
-                    this.prepareChartDataFallback();
+                    throw new Error('Saved data format is not supported.');
                 }
-                return;
-            } else {
-                throw new Error('Saved data format is not supported.');
             }
+
+            if (!state || !Array.isArray(state.data) || !state.data.length) {
+                throw new Error('Saved data is empty.');
+            }
+
+            this.restoringFromStorage = true;
+            this.showLoading(true);
+            this.hideError();
+            this.isProcessing = true;
+
+            this.data = this.mergeWithExistingData(state.data);
+            this.presenceEvents = presenceUtils && typeof presenceUtils.mergePresenceEvents === 'function'
+                ? presenceUtils.mergePresenceEvents(state.presenceEvents || [], [])
+                : (Array.isArray(state.presenceEvents) ? state.presenceEvents.slice() : []);
+            this.currentTraits = (state.currentTraits && typeof state.currentTraits === 'object') ? state.currentTraits : {};
+
+            if (state.migrated) {
+                console.info('Migrated legacy saved data to the current session format.');
+            }
+
+            this.invalidateSetpointEvents();
+            this.filteredData = [...this.data];
+            this.parseStats = null;
+            this.hideValidationWarning();
+            this.updateAIDataPreview();
+            this.updateAIActionState();
+            this.updateClearSavedDataButton();
+            this.prepareChartData();
         } catch (error) {
             console.warn('Failed to restore saved data:', error);
             this.restoringFromStorage = false;
@@ -1449,6 +1492,8 @@ class NestDataViewer {
     }
 
     async restoreVersionTwoPayload(payload) {
+        // Thin wrapper kept for backwards compatibility; the unified
+        // restorePersistedData() path is the primary code path.
         if (payload.encoding === 'json' && Array.isArray(payload.data)) {
             return this.normalizeRestoredRecords(payload.data);
         }
