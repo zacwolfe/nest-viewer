@@ -81,6 +81,10 @@ class NestDataViewer {
         this.currentTraits = {};
         this.chartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
         this.filteredChartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
+        // True while filteredChartExtras holds a derived (non-date-range) view,
+        // e.g. the reset view clipped to the available HVAC record window.
+        // Cleared whenever a fresh full bundle is installed.
+        this.derivedExtrasFiltered = false;
         this.activeDateRange = null;
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
@@ -1074,6 +1078,7 @@ class NestDataViewer {
                 this.filteredChartExtras = {
                     setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
                 };
+                this.derivedExtrasFiltered = false;
                 
                 // Break up the work into smaller chunks
                 setTimeout(() => {
@@ -2152,7 +2157,7 @@ class NestDataViewer {
     // Consumers of the derived arrays should read this getter: the filtered
     // bundle while a date range is active, the full bundle otherwise.
     get activeChartExtras() {
-        if (this.activeDateRange) {
+        if (this.activeDateRange || this.derivedExtrasFiltered) {
             return this.filteredChartExtras || this.chartExtras || {
                 setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
             };
@@ -2160,6 +2165,39 @@ class NestDataViewer {
         return this.chartExtras || {
             setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
         };
+    }
+
+    // Window spanned by the available HVAC records: first/last record
+    // timestamps as epoch ms. Accepts Date, number or ISO string timestamps.
+    // Returns { startMs: null, endMs: null } for empty/invalid input and
+    // never throws.
+    getRecordWindowMs(records = this.data) {
+        const empty = { startMs: null, endMs: null };
+        if (!Array.isArray(records) || records.length === 0) {
+            return empty;
+        }
+        const toMs = (ts) => {
+            if (ts instanceof Date) {
+                const ms = ts.getTime();
+                return isFinite(ms) ? ms : null;
+            }
+            if (typeof ts === 'number' && isFinite(ts)) return ts;
+            if (typeof ts === 'string' && ts) {
+                const parsed = Date.parse(ts);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        let startMs = null;
+        let endMs = null;
+        for (const record of records) {
+            if (!record || typeof record !== 'object') continue;
+            const ms = toMs(record.timestamp);
+            if (ms === null) continue;
+            if (startMs === null || ms < startMs) startMs = ms;
+            if (endMs === null || ms > endMs) endMs = ms;
+        }
+        return { startMs, endMs };
     }
 
     buildChartExtras(records = this.data) {
@@ -2368,6 +2406,7 @@ class NestDataViewer {
         this.filteredChartExtras = {
             setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
         };
+        this.derivedExtrasFiltered = false;
         this.persistCurrentData();
 
         // Prepare chart data synchronously (fallback)
@@ -2378,6 +2417,7 @@ class NestDataViewer {
             this.filteredChartExtras = {
                 setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
             };
+            this.derivedExtrasFiltered = false;
             
             this.updateProgressStep('stats');
             setTimeout(() => {
@@ -3716,6 +3756,12 @@ class NestDataViewer {
         );
         
         if (this.filteredData.length === 0) {
+            // Clear any stale derived extras so out-of-range events cannot
+            // leak through the consumer getter after an empty range.
+            this.filteredChartExtras = {
+                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+            };
+            this.derivedExtrasFiltered = true;
             this.showError('No data found in the selected date range');
             return;
         }
@@ -3747,18 +3793,10 @@ class NestDataViewer {
             }
         });
         
-        // Restore the full unfiltered derived arrays (copies, not aliases)
-        // and clear the active range before the date filter reset runs.
+        // Clear the active range; resetDateFilter() below installs the
+        // derived reset view (clipped to the available record window) so a
+        // zoom reset can never resurrect the full presence log.
         this.activeDateRange = null;
-        const fullExtras = this.chartExtras || {};
-        this.filteredChartExtras = {
-            setpointEvents: Array.isArray(fullExtras.setpointEvents) ? fullExtras.setpointEvents.slice() : [],
-            presenceSpans: Array.isArray(fullExtras.presenceSpans) ? fullExtras.presenceSpans.slice() : [],
-            presenceEvents: Array.isArray(fullExtras.presenceEvents) ? fullExtras.presenceEvents.slice() : [],
-            currentTraits: (fullExtras.currentTraits && typeof fullExtras.currentTraits === 'object')
-                ? fullExtras.currentTraits
-                : {}
-        };
         
         // Reset the date filter
         this.resetDateFilter();
@@ -3928,17 +3966,15 @@ class NestDataViewer {
 
     resetDateFilter() {
         this.filteredData = [...this.data];
-        // Restore the full unfiltered derived arrays (copies, not aliases).
+        // Clear the date range, then derive the reset extras view from the
+        // available HVAC record window instead of exposing the full presence
+        // log: a StructureMode log may start before / end after the records,
+        // and those out-of-window events must not leak into the reset view.
+        // this.chartExtras keeps the exact full log and is never mutated.
         this.activeDateRange = null;
-        const fullExtras = this.chartExtras || {};
-        this.filteredChartExtras = {
-            setpointEvents: Array.isArray(fullExtras.setpointEvents) ? fullExtras.setpointEvents.slice() : [],
-            presenceSpans: Array.isArray(fullExtras.presenceSpans) ? fullExtras.presenceSpans.slice() : [],
-            presenceEvents: Array.isArray(fullExtras.presenceEvents) ? fullExtras.presenceEvents.slice() : [],
-            currentTraits: (fullExtras.currentTraits && typeof fullExtras.currentTraits === 'object')
-                ? fullExtras.currentTraits
-                : {}
-        };
+        const { startMs, endMs } = this.getRecordWindowMs(this.data);
+        this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+        this.derivedExtrasFiltered = true;
         this.deliverDerivedExtrasToConsumers();
         this.setupDateFilter(); // Reset date inputs to full range
         this.hideError();
