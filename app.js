@@ -837,11 +837,11 @@ class NestDataViewer {
 
     // Presence background shading plugin (single shading source for all
     // charts). Reads spans from getFilteredChartExtras().presenceSpans and
-    // shades every presence span in the filtered bundle; away spans ('auto-away'
-    // / 'manual-away') get their own tint and 'home' spans share the auto-away
-    // tint. Each span is clamped to the chart's x-scale range and spans entirely
-    // outside the visible window are skipped, so shading disappears when a
-    // filter/zoom range excludes the spans. Defensive: stub charts never throw.
+    // shades only away spans ('auto-away' / 'manual-away'), each with its own
+    // tint; 'home' spans are never shaded. Each span is clamped to the chart's
+    // x-scale range and spans entirely outside the visible window are skipped,
+    // so shading disappears when a filter/zoom range excludes the spans.
+    // Defensive: stub charts never throw.
     createPresenceBackgroundPlugin() {
         const viewer = this;
         return {
@@ -866,6 +866,7 @@ class NestDataViewer {
 
                     spans.forEach((span) => {
                         if (!span || typeof span !== 'object') return;
+                        if (span.state !== 'auto-away' && span.state !== 'manual-away') return;
                         const startMs = span.startMs;
                         const endMs = span.endMs;
                         if (typeof startMs !== 'number' || !isFinite(startMs)) return;

@@ -124,9 +124,10 @@ function makePluginChart({ min, max }) {
     };
 }
 
-/** Count extras entries that overlap [startMs, endMs] (inclusive bounds). */
+/** Count away spans ('auto-away' / 'manual-away') overlapping [startMs, endMs] (inclusive bounds). */
 function countOverlappingSpans(spans, startMs, endMs) {
-    return spans.filter(span => span.endMs >= startMs && span.startMs <= endMs).length;
+    return spans.filter(span => (span.state === 'auto-away' || span.state === 'manual-away')
+        && span.endMs >= startMs && span.startMs <= endMs).length;
 }
 
 /** Count setpoint events whose timestamp falls inside [startMs, endMs]. */
