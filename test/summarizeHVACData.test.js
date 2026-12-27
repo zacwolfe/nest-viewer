@@ -249,6 +249,64 @@ test('summarizeHVACData reports all-zero presence breakdown for legacy all-home 
     assert.equal(presenceBreakdown.homePercentOfTime, 100);
 });
 
+test('summarizeHVACData reports null away setpoints when away records carry null/empty values', () => {
+    // Away records exist (auto_away_time set) but away_heating_temp is null
+    // and away_cooling_temp is '' (or omitted). Number(null) and Number('')
+    // both coerce to 0, which must NOT be reported as a real setpoint.
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        rec(0),
+        rec(15, { auto_away_time: 900, away_heating_temp: null, away_cooling_temp: '' }),
+        rec(30, { auto_away_time: 900 }),
+        rec(45, { auto_away_time: 900, away_heating_temp: '', away_cooling_temp: null }),
+        rec(60)
+    ];
+
+    const { presenceBreakdown } = summarizeHVACData(records, 30);
+
+    // Away time is still detected and counted.
+    assert.ok(presenceBreakdown.autoAwayHours > 0);
+    assert.ok(presenceBreakdown.awayEpisodeCount > 0);
+
+    // Missing away setpoints stay null rather than collapsing to 0.
+    assert.equal(presenceBreakdown.awayHeatingSetpoint, null);
+    assert.equal(presenceBreakdown.awayCoolingSetpoint, null);
+});
+
+test('summarizeHVACData falls back to a later numeric away setpoint after null ones', () => {
+    // The first away record has null/empty setpoints; a later away record
+    // carries real numeric values. The numeric values must be picked up
+    // rather than poisoned by the earlier null/empty entries.
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        rec(0),
+        rec(15, { auto_away_time: 900, away_heating_temp: null, away_cooling_temp: '' }),
+        rec(30, { auto_away_time: 900, away_heating_temp: 15, away_cooling_temp: 27 }),
+        rec(45)
+    ];
+
+    const { presenceBreakdown } = summarizeHVACData(records, 30);
+
+    assert.ok(presenceBreakdown.autoAwayHours > 0);
+    assert.ok(presenceBreakdown.awayEpisodeCount > 0);
+
+    // The numeric values from the later record win over the earlier nulls.
+    assert.equal(presenceBreakdown.awayHeatingSetpoint, 15);
+    assert.equal(presenceBreakdown.awayCoolingSetpoint, 27);
+});
+
 test('summarizeHVACData counts setpoint changes consistently across sources', () => {
     const rec = (minutes, extra) => Object.assign({
         timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),

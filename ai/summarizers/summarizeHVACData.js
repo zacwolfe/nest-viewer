@@ -72,6 +72,20 @@
     }
 
     /**
+     * Coerce a raw value to a finite number, returning null for missing or
+     * non-numeric values. Unlike Number(value), this treats null/undefined/''
+     * (and booleans) as absent rather than coercing them to 0, so a missing
+     * away setpoint is reported as null instead of a bogus 0°.
+     */
+    function toFiniteNumber(value) {
+        if (value == null || value === '' || value === true || value === false) {
+            return null;
+        }
+        const number = Number(value);
+        return Number.isFinite(number) ? number : null;
+    }
+
+    /**
      * Presence breakdown over the windowed records, derived with the canonical
      * PresenceUtils helpers (buildPresenceSpans + presenceStateFromRecord).
      */
@@ -118,14 +132,14 @@
                 continue;
             }
             if (awayHeatingSetpoint === null) {
-                const heating = Number(records[i].away_heating_temp);
-                if (Number.isFinite(heating)) {
+                const heating = toFiniteNumber(records[i].away_heating_temp);
+                if (heating !== null) {
                     awayHeatingSetpoint = heating;
                 }
             }
             if (awayCoolingSetpoint === null) {
-                const cooling = Number(records[i].away_cooling_temp);
-                if (Number.isFinite(cooling)) {
+                const cooling = toFiniteNumber(records[i].away_cooling_temp);
+                if (cooling !== null) {
                     awayCoolingSetpoint = cooling;
                 }
             }
