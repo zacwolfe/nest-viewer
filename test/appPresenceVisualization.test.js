@@ -898,3 +898,159 @@ test('presenceStats is zero/NaN-safe for empty data and a single record without 
 
     assertNoConsoleErrors(ctx);
 });
+
+/* ------------------------------------------------------------------ */
+/* 8) Last-presence-change gating and away-setpoint stats             */
+/*    (appended increment)                                             */
+/* ------------------------------------------------------------------ */
+
+test('presenceStats.lastChange reflects the LATEST presenceEvents entry, not the first', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // getLatestPresenceChange() reads only this.getFilteredChartExtras().
+    // presenceEvents; the latest entry (by timestampMs) must win.
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [
+            { timestampMs: Date.parse('2025-01-02T00:00:00Z'), structureMode: 'auto-away', changeReason: 'auto' },
+            { timestampMs: Date.parse('2025-01-03T00:00:00Z'), structureMode: 'home', changeReason: 'user' },
+        ],
+        presenceSpans: [],
+    });
+
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', manual_away_time: 300 }),
+    ];
+    viewer.updateStats();
+
+    // The snapshot object is created inside the VM sandbox, so compare its
+    // fields directly (deepStrictEqual would fail on the cross-realm prototype).
+    assert.ok(viewer.presenceStats.lastChange && typeof viewer.presenceStats.lastChange === 'object',
+        'lastChange should be an object for the latest presenceEvents entry');
+    assert.equal(viewer.presenceStats.lastChange.structureMode, 'home',
+        'lastChange should carry the latest entry\'s structureMode (home), not the first');
+    assert.equal(viewer.presenceStats.lastChange.changeReason, 'user',
+        'lastChange should carry the latest entry\'s changeReason (user), not the first');
+
+    const lastChangeEl = ctx.sandbox.document.getElementById('presenceLastChange');
+    assert.ok(lastChangeEl.textContent.includes('home'),
+        `#presenceLastChange should contain the state (got "${lastChangeEl.textContent}")`);
+    assert.ok(lastChangeEl.textContent.includes('user'),
+        `#presenceLastChange should contain the reason (got "${lastChangeEl.textContent}")`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceStats.lastChange stays null with empty presenceEvents even when records carry away data', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Empty presenceEvents: the last-change stat must never be inferred from
+    // HVAC records, even when the records carry away counters and setpoints.
+    viewer.getFilteredChartExtras = () => ({ presenceEvents: [], presenceSpans: [] });
+
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', manual_away_time: 300, away_heating_temp: 15, away_cooling_temp: 28 }),
+    ];
+    viewer.updateStats();
+
+    assert.equal(viewer.presenceStats.lastChange, null,
+        'lastChange must be null when presenceEvents is empty (never inferred from records)');
+    assert.equal(ctx.sandbox.document.getElementById('presenceLastChange').textContent, '—',
+        '#presenceLastChange should be exactly the neutral placeholder when no events exist');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('away setpoints render as 15.0°C / 28.0°C with the row shown under temperatureUnit C', () => {
+    const { ctx, viewer } = makeViewer();
+    // makeViewer pins temperatureUnit = 'C'.
+    assert.equal(viewer.temperatureUnit, 'C');
+
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+    ];
+    viewer.updateStats();
+
+    const setpointsEl = ctx.sandbox.document.getElementById('presenceAwaySetpoints');
+    assert.ok(setpointsEl.textContent.includes('Away heating'),
+        `#presenceAwaySetpoints should mention Away heating (got "${setpointsEl.textContent}")`);
+    assert.ok(setpointsEl.textContent.includes('Away cooling'),
+        `#presenceAwaySetpoints should mention Away cooling (got "${setpointsEl.textContent}")`);
+    assert.ok(setpointsEl.textContent.includes('15.0°C'),
+        `#presenceAwaySetpoints should carry 15.0°C (got "${setpointsEl.textContent}")`);
+    assert.ok(setpointsEl.textContent.includes('28.0°C'),
+        `#presenceAwaySetpoints should carry 28.0°C (got "${setpointsEl.textContent}")`);
+
+    const row = ctx.sandbox.document.getElementById('presenceAwaySetpointsRow');
+    assert.notEqual(row.style.display, 'none',
+        'the away setpoints row should be shown when setpoints exist');
+
+    assert.ok(Math.abs(viewer.presenceStats.awayHeatingTemp - 15) < 0.01,
+        `presenceStats.awayHeatingTemp should be ~15 in Celsius, got ${viewer.presenceStats.awayHeatingTemp}`);
+    assert.ok(Math.abs(viewer.presenceStats.awayCoolingTemp - 28) < 0.01,
+        `presenceStats.awayCoolingTemp should be ~28 in Celsius, got ${viewer.presenceStats.awayCoolingTemp}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('away setpoints convert to 59.0°F / 82.4°F under temperatureUnit F', () => {
+    const { ctx, viewer } = makeViewer();
+
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+    ];
+    viewer.updateStats();
+
+    // Switch the display unit and re-run stats: 15°C -> 59.0°F, 28°C -> 82.4°F.
+    viewer.temperatureUnit = 'F';
+    viewer.updateStats();
+
+    const setpointsEl = ctx.sandbox.document.getElementById('presenceAwaySetpoints');
+    assert.ok(setpointsEl.textContent.includes('59.0°F'),
+        `#presenceAwaySetpoints should carry 59.0°F (got "${setpointsEl.textContent}")`);
+    assert.ok(setpointsEl.textContent.includes('82.4°F'),
+        `#presenceAwaySetpoints should carry 82.4°F (got "${setpointsEl.textContent}")`);
+
+    const row = ctx.sandbox.document.getElementById('presenceAwaySetpointsRow');
+    assert.notEqual(row.style.display, 'none',
+        'the away setpoints row should stay shown under Fahrenheit');
+
+    assert.ok(Math.abs(viewer.presenceStats.awayHeatingTemp - 59) < 0.01,
+        `presenceStats.awayHeatingTemp should be ~59 in Fahrenheit, got ${viewer.presenceStats.awayHeatingTemp}`);
+    assert.ok(Math.abs(viewer.presenceStats.awayCoolingTemp - 82.4) < 0.01,
+        `presenceStats.awayCoolingTemp should be ~82.4 in Fahrenheit, got ${viewer.presenceStats.awayCoolingTemp}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('records without away setpoints hide #presenceAwaySetpointsRow without throwing', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Fresh viewer: no prepared timeSeriesData, and the extras bundle carries
+    // neither presence events nor fallback setpoints.
+    viewer.getFilteredChartExtras = () => ({ presenceEvents: [], presenceSpans: [] });
+
+    const recordA = makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 600 });
+    const recordB = makeRecord({ interval_start: '2025-01-01T00:15:00Z', manual_away_time: 300 });
+    recordA.away_heating_temp = null;
+    recordA.away_cooling_temp = null;
+    delete recordB.away_heating_temp;
+    delete recordB.away_cooling_temp;
+    viewer.data = [recordA, recordB];
+
+    assert.doesNotThrow(() => viewer.updateStats(),
+        'updateStats() must not throw when no away setpoints exist anywhere');
+
+    const row = ctx.sandbox.document.getElementById('presenceAwaySetpointsRow');
+    assert.equal(row.style.display, 'none',
+        'the away setpoints row should be hidden when both setpoints are absent');
+    assert.equal(viewer.presenceStats.awayHeatingTemp, null,
+        'presenceStats.awayHeatingTemp should be null when no setpoints exist');
+    assert.equal(viewer.presenceStats.awayCoolingTemp, null,
+        'presenceStats.awayCoolingTemp should be null when no setpoints exist');
+
+    assertNoConsoleErrors(ctx);
+});
