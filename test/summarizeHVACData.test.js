@@ -307,6 +307,65 @@ test('summarizeHVACData falls back to a later numeric away setpoint after null o
     assert.equal(presenceBreakdown.awayCoolingSetpoint, 27);
 });
 
+test('summarizeHVACData fills away setpoints from home records when away records lack them', () => {
+    // Away records set auto_away_time but leave away_heating_temp/away_cooling_temp
+    // blank/null/omitted, while a home record carries the configured Eco targets.
+    // The fallback pass must report those numeric values instead of null.
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        rec(0, { away_heating_temp: 16, away_cooling_temp: 25 }),
+        rec(15, { auto_away_time: 900, away_heating_temp: null, away_cooling_temp: '' }),
+        rec(30, { auto_away_time: 900 }),
+        rec(45, { auto_away_time: 900, away_heating_temp: '', away_cooling_temp: null }),
+        rec(60, { away_heating_temp: 16, away_cooling_temp: 25 })
+    ];
+
+    const { presenceBreakdown } = summarizeHVACData(records, 30);
+
+    // Presence accounting is unaffected by the fallback.
+    assert.ok(presenceBreakdown.autoAwayHours > 0);
+    assert.ok(presenceBreakdown.awayEpisodeCount > 0);
+    assert.ok(presenceBreakdown.homeHours > 0);
+
+    // The home-record Eco targets fill the still-missing away setpoints.
+    assert.equal(presenceBreakdown.awayHeatingSetpoint, 16);
+    assert.equal(presenceBreakdown.awayCoolingSetpoint, 25);
+});
+
+test('summarizeHVACData prefers away-record setpoints over home-record values', () => {
+    // Away records carry numeric setpoints that differ from the home-record
+    // values; the genuine away-record values must win over the fallback.
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        rec(0, { away_heating_temp: 16, away_cooling_temp: 25 }),
+        rec(15, { auto_away_time: 900, away_heating_temp: 18, away_cooling_temp: 26 }),
+        rec(30, { auto_away_time: 900, away_heating_temp: 18, away_cooling_temp: 26 }),
+        rec(45)
+    ];
+
+    const { presenceBreakdown } = summarizeHVACData(records, 30);
+
+    assert.ok(presenceBreakdown.autoAwayHours > 0);
+    assert.ok(presenceBreakdown.awayEpisodeCount > 0);
+    assert.ok(presenceBreakdown.homeHours > 0);
+
+    // Away-record values take precedence over the home-record values.
+    assert.equal(presenceBreakdown.awayHeatingSetpoint, 18);
+    assert.equal(presenceBreakdown.awayCoolingSetpoint, 26);
+});
+
 test('summarizeHVACData counts setpoint changes consistently across sources', () => {
     const rec = (minutes, extra) => Object.assign({
         timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),

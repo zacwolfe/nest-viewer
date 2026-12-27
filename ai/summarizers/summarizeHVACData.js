@@ -124,9 +124,15 @@
         const toHours = ms => ms / 3600000;
 
         // Away setpoints: first finite away_heating_temp / away_cooling_temp
-        // found on the windowed records (null when absent).
+        // found on the windowed records (null when absent). Two ordered passes
+        // share the single toFiniteNumber helper: the first pass only considers
+        // non-home records so genuine away-record values always win, and the
+        // second pass fills any still-missing field from home records (which
+        // may carry the configured Eco targets) before giving up with null.
         let awayHeatingSetpoint = null;
         let awayCoolingSetpoint = null;
+
+        // Pass 1: away (non-home) records only.
         for (let i = 0; i < records.length; i += 1) {
             if (presenceUtils.presenceStateFromRecord(records[i]) === 'home') {
                 continue;
@@ -145,6 +151,27 @@
             }
             if (awayHeatingSetpoint !== null && awayCoolingSetpoint !== null) {
                 break;
+            }
+        }
+
+        // Pass 2: fallback for fields still missing, including home records.
+        if (awayHeatingSetpoint === null || awayCoolingSetpoint === null) {
+            for (let i = 0; i < records.length; i += 1) {
+                if (awayHeatingSetpoint === null) {
+                    const heating = toFiniteNumber(records[i].away_heating_temp);
+                    if (heating !== null) {
+                        awayHeatingSetpoint = heating;
+                    }
+                }
+                if (awayCoolingSetpoint === null) {
+                    const cooling = toFiniteNumber(records[i].away_cooling_temp);
+                    if (cooling !== null) {
+                        awayCoolingSetpoint = cooling;
+                    }
+                }
+                if (awayHeatingSetpoint !== null && awayCoolingSetpoint !== null) {
+                    break;
+                }
             }
         }
 
