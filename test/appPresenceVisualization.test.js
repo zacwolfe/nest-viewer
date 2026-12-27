@@ -1271,3 +1271,244 @@ test('derived-only demo data: charts build, no transition markers, stats stay ne
 
     assertNoConsoleErrors(ctx);
 });
+
+/* ------------------------------------------------------------------ */
+/* 10) Appended regression increment: stats gap/partial-away credits,  */
+/*     episode breaks at gaps, last-change timestamp rendering, and    */
+/*     prepared-point away-setpoint unit safety                        */
+/* ------------------------------------------------------------------ */
+
+const DAY_MS = 24 * HOUR;
+
+test('stats gap regression: an auto-away record followed by a two-day gap credits only observed away time', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // An auto-away record (10 recorded away seconds... 600 seconds = 10 min)
+    // followed by a two-day gap and then a home record. The unobserved gap
+    // must never be credited as away time.
+    const records = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-03T00:00:00Z' }),
+    ];
+    viewer.data = records;
+    viewer.updateStats();
+
+    const stats = viewer.presenceStats;
+    // autoAwayHours reflects ONLY the observed away interval (10 minutes),
+    // not the two-day gap.
+    assert.ok(Math.abs(stats.autoAwayHours - 600 / 3600) < 0.001,
+        `autoAwayHours should be ~0.1667 (10 min), got ${stats.autoAwayHours}`);
+    // longestAwayDurationMs equals the away episode length, not days.
+    assert.equal(stats.longestAwayDurationMs, 600000,
+        `longestAwayDurationMs should be the 10-minute episode (600000 ms), got ${stats.longestAwayDurationMs}`);
+    // percentHome together with away hours accounts for observed coverage
+    // only: the away share equals the recorded 10 minutes and the home share
+    // covers the rest of the observed coverage — the two-day gap (172800000
+    // ms) is never credited as away time.
+    assert.ok(stats.percentHome >= 0 && stats.percentHome <= 100,
+        `percentHome should stay within [0, 100], got ${stats.percentHome}`);
+    assert.ok(stats.autoAwayHours * 3600000 <= 600000 + 1,
+        `away time should never exceed the recorded 600000 ms, got ${stats.autoAwayHours * 3600000}`);
+    // The two-day gap must not inflate the away total: away hours stay far
+    // below the 48 hours the gap would contribute if it were credited.
+    assert.ok(stats.autoAwayHours < 1,
+        `autoAwayHours should stay below 1 (the 48h gap is unobserved), got ${stats.autoAwayHours}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('stats partial-away interval: 600 recorded away seconds in a 30-minute record yield ~10 away and ~20 home minutes', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // A 30-minute record carrying auto_away_time: 600 (10 minutes), followed
+    // by a home record 30 minutes later. The partial-away record's own
+    // coverage must split into 10 recorded away minutes + 20 home minutes.
+    const records = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', interval_minutes: 30, auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:30:00Z', interval_minutes: 30 }),
+    ];
+    viewer.data = records;
+    viewer.updateStats();
+
+    const stats = viewer.presenceStats;
+    // 10 recorded away minutes out of the observed coverage.
+    assert.ok(Math.abs(stats.autoAwayHours - 10 / 60) < 0.001,
+        `autoAwayHours should be ~10/60, got ${stats.autoAwayHours}`);
+    // The remaining 20 minutes of the partial-away record count as home: the
+    // observed coverage is 60 minutes (2 x 30), 10 of them away, so home
+    // covers the other 50 minutes (the 20 from the partial record plus the
+    // 30 from the following home record).
+    assert.ok(Math.abs(stats.percentHome - (50 / 60) * 100) < 0.5,
+        `percentHome should be ~83.3 (50 of 60 observed minutes), got ${stats.percentHome}`);
+    assert.equal(stats.longestAwayDurationMs, 600000,
+        `longestAwayDurationMs should be the 600000 ms partial-away interval, got ${stats.longestAwayDurationMs}`);
+
+    // The chart built from the same records must agree: the bucket covering
+    // the partial-away record carries 10 auto-away minutes and 20 home
+    // minutes — the remaining 20 minutes of that record counted as home.
+    viewer.runtimeAggregation = '15min';
+    await prepareViewer(viewer, records);
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+    const datasets = viewer.charts.presence.config.data.datasets;
+    const [homeDs, autoDs] = datasets;
+    assert.ok(autoDs.data.length >= 1 && homeDs.data.length >= 1,
+        'the presence chart should carry bucket points for the fixture');
+    assert.ok(Math.abs(autoDs.data[0].y - 10) < 0.001,
+        `first bucket auto-away should be ~10 minutes, got ${autoDs.data[0].y}`);
+    assert.ok(Math.abs(homeDs.data[0].y - 20) < 0.001,
+        `first bucket home should be ~20 minutes (30 - 10), got ${homeDs.data[0].y}`);
+    const autoTotal = autoDs.data.reduce((sum, point) => sum + point.y, 0);
+    assert.ok(Math.abs(autoTotal - 10) < 0.001,
+        `chart auto-away total should be ~10 minutes, got ${autoTotal}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('awayEpisodes break at a multi-day coverage gap but stay one run across a contiguous auto-away -> manual-away pair', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Case A: an away record, a multi-day gap, then another away record. The
+    // records carry 15-minute intervals, so the multi-day gap exceeds the
+    // nominal coverage and breaks the run: two episodes.
+    const gapped = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', interval_minutes: 15, auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-04T00:00:00Z', interval_minutes: 15, auto_away_time: 600 }),
+    ];
+    viewer.data = gapped;
+    viewer.updateStats();
+    assert.equal(viewer.presenceStats.awayEpisodes, 2,
+        `a multi-day gap should break the away run into 2 episodes, got ${viewer.presenceStats.awayEpisodes}`);
+
+    // Case B: a contiguous auto-away -> manual-away pair is one episode.
+    const contiguous = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', manual_away_time: 300 }),
+    ];
+    viewer.data = contiguous;
+    viewer.updateStats();
+    assert.equal(viewer.presenceStats.awayEpisodes, 1,
+        `a contiguous auto-away -> manual-away pair should be 1 episode, got ${viewer.presenceStats.awayEpisodes}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceStats.lastChange carries timestampMs and #presenceLastChange renders state, reason and a time', () => {
+    const { ctx, viewer } = makeViewer();
+
+    const latestMs = Date.parse('2025-01-03T04:05:00Z');
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [
+            { timestampMs: latestMs, structureMode: 'home', changeReason: 'user' },
+        ],
+        presenceSpans: [],
+        awaySetpoints: [],
+    });
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', manual_away_time: 300 }),
+    ];
+    viewer.updateStats();
+
+    const lastChange = viewer.presenceStats.lastChange;
+    assert.ok(lastChange && typeof lastChange === 'object',
+        'lastChange should be an object for the latest presenceEvents entry');
+    // Deep-equal on the documented keys (cross-realm objects: compare fields).
+    assert.equal(lastChange.structureMode, 'home',
+        `lastChange.structureMode should be 'home', got ${lastChange.structureMode}`);
+    assert.equal(lastChange.changeReason, 'user',
+        `lastChange.changeReason should be 'user', got ${lastChange.changeReason}`);
+    assert.equal(lastChange.timestampMs, latestMs,
+        `lastChange.timestampMs should be ${latestMs}, got ${lastChange.timestampMs}`);
+    assert.deepEqual(
+        { structureMode: lastChange.structureMode, changeReason: lastChange.changeReason, timestampMs: lastChange.timestampMs },
+        { structureMode: 'home', changeReason: 'user', timestampMs: latestMs },
+        'lastChange should deep-equal the documented keys');
+
+    const lastChangeEl = ctx.sandbox.document.getElementById('presenceLastChange');
+    assert.ok(lastChangeEl.textContent.includes('home'),
+        `#presenceLastChange should contain the state (got "${lastChangeEl.textContent}")`);
+    assert.ok(lastChangeEl.textContent.includes('user'),
+        `#presenceLastChange should contain the reason (got "${lastChangeEl.textContent}")`);
+    // A rendered time beyond state/reason: either a clock time or the
+    // localized date of that timestamp.
+    const renderedTime = /\d{1,2}:\d{2}/.test(lastChangeEl.textContent)
+        || lastChangeEl.textContent.includes(new Date(latestMs).toLocaleDateString());
+    assert.ok(renderedTime,
+        `#presenceLastChange should carry a rendered time (got "${lastChangeEl.textContent}")`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('away setpoints from already display-unit prepared points are not converted a second time', async () => {
+    // Celsius mode: prepared points already carry display-unit values.
+    {
+        const { ctx, viewer } = makeViewer();
+        assert.equal(viewer.temperatureUnit, 'C');
+
+        const rawRecords = [
+            makeRecord({ interval_start: '2025-01-01T00:00:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+            makeRecord({ interval_start: '2025-01-01T00:15:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+        ];
+        await prepareViewer(viewer, rawRecords);
+        assert.ok(viewer.timeSeriesData.every((point) => point.awayHeatingTemp === 15 && point.awayCoolingTemp === 28),
+            'prepared points should carry display-unit setpoints in C mode');
+
+        // Records WITHOUT the raw away setpoint fields: the fallback source
+        // (prepared points) must be used, and not converted again.
+        const stripped = rawRecords.map((record) => {
+            const copy = Object.assign({}, record);
+            delete copy.away_heating_temp;
+            delete copy.away_cooling_temp;
+            return copy;
+        });
+        viewer.data = stripped;
+        viewer.updateStats();
+
+        const setpointsEl = ctx.sandbox.document.getElementById('presenceAwaySetpoints');
+        assert.ok(setpointsEl.textContent.includes('15.0°C'),
+            `#presenceAwaySetpoints should carry 15.0°C, got "${setpointsEl.textContent}"`);
+        assert.ok(setpointsEl.textContent.includes('28.0°C'),
+            `#presenceAwaySetpoints should carry 28.0°C, got "${setpointsEl.textContent}"`);
+        assert.ok(Math.abs(viewer.presenceStats.awayHeatingTemp - 15) < 0.01,
+            `presenceStats.awayHeatingTemp should be ~15, got ${viewer.presenceStats.awayHeatingTemp}`);
+        assert.ok(Math.abs(viewer.presenceStats.awayCoolingTemp - 28) < 0.01,
+            `presenceStats.awayCoolingTemp should be ~28, got ${viewer.presenceStats.awayCoolingTemp}`);
+
+        assertNoConsoleErrors(ctx);
+    }
+
+    // Fahrenheit mode: the same raw record values convert once to 59.0°F / 82.4°F.
+    {
+        const { ctx, viewer } = makeViewer();
+        viewer.temperatureUnit = 'F';
+
+        const rawRecords = [
+            makeRecord({ interval_start: '2025-01-01T00:00:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+            makeRecord({ interval_start: '2025-01-01T00:15:00Z', away_heating_temp: 15, away_cooling_temp: 28 }),
+        ];
+        await prepareViewer(viewer, rawRecords);
+        assert.ok(viewer.timeSeriesData.every((point) => Math.abs(point.awayHeatingTemp - 59) < 0.01 && Math.abs(point.awayCoolingTemp - 82.4) < 0.01),
+            'prepared points should carry display-unit setpoints in F mode');
+
+        const stripped = rawRecords.map((record) => {
+            const copy = Object.assign({}, record);
+            delete copy.away_heating_temp;
+            delete copy.away_cooling_temp;
+            return copy;
+        });
+        viewer.data = stripped;
+        viewer.updateStats();
+
+        const setpointsEl = ctx.sandbox.document.getElementById('presenceAwaySetpoints');
+        assert.ok(setpointsEl.textContent.includes('59.0°F'),
+            `#presenceAwaySetpoints should carry 59.0°F, got "${setpointsEl.textContent}"`);
+        assert.ok(setpointsEl.textContent.includes('82.4°F'),
+            `#presenceAwaySetpoints should carry 82.4°F, got "${setpointsEl.textContent}"`);
+        assert.ok(Math.abs(viewer.presenceStats.awayHeatingTemp - 59) < 0.01,
+            `presenceStats.awayHeatingTemp should be ~59, got ${viewer.presenceStats.awayHeatingTemp}`);
+        assert.ok(Math.abs(viewer.presenceStats.awayCoolingTemp - 82.4) < 0.01,
+            `presenceStats.awayCoolingTemp should be ~82.4, got ${viewer.presenceStats.awayCoolingTemp}`);
+
+        assertNoConsoleErrors(ctx);
+    }
+});
