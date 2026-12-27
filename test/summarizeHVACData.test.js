@@ -329,6 +329,136 @@ test('summarizeHVACData returns empty presenceBreakdown and setpointChanges shap
     });
 });
 
+test('summarizeHVACData splits comfort metrics by presence and excludes away deviations from home', () => {
+    // Home records sit near their (strict) cooling target; away records carry
+    // auto_away_time and sit far above their relaxed away cooling target. The
+    // home bucket must reflect only home deviations, the away bucket only away
+    // deviations, while the unchanged all-interval aggregate still mixes both.
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const homeRecords = [
+        rec(0, { indoor_temp: 22, cooling_target: 22, cooling_time: 600 }),
+        rec(15, { indoor_temp: 22.5, cooling_target: 22, cooling_time: 600 }),
+        rec(30, { indoor_temp: 23, cooling_target: 22, cooling_time: 600 })
+    ];
+    const awayRecords = [
+        rec(45, { indoor_temp: 27, cooling_target: 26, cooling_time: 300, auto_away_time: 900 }),
+        rec(60, { indoor_temp: 27, cooling_target: 26, cooling_time: 300, auto_away_time: 900 })
+    ];
+    const records = [...homeRecords, ...awayRecords];
+
+    const result = summarizeHVACData(records, 30);
+    const { comfortByPresence } = result;
+
+    assert.equal(comfortByPresence.home.dataPoints, homeRecords.length);
+    assert.equal(comfortByPresence.away.dataPoints, awayRecords.length);
+
+    // Home-only expectation: ((22-22) + (22.5-22) + (23-22)) / 3 = 1.5/3 = 0.5.
+    const homeOnly = 1.5 / 3;
+    assert.ok(Math.abs(comfortByPresence.home.avgIndoorMinusCoolingTarget - round2(homeOnly)) < 0.05);
+    // Away deviations dominate: ((27-26) + (27-26)) / 2 = 1, clearly larger.
+    assert.ok(comfortByPresence.away.avgIndoorMinusCoolingTarget > comfortByPresence.home.avgIndoorMinusCoolingTarget + 0.4);
+    assert.ok(Math.abs(comfortByPresence.away.avgIndoorMinusCoolingTarget - 1) < 0.05);
+
+    // The all-interval aggregate is unchanged and reflects BOTH buckets:
+    // (0 + 0.5 + 1 + 1 + 1) / 5 = 0.7, not the home-only value.
+    assert.ok(Math.abs(result.avgIndoorMinusCoolingTarget - 0.7) < 0.05);
+    assert.notEqual(result.avgIndoorMinusCoolingTarget, comfortByPresence.home.avgIndoorMinusCoolingTarget);
+
+    // Away targets are captured separately from home targets.
+    assert.ok(Math.abs(comfortByPresence.home.avgCoolingTarget - 22) < 0.05);
+    assert.ok(Math.abs(comfortByPresence.away.avgCoolingTarget - 26) < 0.05);
+});
+
+test('summarizeHVACData reports per-bucket runtime hours and percentages in comfortByPresence', () => {
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const homeRecords = [
+        rec(0, { cooling_time: 600, heating_time: 300 }),
+        rec(15, { cooling_time: 900, heating_time: 0 }),
+        rec(30, { cooling_time: 300, heating_time: 600 })
+    ];
+    const awayRecords = [
+        rec(45, { cooling_time: 1200, heating_time: 0, auto_away_time: 900 }),
+        rec(60, { cooling_time: 0, heating_time: 900, auto_away_time: 900 })
+    ];
+
+    const { comfortByPresence } = summarizeHVACData([...homeRecords, ...awayRecords], 30);
+
+    // Home: cooling 1800s = 0.5h, heating 900s = 0.25h.
+    assert.ok(Math.abs(comfortByPresence.home.coolingRuntimeHours - round2(1800 / 3600)) < 0.05);
+    assert.ok(Math.abs(comfortByPresence.home.heatingRuntimeHours - round2(900 / 3600)) < 0.05);
+    // Away: cooling 1200s, heating 900s.
+    assert.ok(Math.abs(comfortByPresence.away.coolingRuntimeHours - round2(1200 / 3600)) < 0.05);
+    assert.ok(Math.abs(comfortByPresence.away.heatingRuntimeHours - round2(900 / 3600)) < 0.05);
+
+    // Percentages are bounded (or null when a bucket has no measurable span).
+    [comfortByPresence.home, comfortByPresence.away].forEach(bucket => {
+        [bucket.coolingRuntimePercent, bucket.heatingRuntimePercent].forEach(percent => {
+            if (percent !== null) {
+                assert.ok(percent >= 0 && percent <= 100);
+            }
+        });
+    });
+});
+
+test('summarizeHVACData comfortByPresence keeps away bucket empty and null for legacy all-home records', () => {
+    const records = [
+        { timestamp: '2026-01-01T00:00:00Z', indoor_temp: 22, cooling_time: 600, heating_time: 0, cooling_target: 22 },
+        { timestamp: '2026-01-01T00:15:00Z', indoor_temp: 22.5, cooling_time: 600, heating_time: 0, cooling_target: 22 },
+        { timestamp: '2026-01-01T00:30:00Z', indoor_temp: 23, cooling_time: 0, heating_time: 300, heating_target: 21 }
+    ];
+
+    const { comfortByPresence } = summarizeHVACData(records, 30);
+
+    assert.equal(comfortByPresence.home.dataPoints, records.length);
+    assert.equal(comfortByPresence.away.dataPoints, 0);
+
+    // No away records -> no measurable away intervals -> null metrics and 0h runtime.
+    assert.equal(comfortByPresence.away.avgCoolingTarget, null);
+    assert.equal(comfortByPresence.away.avgHeatingTarget, null);
+    assert.equal(comfortByPresence.away.avgIndoorMinusCoolingTarget, null);
+    assert.equal(comfortByPresence.away.avgIndoorMinusHeatingTarget, null);
+    assert.equal(comfortByPresence.away.coolingRuntimePercent, null);
+    assert.equal(comfortByPresence.away.heatingRuntimePercent, null);
+    assert.equal(comfortByPresence.away.coolingRuntimeHours, 0);
+    assert.equal(comfortByPresence.away.heatingRuntimeHours, 0);
+
+    // Home bucket stays populated with the same math as the all-interval setpoints
+    // (only the two cooling_time > 0 records contribute cooling deviations).
+    assert.ok(Math.abs(comfortByPresence.home.avgIndoorMinusCoolingTarget - round2((0 + 0.5) / 2)) < 0.05);
+    assert.ok(Math.abs(comfortByPresence.home.avgIndoorMinusHeatingTarget - 2) < 0.05);
+});
+
+test('summarizeHVACData returns empty comfortByPresence shape for empty input', () => {
+    const { comfortByPresence } = summarizeHVACData([], 30);
+
+    assert.ok(comfortByPresence && typeof comfortByPresence === 'object');
+    ['home', 'away'].forEach(key => {
+        const bucket = comfortByPresence[key];
+        assert.ok(bucket && typeof bucket === 'object');
+        assert.equal(bucket.dataPoints, 0);
+        assert.equal(bucket.coolingRuntimeHours, 0);
+        assert.equal(bucket.heatingRuntimeHours, 0);
+        assert.equal(bucket.coolingRuntimePercent, null);
+        assert.equal(bucket.heatingRuntimePercent, null);
+        assert.equal(bucket.avgCoolingTarget, null);
+        assert.equal(bucket.avgHeatingTarget, null);
+        assert.equal(bucket.avgIndoorMinusCoolingTarget, null);
+        assert.equal(bucket.avgIndoorMinusHeatingTarget, null);
+    });
+});
+
 function round2(value) {
     return Math.round(value * 100) / 100;
 }
