@@ -75,6 +75,10 @@ class NestDataViewer {
         this.hvacAnalysisRange = '30d';
         this.showCoolingTarget = false;
         this.showHeatingTarget = false;
+        this.showSchedCoolingTarget = false;
+        this.showSchedHeatingTarget = false;
+        this.hideGradualAdjustments = false;
+        this.minSetpointDelta = 0.5;
         this.aiAnomalies = [];
         this.uploadCollapsed = false;
         this.storageKey = 'nestViewer.uploadedData.v1';
@@ -191,6 +195,57 @@ class NestDataViewer {
                 this.updateTemperatureChart();
             }
         });
+
+        // Setpoint-retention controls (Target chart overlays / filtering).
+        // Null-safe so stub documents without these controls keep working.
+        const schedCoolingEl = document.getElementById('showSchedCoolingTarget');
+        if (schedCoolingEl) {
+            schedCoolingEl.addEventListener('change', (event) => {
+                this.showSchedCoolingTarget = event.target.checked;
+                this.saveSetting('showSchedCoolingTarget', event.target.checked);
+                if (this.charts && this.charts.target) {
+                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                }
+            });
+        }
+
+        const schedHeatingEl = document.getElementById('showSchedHeatingTarget');
+        if (schedHeatingEl) {
+            schedHeatingEl.addEventListener('change', (event) => {
+                this.showSchedHeatingTarget = event.target.checked;
+                this.saveSetting('showSchedHeatingTarget', event.target.checked);
+                if (this.charts && this.charts.target) {
+                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                }
+            });
+        }
+
+        const hideGradualEl = document.getElementById('hideGradualAdjustments');
+        if (hideGradualEl) {
+            hideGradualEl.addEventListener('change', (event) => {
+                this.hideGradualAdjustments = event.target.checked;
+                this.saveSetting('hideGradualAdjustments', event.target.checked);
+                if (this.charts && this.charts.target) {
+                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                }
+            });
+        }
+
+        const minDeltaEl = document.getElementById('minSetpointDelta');
+        if (minDeltaEl) {
+            minDeltaEl.addEventListener('change', (event) => {
+                let value = parseFloat(event.target.value);
+                if (!Number.isFinite(value) || value < 0) {
+                    value = 0.5;
+                    event.target.value = '0.5';
+                }
+                this.minSetpointDelta = value;
+                this.saveSetting('minSetpointDelta', value);
+                if (this.charts && this.charts.target) {
+                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                }
+            });
+        }
 
         // Quick filter listeners
         document.querySelectorAll('.quick-filter').forEach(button => {
@@ -1436,6 +1491,33 @@ class NestDataViewer {
             this.showHeatingTarget = s.showHeatingTarget;
             const el = document.getElementById('showHeatingTarget');
             if (el) el.checked = s.showHeatingTarget;
+        }
+
+        if (typeof s.showSchedCoolingTarget === 'boolean') {
+            this.showSchedCoolingTarget = s.showSchedCoolingTarget;
+            const el = document.getElementById('showSchedCoolingTarget');
+            if (el) el.checked = s.showSchedCoolingTarget;
+        }
+
+        if (typeof s.showSchedHeatingTarget === 'boolean') {
+            this.showSchedHeatingTarget = s.showSchedHeatingTarget;
+            const el = document.getElementById('showSchedHeatingTarget');
+            if (el) el.checked = s.showSchedHeatingTarget;
+        }
+
+        if (typeof s.hideGradualAdjustments === 'boolean') {
+            this.hideGradualAdjustments = s.hideGradualAdjustments;
+            const el = document.getElementById('hideGradualAdjustments');
+            if (el) el.checked = s.hideGradualAdjustments;
+        }
+
+        if (s.minSetpointDelta !== undefined && s.minSetpointDelta !== null) {
+            const parsed = parseFloat(s.minSetpointDelta);
+            if (Number.isFinite(parsed)) {
+                this.minSetpointDelta = Math.max(0, parsed);
+                const el = document.getElementById('minSetpointDelta');
+                if (el) el.value = String(this.minSetpointDelta);
+            }
         }
 
         if (typeof s.runtimeAggregation === 'string') {

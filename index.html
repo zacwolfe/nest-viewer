@@ -1507,6 +1507,24 @@
 
             <div class="chart-container">
                 <h3 class="chart-title">🎯 HVAC Target vs Actual Temperature</h3>
+                <div class="chart-controls">
+                    <label class="control-label" style="cursor: pointer;">
+                        <input type="checkbox" id="showSchedCoolingTarget" style="margin-right: 6px; vertical-align: middle;">
+                        Scheduled cooling target
+                    </label>
+                    <label class="control-label" style="cursor: pointer; margin-left: 12px;">
+                        <input type="checkbox" id="showSchedHeatingTarget" style="margin-right: 6px; vertical-align: middle;">
+                        Scheduled heating target
+                    </label>
+                    <label class="control-label" style="cursor: pointer; margin-left: 12px;">
+                        <input type="checkbox" id="hideGradualAdjustments" style="margin-right: 6px; vertical-align: middle;">
+                        Hide gradual adjustments (&lt; 0.5°)
+                    </label>
+                    <label class="control-label" style="margin-left: 12px;">
+                        Minimum event delta (°)
+                        <input type="number" id="minSetpointDelta" min="0" step="0.1" value="0.5" style="width: 70px; margin-left: 6px; vertical-align: middle;">
+                    </label>
+                </div>
                 <div class="chart-wrapper">
                     <canvas id="targetChart"></canvas>
                 </div>
