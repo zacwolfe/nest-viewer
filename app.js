@@ -2708,13 +2708,13 @@ class NestDataViewer {
     // filtered bundle. Defensive: stub charts in tests never throw.
     getDerivedExtrasPlugins() {
         const viewer = this;
-        const extras = this.getFilteredChartExtras();
 
         const presenceShading = {
             id: 'presenceShading',
             beforeDraw: (chart) => {
                 try {
                     if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
+                    const extras = viewer.getFilteredChartExtras();
                     const spans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
                     if (!spans.length) return;
 
@@ -2761,6 +2761,7 @@ class NestDataViewer {
             afterDatasetsDraw: (chart) => {
                 try {
                     if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
+                    const extras = viewer.getFilteredChartExtras();
                     const events = (extras && Array.isArray(extras.setpointEvents)) ? extras.setpointEvents : [];
                     if (!events.length) return;
 
@@ -2892,7 +2893,27 @@ class NestDataViewer {
             currentTraits: extras.currentTraits || {}
         };
         this.renderPresenceEventTable(this.renderedChartExtras);
+        this.redrawChartsWithDerivedExtras();
         return this.renderedChartExtras;
+    }
+
+    // Repaint every existing chart so plugins re-read the freshly delivered
+    // derived extras bundle. Defensive: stub charts in tests never throw and
+    // one bad chart cannot abort the rest.
+    redrawChartsWithDerivedExtras() {
+        try {
+            Object.values(this.charts || {}).forEach((chart) => {
+                try {
+                    if (chart && typeof chart.update === 'function') {
+                        chart.update('none');
+                    }
+                } catch (err) {
+                    // Never let one bad chart abort the rest.
+                }
+            });
+        } catch (err) {
+            // Never let a redraw failure break the delivery path.
+        }
     }
 
     createTemperatureChart(timeSeriesData) {
