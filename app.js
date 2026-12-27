@@ -1041,6 +1041,15 @@ class NestDataViewer {
                 } else {
                     this.data = this.dedupeHvacRecords(data);
                 }
+                // A newly adopted dataset invalidates the previously visible
+                // window so the following chartDataReady / fallback prepare
+                // shows the new dataset's full range. The chartDataReady
+                // handler re-applies a range only when one is active or
+                // pending, so clearing here is what makes the fresh-upload
+                // case fall back to the record-window view instead of
+                // restoring a stale window.
+                this.activeDateRange = null;
+                this.pendingRangeRestore = null;
                 this.applyPendingTakeoutMetadata();
                 this.filteredData = [...this.data];
                 this.parseStats = stats; // Store parsing statistics
