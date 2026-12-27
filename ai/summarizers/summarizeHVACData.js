@@ -320,6 +320,99 @@
         };
     }
 
+    /**
+     * Comfort/efficiency metrics for one presence bucket (home or away).
+     * Reuses the existing setpointStats + runtime math so the numbers match
+     * the all-interval aggregates, just partitioned by presence.
+     */
+    function buildComfortBucket(bucketRecords, intervalSeconds) {
+        const coolingSeconds = bucketRecords.reduce((sum, record) => sum + Number(record.cooling_time || 0), 0);
+        const heatingSeconds = bucketRecords.reduce((sum, record) => sum + Number(record.heating_time || 0), 0);
+        const coolingSetpoint = setpointStats(bucketRecords, 'cooling');
+        const heatingSetpoint = setpointStats(bucketRecords, 'heating');
+
+        return {
+            dataPoints: bucketRecords.length,
+            coolingRuntimeHours: round(coolingSeconds / 3600),
+            heatingRuntimeHours: round(heatingSeconds / 3600),
+            coolingRuntimePercent: intervalSeconds > 0 ? round((coolingSeconds / intervalSeconds) * 100) : null,
+            heatingRuntimePercent: intervalSeconds > 0 ? round((heatingSeconds / intervalSeconds) * 100) : null,
+            avgCoolingTarget: coolingSetpoint.avgTarget,
+            avgHeatingTarget: heatingSetpoint.avgTarget,
+            avgIndoorMinusCoolingTarget: coolingSetpoint.avgIndoorMinusTarget,
+            avgIndoorMinusHeatingTarget: heatingSetpoint.avgIndoorMinusTarget
+        };
+    }
+
+    /**
+     * Partition windowed records into home vs away buckets using the canonical
+     * PresenceUtils.presenceStateFromRecord classification, then compute
+     * comfort/efficiency metrics separately for each bucket.
+     *
+     * Away/Eco intervals deliberately relax the target, so
+     * comfortByPresence.home (not the all-interval aggregates) is the
+     * authoritative signal for whether the system is failing to reach setpoint.
+     *
+     * Records lacking away counters classify as 'home' (single-file/demo
+     * behavior). Bucket interval seconds come from the presence spans' total
+     * duration; falls back to per-record duration when spans are unavailable.
+     */
+    function buildComfortByPresence(windowedRecords, options = {}) {
+        const presenceUtils = resolvePresenceUtils();
+        const defaultIntervalMs = Number.isFinite(options.defaultIntervalMs)
+            ? options.defaultIntervalMs
+            : DEFAULT_PRESENCE_INTERVAL_MS;
+
+        const homeRecords = [];
+        const awayRecords = [];
+        windowedRecords.forEach(record => {
+            if (presenceUtils && typeof presenceUtils.presenceStateFromRecord === 'function') {
+                if (presenceUtils.presenceStateFromRecord(record) === 'home') {
+                    homeRecords.push(record);
+                } else {
+                    awayRecords.push(record);
+                }
+            } else {
+                // PresenceUtils unavailable: treat everything as home.
+                homeRecords.push(record);
+            }
+        });
+
+        // Bucket interval seconds from presence spans' total duration.
+        let homeIntervalSeconds = 0;
+        let awayIntervalSeconds = 0;
+        if (presenceUtils && typeof presenceUtils.buildPresenceSpans === 'function') {
+            const spans = presenceUtils.buildPresenceSpans(windowedRecords, { defaultIntervalMs });
+            spans.forEach(span => {
+                const durationSeconds = Math.max(0, span.endMs - span.startMs) / 1000;
+                if (span.state === 'home') {
+                    homeIntervalSeconds += durationSeconds;
+                } else {
+                    awayIntervalSeconds += durationSeconds;
+                }
+            });
+        } else {
+            // Fallback: per-record duration when spans are unavailable.
+            homeRecords.forEach((record, index) => {
+                const next = homeRecords[index + 1];
+                if (next) {
+                    homeIntervalSeconds += minutesBetween(record, next) * 60;
+                }
+            });
+            awayRecords.forEach((record, index) => {
+                const next = awayRecords[index + 1];
+                if (next) {
+                    awayIntervalSeconds += minutesBetween(record, next) * 60;
+                }
+            });
+        }
+
+        return {
+            home: buildComfortBucket(homeRecords, homeIntervalSeconds),
+            away: buildComfortBucket(awayRecords, awayIntervalSeconds)
+        };
+    }
+
     function weekStartKey(timestamp) {
         const date = new Date(timestamp);
         date.setUTCHours(0, 0, 0, 0);
@@ -470,7 +563,11 @@
             periodBreakdown: [],
             weeklyBreakdown: [],
             presenceBreakdown: emptyPresenceBreakdown(),
-            setpointChanges: emptySetpointChanges(DEFAULT_SETPOINT_MIN_DELTA)
+            setpointChanges: emptySetpointChanges(DEFAULT_SETPOINT_MIN_DELTA),
+            comfortByPresence: {
+                home: buildComfortBucket([], 0),
+                away: buildComfortBucket([], 0)
+            }
         };
     }
 
@@ -595,7 +692,8 @@
                     ? options.defaultIntervalMs
                     : DEFAULT_PRESENCE_INTERVAL_MS
             }),
-            setpointChanges: buildSetpointChanges(windowedRecords, options)
+            setpointChanges: buildSetpointChanges(windowedRecords, options),
+            comfortByPresence: buildComfortByPresence(windowedRecords, options)
         };
     }
 
