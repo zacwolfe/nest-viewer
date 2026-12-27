@@ -835,6 +835,73 @@ class NestDataViewer {
         };
     }
 
+    // Presence background shading plugin (single shading source for all
+    // charts). Reads spans from getFilteredChartExtras().presenceSpans and
+    // shades only away spans ('auto-away' / 'manual-away'); 'home' spans are
+    // never shaded. Each span is clamped to the chart's x-scale range and
+    // spans entirely outside the visible window are skipped, so shading
+    // disappears when a filter/zoom range excludes the away spans. Defensive:
+    // stub charts never throw.
+    createPresenceBackgroundPlugin() {
+        const viewer = this;
+        return {
+            id: 'presenceBackground',
+            beforeDraw(chart) {
+                try {
+                    if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
+                    const extras = viewer.getFilteredChartExtras();
+                    const spans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
+                    if (!spans.length) return;
+
+                    const ctx = chart.ctx;
+                    const area = chart.chartArea;
+                    const xScale = chart.scales.x;
+                    const viewMin = xScale.min;
+                    const viewMax = xScale.max;
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+                    ctx.clip();
+
+                    spans.forEach((span) => {
+                        if (!span || typeof span !== 'object') return;
+                        // Only shade away spans; home spans stay unshaded.
+                        if (span.state !== 'auto-away' && span.state !== 'manual-away') return;
+                        const startMs = span.startMs;
+                        const endMs = span.endMs;
+                        if (typeof startMs !== 'number' || !isFinite(startMs)) return;
+                        if (typeof endMs !== 'number' || !isFinite(endMs)) return;
+                        // Skip spans entirely outside the visible window.
+                        if (typeof viewMin === 'number' && isFinite(viewMin) && endMs < viewMin) return;
+                        if (typeof viewMax === 'number' && isFinite(viewMax) && startMs > viewMax) return;
+
+                        const clampedStart = (typeof viewMin === 'number' && isFinite(viewMin))
+                            ? Math.max(startMs, viewMin) : startMs;
+                        const clampedEnd = (typeof viewMax === 'number' && isFinite(viewMax))
+                            ? Math.min(endMs, viewMax) : endMs;
+                        const startPx = xScale.getPixelForValue(clampedStart);
+                        const endPx = xScale.getPixelForValue(clampedEnd);
+                        if (!isFinite(startPx) || !isFinite(endPx)) return;
+                        const left = Math.max(area.left, Math.min(startPx, endPx));
+                        const right = Math.min(area.right, Math.max(startPx, endPx));
+                        if (right <= left) return;
+                        // Distinct hues per away state: blue for auto-away,
+                        // orange for manual-away.
+                        ctx.fillStyle = span.state === 'manual-away'
+                            ? 'rgba(230, 126, 34, 0.14)'
+                            : 'rgba(102, 126, 234, 0.12)';
+                        ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
+                    });
+
+                    ctx.restore();
+                } catch (err) {
+                    // Never let a rendering hiccup break the chart.
+                }
+            }
+        };
+    }
+
     handleAnomalyClick(event, chart) {
         const markers = chart.$anomalyMarkers;
         if (!markers || !markers.length) return false;
@@ -2062,6 +2129,68 @@ class NestDataViewer {
         return typeof PresenceUtils !== 'undefined' ? PresenceUtils : (globalThis && globalThis.PresenceUtils) || null;
     }
 
+    // Resolve the presence state for a (prepared) data point: prefer the
+    // point's own presenceState; otherwise derive it via PresenceUtils from
+    // the away counters (manual-away > auto-away > home), falling back to the
+    // raw auto_away_time/manual_away_time fields. Null-safe for stub data;
+    // never throws.
+    getPresenceStateForPoint(point) {
+        if (!point || typeof point !== 'object') return 'home';
+        if (typeof point.presenceState === 'string' && point.presenceState) {
+            return point.presenceState;
+        }
+        const manual = (typeof point.manualAwayTime === 'number' && isFinite(point.manualAwayTime))
+            ? point.manualAwayTime
+            : ((typeof point.manual_away_time === 'number' && isFinite(point.manual_away_time))
+                ? point.manual_away_time : 0);
+        const auto = (typeof point.autoAwayTime === 'number' && isFinite(point.autoAwayTime))
+            ? point.autoAwayTime
+            : ((typeof point.auto_away_time === 'number' && isFinite(point.auto_away_time))
+                ? point.auto_away_time : 0);
+        const utils = this.getPresenceUtils();
+        if (utils && typeof utils.presenceStateFromRecord === 'function') {
+            try {
+                return utils.presenceStateFromRecord({ manual_away_time: manual, auto_away_time: auto });
+            } catch (err) {
+                // Fall through to the inline precedence below.
+            }
+        }
+        if (manual !== 0) return 'manual-away';
+        if (auto !== 0) return 'auto-away';
+        return 'home';
+    }
+
+    // Append a "Presence: <state>" line to a chart's tooltip callbacks. The
+    // state comes from the hovered point's presenceState (carried on the
+    // dataset point objects); null-safe for stub charts and stub data.
+    addPresenceTooltipCallback(chart) {
+        try {
+            if (!chart || !chart.options) return;
+            const plugins = chart.options.plugins;
+            if (!plugins || !plugins.tooltip) return;
+            const callbacks = plugins.tooltip.callbacks || (plugins.tooltip.callbacks = {});
+            const existing = callbacks.afterBody;
+            callbacks.afterBody = (tooltipItems, options) => {
+                let lines = [];
+                if (typeof existing === 'function') {
+                    const produced = existing(tooltipItems, options);
+                    if (Array.isArray(produced)) lines = lines.concat(produced);
+                    else if (produced !== null && produced !== undefined) lines.push(produced);
+                }
+                const item = Array.isArray(tooltipItems) ? tooltipItems[0] : tooltipItems;
+                const raw = item && item.raw;
+                let state = 'home';
+                if (raw && typeof raw === 'object' && typeof raw.presenceState === 'string' && raw.presenceState) {
+                    state = raw.presenceState;
+                }
+                lines.push(`Presence: ${state}`);
+                return lines;
+            };
+        } catch (err) {
+            // Never let a tooltip tweak break chart construction.
+        }
+    }
+
     buildPreparedPoint(d) {
         const utils = this.getPresenceUtils();
         let presenceState = 'home';
@@ -2757,53 +2886,6 @@ class NestDataViewer {
     getDerivedExtrasPlugins() {
         const viewer = this;
 
-        const presenceShading = {
-            id: 'presenceShading',
-            beforeDraw: (chart) => {
-                try {
-                    if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
-                    const extras = viewer.getFilteredChartExtras();
-                    const spans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
-                    if (!spans.length) return;
-
-                    const ctx = chart.ctx;
-                    const area = chart.chartArea;
-                    const xScale = chart.scales.x;
-                    const viewMin = xScale.min;
-                    const viewMax = xScale.max;
-
-                    ctx.save();
-                    ctx.beginPath();
-                    ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
-                    ctx.clip();
-                    ctx.fillStyle = 'rgba(102, 126, 234, 0.10)';
-
-                    spans.forEach((span) => {
-                        if (!span || typeof span !== 'object') return;
-                        const startMs = span.startMs;
-                        const endMs = span.endMs;
-                        if (typeof startMs !== 'number' || !isFinite(startMs)) return;
-                        if (typeof endMs !== 'number' || !isFinite(endMs)) return;
-                        if (typeof viewMin === 'number' && endMs < viewMin) return;
-                        if (typeof viewMax === 'number' && startMs > viewMax) return;
-
-                        const clampedStart = Math.max(startMs, typeof viewMin === 'number' ? viewMin : startMs);
-                        const clampedEnd = Math.min(endMs, typeof viewMax === 'number' ? viewMax : endMs);
-                        const startPx = xScale.getPixelForValue(clampedStart);
-                        const endPx = xScale.getPixelForValue(clampedEnd);
-                        const left = Math.max(area.left, Math.min(startPx, endPx));
-                        const right = Math.min(area.right, Math.max(startPx, endPx));
-                        if (right <= left) return;
-                        ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
-                    });
-
-                    ctx.restore();
-                } catch (err) {
-                    // Never let a rendering hiccup break the chart.
-                }
-            }
-        };
-
         const setpointMarkers = {
             id: 'setpointMarkers',
             afterDatasetsDraw: (chart) => {
@@ -2854,7 +2936,7 @@ class NestDataViewer {
             }
         };
 
-        return [presenceShading, setpointMarkers];
+        return [this.createPresenceBackgroundPlugin(), setpointMarkers];
     }
 
     // Renderer for the presence/setpoint event table. Always sets
@@ -2997,7 +3079,8 @@ class NestDataViewer {
             }
         };
 
-        // Pre-process data to avoid mapping during chart creation
+        // Pre-process data to avoid mapping during chart creation. Each point
+        // carries its presence state so the tooltip can show it.
         const indoorTempData = [];
         const outdoorTempData = [];
         const coolingTargetData = [];
@@ -3005,10 +3088,11 @@ class NestDataViewer {
 
         for (let i = 0; i < timeSeriesData.length; i++) {
             const d = timeSeriesData[i];
-            indoorTempData.push({ x: d.x, y: d.indoorTemp });
-            outdoorTempData.push({ x: d.x, y: d.outdoorTemp });
-            coolingTargetData.push({ x: d.x, y: d.coolingTarget });
-            heatingTargetData.push({ x: d.x, y: d.heatingTarget });
+            const presenceState = this.getPresenceStateForPoint(d);
+            indoorTempData.push({ x: d.x, y: d.indoorTemp, presenceState });
+            outdoorTempData.push({ x: d.x, y: d.outdoorTemp, presenceState });
+            coolingTargetData.push({ x: d.x, y: d.coolingTarget, presenceState });
+            heatingTargetData.push({ x: d.x, y: d.heatingTarget, presenceState });
         }
 
         const datasets = [
@@ -3075,6 +3159,10 @@ class NestDataViewer {
             options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
             plugins: [temperatureBackgroundPlugin, this.createAnomalyMarkerPlugin(), ...this.getDerivedExtrasPlugins()]
         });
+
+        // Append the presence-state line to this chart's tooltip callbacks
+        // (getDerivedExtrasPlugins() supplies the single presence shading).
+        this.addPresenceTooltipCallback(this.charts.temperature);
     }
 
     updateTemperatureChart() {
@@ -3086,16 +3174,18 @@ class NestDataViewer {
     }
 
     createTargetChart(timeSeriesData) {
-        // Pre-process data to avoid mapping during chart creation
+        // Pre-process data to avoid mapping during chart creation. Each point
+        // carries its presence state so the tooltip can show it.
         const indoorTempData = [];
         const coolingTargetData = [];
         const heatingTargetData = [];
         
         for (let i = 0; i < timeSeriesData.length; i++) {
             const d = timeSeriesData[i];
-            indoorTempData.push({ x: d.x, y: d.indoorTemp });
-            coolingTargetData.push({ x: d.x, y: d.coolingTarget });
-            heatingTargetData.push({ x: d.x, y: d.heatingTarget });
+            const presenceState = this.getPresenceStateForPoint(d);
+            indoorTempData.push({ x: d.x, y: d.indoorTemp, presenceState });
+            coolingTargetData.push({ x: d.x, y: d.coolingTarget, presenceState });
+            heatingTargetData.push({ x: d.x, y: d.heatingTarget, presenceState });
         }
         
         this.charts.target = new Chart(document.getElementById('targetChart'), {
@@ -3142,6 +3232,9 @@ class NestDataViewer {
             options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
             plugins: this.getDerivedExtrasPlugins()
         });
+
+        // Append the presence-state line to this chart's tooltip callbacks.
+        this.addPresenceTooltipCallback(this.charts.target);
     }
 
     createHumidityChart(timeSeriesData) {
