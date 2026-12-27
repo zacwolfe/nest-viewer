@@ -837,15 +837,15 @@ class NestDataViewer {
 
     // Presence background shading plugin (single shading source for all
     // charts). Reads spans from getFilteredChartExtras().presenceSpans and
-    // shades only away spans ('auto-away' / 'manual-away'); 'home' spans are
-    // never shaded. Each span is clamped to the chart's x-scale range and
-    // spans entirely outside the visible window are skipped, so shading
-    // disappears when a filter/zoom range excludes the away spans. Defensive:
-    // stub charts never throw.
+    // shades every presence span in the filtered bundle; away spans ('auto-away'
+    // / 'manual-away') get their own tint and 'home' spans share the auto-away
+    // tint. Each span is clamped to the chart's x-scale range and spans entirely
+    // outside the visible window are skipped, so shading disappears when a
+    // filter/zoom range excludes the spans. Defensive: stub charts never throw.
     createPresenceBackgroundPlugin() {
         const viewer = this;
         return {
-            id: 'presenceBackground',
+            id: 'presenceShading',
             beforeDraw(chart) {
                 try {
                     if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
@@ -866,8 +866,6 @@ class NestDataViewer {
 
                     spans.forEach((span) => {
                         if (!span || typeof span !== 'object') return;
-                        // Only shade away spans; home spans stay unshaded.
-                        if (span.state !== 'auto-away' && span.state !== 'manual-away') return;
                         const startMs = span.startMs;
                         const endMs = span.endMs;
                         if (typeof startMs !== 'number' || !isFinite(startMs)) return;
@@ -886,8 +884,8 @@ class NestDataViewer {
                         const left = Math.max(area.left, Math.min(startPx, endPx));
                         const right = Math.min(area.right, Math.max(startPx, endPx));
                         if (right <= left) return;
-                        // Distinct hues per away state: blue for auto-away,
-                        // orange for manual-away.
+                        // Distinct hues per presence state: orange for
+                        // manual-away, blue for auto-away and home.
                         ctx.fillStyle = span.state === 'manual-away'
                             ? 'rgba(230, 126, 34, 0.14)'
                             : 'rgba(102, 126, 234, 0.12)';
