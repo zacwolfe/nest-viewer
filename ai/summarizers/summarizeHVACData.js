@@ -362,15 +362,48 @@
     }
 
     /**
+     * Null-aware setpoint stats for one presence bucket: same runtime math and
+     * rounding as setpointStats, but missing targets/indoor readings (null,
+     * undefined, '' or non-numeric) are excluded instead of being coerced to 0.
+     * A target is only counted when it parses finite; a deviation is only
+     * contributed when BOTH a finite target and a finite indoor reading exist.
+     */
+    function presenceSetpointStats(records, mode) {
+        const deviations = [];
+        const targets = [];
+
+        records.forEach(record => {
+            const seconds = Number(record[`${mode}_time`] || 0);
+            if (seconds <= 0) {
+                return;
+            }
+            const target = toFiniteNumber(record[`${mode}_target`]);
+            if (target === null) {
+                return;
+            }
+            targets.push(target);
+            const indoor = toFiniteNumber(record.indoor_temp);
+            if (indoor !== null) {
+                deviations.push(indoor - target);
+            }
+        });
+
+        return {
+            avgTarget: round(average(targets)),
+            avgIndoorMinusTarget: round(average(deviations))
+        };
+    }
+
+    /**
      * Comfort/efficiency metrics for one presence bucket (home or away).
-     * Reuses the existing setpointStats + runtime math so the numbers match
-     * the all-interval aggregates, just partitioned by presence.
+     * Reuses the same runtime math and rounding as the all-interval aggregates
+     * via presenceSetpointStats (null-aware), just partitioned by presence.
      */
     function buildComfortBucket(bucketRecords, intervalSeconds) {
         const coolingSeconds = bucketRecords.reduce((sum, record) => sum + Number(record.cooling_time || 0), 0);
         const heatingSeconds = bucketRecords.reduce((sum, record) => sum + Number(record.heating_time || 0), 0);
-        const coolingSetpoint = setpointStats(bucketRecords, 'cooling');
-        const heatingSetpoint = setpointStats(bucketRecords, 'heating');
+        const coolingSetpoint = presenceSetpointStats(bucketRecords, 'cooling');
+        const heatingSetpoint = presenceSetpointStats(bucketRecords, 'heating');
 
         return {
             dataPoints: bucketRecords.length,

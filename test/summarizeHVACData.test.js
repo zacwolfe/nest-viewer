@@ -576,6 +576,84 @@ test('summarizeHVACData returns empty comfortByPresence shape for empty input', 
     });
 });
 
+test('summarizeHVACData comfortByPresence ignores null cooling targets instead of counting them as 0', () => {
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        // Runtime with a missing target and a warm indoor reading: legacy
+        // zero-coercion would fabricate a +24 deviation and a 0 target.
+        rec(0, { indoor_temp: 24, cooling_target: null, cooling_time: 600 }),
+        // Valid target near the indoor reading.
+        rec(15, { indoor_temp: 22.5, cooling_target: 22, cooling_time: 600 })
+    ];
+
+    const { comfortByPresence } = summarizeHVACData(records, 30);
+
+    // Only the valid target contributes to avgCoolingTarget (never 0 or 12).
+    assert.ok(Math.abs(comfortByPresence.home.avgCoolingTarget - 22) < 0.05);
+    // Only the record with BOTH a finite target and indoor reading contributes
+    // to the deviation: (22.5 - 22) = 0.5, never ~24.
+    assert.ok(Math.abs(comfortByPresence.home.avgIndoorMinusCoolingTarget - 0.5) < 0.05);
+    assert.ok(comfortByPresence.home.avgIndoorMinusCoolingTarget < 5);
+
+    // The legacy all-interval aggregate is untouched and still parses finite.
+    assert.ok(Number.isFinite(comfortByPresence.home.avgCoolingTarget));
+    assert.ok(Number.isFinite(comfortByPresence.home.avgIndoorMinusCoolingTarget));
+});
+
+test('summarizeHVACData comfortByPresence counts valid targets but skips deviations with null indoor', () => {
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        // Valid target but missing indoor reading: contributes to avgCoolingTarget
+        // only, not to avgIndoorMinusCoolingTarget.
+        rec(0, { indoor_temp: null, cooling_target: 21, cooling_time: 600 }),
+        rec(15, { indoor_temp: 23, cooling_target: 22, cooling_time: 600 }),
+        // Absent indoor reading entirely.
+        rec(30, { indoor_temp: undefined, cooling_target: 23, cooling_time: 600 })
+    ];
+
+    const { comfortByPresence } = summarizeHVACData(records, 30);
+
+    // All three targets are valid: (21 + 22 + 23) / 3 = 22.
+    assert.ok(Math.abs(comfortByPresence.home.avgCoolingTarget - 22) < 0.05);
+    // Only the middle record has both values: (23 - 22) = 1.
+    assert.ok(Math.abs(comfortByPresence.home.avgIndoorMinusCoolingTarget - 1) < 0.05);
+});
+
+test('summarizeHVACData comfortByPresence returns null setpoint stats when no valid targets exist', () => {
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 24,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        rec(0, { cooling_target: null, cooling_time: 600 }),
+        rec(15, { cooling_target: '', cooling_time: 600 }),
+        rec(30, { cooling_time: 600 })
+    ];
+
+    const { comfortByPresence } = summarizeHVACData(records, 30);
+
+    // Runtime is still counted, but with no valid targets the setpoint stats
+    // are null rather than fabricated 0-degree values.
+    assert.ok(comfortByPresence.home.coolingRuntimeHours > 0);
+    assert.equal(comfortByPresence.home.avgCoolingTarget, null);
+    assert.equal(comfortByPresence.home.avgIndoorMinusCoolingTarget, null);
+});
+
 function round2(value) {
     return Math.round(value * 100) / 100;
 }
