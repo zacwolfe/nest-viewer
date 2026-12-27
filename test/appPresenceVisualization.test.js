@@ -15,6 +15,13 @@
  * Uses the VM-sandbox harness (test/helpers/appHarness.js) to run the real
  * committed presenceUtils.js + app.js without a browser.
  *
+ * Coverage-model contract (post-refactor): one shared observed-coverage model
+ * backs both the chart buckets and presenceStats. Stats credit only observed
+ * coverage (gaps ignored, no gap-crediting), home buckets are derived from
+ * observed coverage rather than nominal bucket-width arithmetic, and away
+ * setpoints are converted exactly once. Do not reintroduce nominal-bucket-
+ * width home math or gap-crediting stats to satisfy stale expectations.
+ *
  * Plugin-id contract: the presence shading plugin id is 'presenceShading',
  * shared by app.js's createPresenceBackgroundPlugin(),
  * test/appChartPayload.test.js and this suite. Shading applies only to
