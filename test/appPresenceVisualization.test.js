@@ -1054,3 +1054,94 @@ test('records without away setpoints hide #presenceAwaySetpointsRow without thro
 
     assertNoConsoleErrors(ctx);
 });
+
+/* ------------------------------------------------------------------ */
+/* 9) Derived-only end-to-end regression (HvacRuntime_demo.jsonl)     */
+/* ------------------------------------------------------------------ */
+
+test('derived-only demo data: charts build, no transition markers, stats stay neutral', async () => {
+    const { ctx, viewer } = makeCapturingViewer();
+    const records = parseDemoRecords();
+    await prepareViewer(viewer, records);
+
+    // Derived-only mode: no structuremode homeaway_history events at all.
+    viewer.presenceEvents = [];
+    viewer.getFilteredChartExtras = () => ({ presenceEvents: [], presenceSpans: [], awaySetpoints: [] });
+
+    // Run the real chart construction paths over the demo time series.
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+    viewer.createTemperatureChart(viewer.getFilteredTimeSeriesData());
+    viewer.createTargetChart(viewer.getFilteredTimeSeriesData());
+
+    // Presence chart: three stacked datasets, finite numeric y values.
+    const presenceChart = viewer.charts.presence;
+    assert.ok(presenceChart, 'the presence chart should exist after createPresenceChart()');
+    const datasets = presenceChart.config.data.datasets;
+    assert.equal(datasets.length, 3, 'the presence chart should carry three datasets');
+    const stacks = datasets.map((ds) => ds.stack);
+    assert.ok(stacks[0] !== undefined && stacks[0] !== null, 'datasets should carry a stack id');
+    assert.equal(stacks[0], stacks[1], 'all datasets share one stack');
+    assert.equal(stacks[1], stacks[2], 'all datasets share one stack');
+    let totalPoints = 0;
+    for (const ds of datasets) {
+        assert.ok(Array.isArray(ds.data), `dataset ${ds.label} should carry a data array`);
+        for (const point of ds.data) {
+            assert.equal(typeof point.y, 'number', `every ${ds.label} point y should be numeric`);
+            assert.ok(Number.isFinite(point.y), `every ${ds.label} point y should be finite`);
+            totalPoints += 1;
+        }
+    }
+    assert.ok(totalPoints > 0, 'the presence chart should carry plotted points');
+
+    // presenceBackground plugin registered exactly once on Temperature/Target.
+    for (const key of ['temperature', 'target']) {
+        const ids = chartPluginIds(viewer.charts[key]);
+        const count = ids.filter((id) => id === 'presenceBackground').length;
+        assert.equal(count, 1, `the ${key} chart should include presenceBackground exactly once (got ${ids.join(', ')})`);
+    }
+
+    // Transition markers: derived-only mode must draw zero strokes. Drive the
+    // chart-local plugin's draw hook with an empty presenceEvents bundle.
+    const markerPlugin = findPresencePlugin(presenceChart);
+    assert.ok(markerPlugin, 'the presence chart should carry the transition-markers plugin');
+    const ts = viewer.getFilteredTimeSeriesData();
+    const bucketMin = Math.min(...ts.map((d) => d.x));
+    const bucketMax = Math.max(...ts.map((d) => d.x));
+    const markerChart = makePluginChart({ min: bucketMin, max: bucketMax });
+    assert.doesNotThrow(() => markerPlugin.afterDatasetsDraw(markerChart),
+        'the transition-markers hook must not throw in derived-only mode');
+    assert.equal(markerChart.ctx.strokes.length, 0,
+        'no transition markers should be drawn when presenceEvents is empty');
+
+    // Coverage note: ~30 days wording, visible.
+    const note = ctx.sandbox.document.getElementById('presenceCoverageNote');
+    assert.ok(note.textContent.includes('~30 days'),
+        'the ~30-day coverage wording should be present');
+    assert.ok(/no exact transition log/i.test(note.textContent),
+        `note should state that no exact transition log is available (got "${note.textContent}")`);
+    assert.notEqual(note.style.display, 'none', 'the coverage note should stay visible');
+
+    // Stats: neutral lastChange, sane derived presence numbers.
+    viewer.data = records;
+    assert.doesNotThrow(() => viewer.updateStats(),
+        'updateStats() must not throw on derived-only demo data');
+    const stats = viewer.presenceStats;
+    assert.ok(Number.isFinite(stats.percentHome) && stats.percentHome >= 0 && stats.percentHome <= 100,
+        `percentHome should be finite within [0, 100] (got ${stats.percentHome})`);
+    assert.ok(Number.isFinite(stats.autoAwayHours) && stats.autoAwayHours >= 0,
+        `autoAwayHours should be finite and >= 0 (got ${stats.autoAwayHours})`);
+    assert.ok(Number.isFinite(stats.manualAwayHours) && stats.manualAwayHours >= 0,
+        `manualAwayHours should be finite and >= 0 (got ${stats.manualAwayHours})`);
+    assert.ok(Number.isFinite(stats.awayEpisodes) && stats.awayEpisodes >= 0,
+        `awayEpisodes should be numeric and >= 0 (got ${stats.awayEpisodes})`);
+    assert.ok(Number.isFinite(stats.avgAwayDurationMs),
+        `avgAwayDurationMs should be finite (got ${stats.avgAwayDurationMs})`);
+    assert.ok(Number.isFinite(stats.longestAwayDurationMs),
+        `longestAwayDurationMs should be finite (got ${stats.longestAwayDurationMs})`);
+    assert.equal(stats.lastChange, null,
+        'lastChange must be null in derived-only mode (no structuremode log)');
+    assert.equal(ctx.sandbox.document.getElementById('presenceLastChange').textContent, '—',
+        '#presenceLastChange should be exactly the neutral placeholder');
+
+    assertNoConsoleErrors(ctx);
+});
