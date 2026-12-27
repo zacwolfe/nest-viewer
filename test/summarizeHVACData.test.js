@@ -172,6 +172,163 @@ test('getBreakdownGranularityForSpanDays adapts to span size', () => {
     assert.equal(getBreakdownGranularityForSpanDays(5000), 'quarterly');
 });
 
+test('summarizeHVACData derives presenceBreakdown hours, episodes and away setpoints', () => {
+    // 15-minute-spaced records: home -> auto-away (2 records) -> manual-away
+    // (2 records) -> home (3 records). Consecutive same-state records merge
+    // into one span, so there are exactly 2 distinct away episodes.
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    const records = [
+        rec(0),
+        rec(15),
+        rec(30, { auto_away_time: 900, away_heating_temp: 18, away_cooling_temp: 26 }),
+        rec(45, { auto_away_time: 900, away_heating_temp: 18, away_cooling_temp: 26 }),
+        rec(60, { manual_away_time: 900, away_heating_temp: 18, away_cooling_temp: 26 }),
+        rec(75, { manual_away_time: 900, away_heating_temp: 18, away_cooling_temp: 26 }),
+        rec(90),
+        rec(105),
+        rec(120)
+    ];
+
+    const { presenceBreakdown } = summarizeHVACData(records, 30);
+
+    // Span durations (final span extends by the 15-minute default interval):
+    // home 00:00-00:30 (30m) + home 01:30-02:15 (45m) = 1.25h
+    // auto-away 00:30-01:00 = 0.5h; manual-away 01:00-01:30 = 0.5h
+    assert.equal(presenceBreakdown.autoAwayHours, 0.5);
+    assert.equal(presenceBreakdown.manualAwayHours, 0.5);
+    assert.equal(presenceBreakdown.homeHours, 1.25);
+    assert.ok(presenceBreakdown.autoAwayHours > 0);
+    assert.ok(presenceBreakdown.manualAwayHours > 0);
+    assert.ok(presenceBreakdown.homeHours > 0);
+
+    // Two distinct non-home spans (auto-away merged, manual-away merged).
+    assert.equal(presenceBreakdown.awayEpisodeCount, 2);
+
+    // Both episodes are 30 minutes long.
+    assert.equal(presenceBreakdown.avgAwayEpisodeMinutes, 30);
+    assert.equal(presenceBreakdown.longestAwayEpisodeMinutes, 30);
+
+    // First away values win for the away setpoints.
+    assert.equal(presenceBreakdown.awayHeatingSetpoint, 18);
+    assert.equal(presenceBreakdown.awayCoolingSetpoint, 26);
+
+    // 75 home minutes of 135 total minutes -> 55.56%
+    assert.equal(presenceBreakdown.homePercentOfTime, round2((75 / 135) * 100));
+    assert.ok(presenceBreakdown.homePercentOfTime > 0 && presenceBreakdown.homePercentOfTime < 100);
+});
+
+test('summarizeHVACData reports all-zero presence breakdown for legacy all-home records', () => {
+    // Legacy exports carry no auto_away_time/manual_away_time/away_* fields at
+    // all; every record classifies as 'home' and away metrics stay null/zero.
+    const records = [
+        { timestamp: '2026-01-01T00:00:00Z', indoor_temp: 22, cooling_time: 0, heating_time: 0 },
+        { timestamp: '2026-01-01T00:15:00Z', indoor_temp: 22.5, cooling_time: 0, heating_time: 0 },
+        { timestamp: '2026-01-01T00:30:00Z', indoor_temp: 23, cooling_time: 0, heating_time: 0 },
+        { timestamp: '2026-01-01T00:45:00Z', indoor_temp: 23.5, cooling_time: 0, heating_time: 0 }
+    ];
+
+    const { presenceBreakdown } = summarizeHVACData(records, 30);
+
+    assert.equal(presenceBreakdown.autoAwayHours, 0);
+    assert.equal(presenceBreakdown.manualAwayHours, 0);
+    assert.equal(presenceBreakdown.awayEpisodeCount, 0);
+    assert.equal(presenceBreakdown.avgAwayEpisodeMinutes, null);
+    assert.equal(presenceBreakdown.longestAwayEpisodeMinutes, null);
+    assert.equal(presenceBreakdown.awayHeatingSetpoint, null);
+    assert.equal(presenceBreakdown.awayCoolingSetpoint, null);
+
+    // Single home span 00:00 -> 00:45 + 15-minute default interval = 1 hour.
+    assert.ok(presenceBreakdown.homeHours > 0);
+    assert.equal(presenceBreakdown.homeHours, 1);
+    assert.equal(presenceBreakdown.homePercentOfTime, 100);
+});
+
+test('summarizeHVACData counts setpoint changes consistently across sources', () => {
+    const rec = (minutes, extra) => Object.assign({
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString(),
+        indoor_temp: 22,
+        cooling_time: 0,
+        heating_time: 0
+    }, extra);
+
+    // Exercises: a scheduled change (target matches sched_cooling_target on a
+    // home record), an away transition (target change while manual_away_time
+    // is active), and a null<->number target change classified as 'mode'.
+    const records = [
+        rec(0, { cooling_target: 22 }),
+        rec(15, { cooling_target: 22 }),
+        rec(30, { cooling_target: 21, sched_cooling_target: 21 }),
+        rec(45, { cooling_target: 20, manual_away_time: 900 }),
+        rec(60, { cooling_target: 20, manual_away_time: 900 }),
+        rec(75, { cooling_target: null }),
+        rec(90, { cooling_target: null })
+    ];
+
+    const { setpointChanges } = summarizeHVACData(records, 30);
+
+    // totalCount must equal the sum of the per-source counts.
+    assert.equal(
+        setpointChanges.totalCount,
+        setpointChanges.manualOverrideCount + setpointChanges.scheduledCount +
+        setpointChanges.awayTransitionCount + setpointChanges.gradualCount +
+        setpointChanges.modeCount
+    );
+
+    // The scheduled change, the away transition (target change while
+    // manual_away_time is active) and the null<->number mode transitions are
+    // robustly triggered by this fixture.
+    assert.ok(setpointChanges.scheduledCount > 0);
+    assert.ok(setpointChanges.awayTransitionCount > 0);
+    assert.ok(setpointChanges.modeCount >= 1);
+    assert.ok(setpointChanges.manualOverrideCount + setpointChanges.scheduledCount + setpointChanges.awayTransitionCount > 0);
+
+    // Default threshold is 0.5 in the record's native unit.
+    assert.equal(setpointChanges.minDelta, 0.5);
+
+    // A larger threshold reclassifies the 1-degree scheduled change as gradual.
+    const stricter = summarizeHVACData(records, 30, { setpointMinDelta: 2 }).setpointChanges;
+    assert.equal(stricter.minDelta, 2);
+    assert.equal(stricter.totalCount, setpointChanges.totalCount);
+    assert.ok(stricter.gradualCount > setpointChanges.gradualCount);
+    assert.equal(
+        stricter.totalCount,
+        stricter.manualOverrideCount + stricter.scheduledCount +
+        stricter.awayTransitionCount + stricter.gradualCount + stricter.modeCount
+    );
+});
+
+test('summarizeHVACData returns empty presenceBreakdown and setpointChanges shapes', () => {
+    const result = summarizeHVACData([], 30);
+
+    assert.deepEqual(result.presenceBreakdown, {
+        homeHours: 0,
+        autoAwayHours: 0,
+        manualAwayHours: 0,
+        awayEpisodeCount: 0,
+        avgAwayEpisodeMinutes: null,
+        longestAwayEpisodeMinutes: null,
+        awayHeatingSetpoint: null,
+        awayCoolingSetpoint: null,
+        homePercentOfTime: null
+    });
+
+    assert.deepEqual(result.setpointChanges, {
+        manualOverrideCount: 0,
+        scheduledCount: 0,
+        awayTransitionCount: 0,
+        gradualCount: 0,
+        modeCount: 0,
+        totalCount: 0,
+        minDelta: 0.5
+    });
+});
+
 function round2(value) {
     return Math.round(value * 100) / 100;
 }
