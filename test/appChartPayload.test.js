@@ -1463,3 +1463,131 @@ test('retained presence/setpoint plugins render the zoomed window and charts red
             `interaction fill at x=${fill.x} w=${fill.w} escaped the chart area`);
     }
 });
+
+/* ------------------------------------------------------------------ */
+/* 7c) Unit toggle on the worker path: recreateChartsWithNewUnits()   */
+/*     must route through prepareChartData() so the rebuilt bundle    */
+/*     carries presenceEvents/currentTraits, and the active date      */
+/*     range, event-table rows and delivered traits must survive the  */
+/*     chartDataReady reset (closes unit_toggle_discards_chart_meta). */
+/* ------------------------------------------------------------------ */
+
+test('unit toggle on the worker path re-sends metadata and preserves the filtered view', async () => {
+    const { ctx, viewer } = makeWorkerViewer();
+
+    // Records spanning 2025-01-01..2025-01-03 with a heating-target change.
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', heating_target: 20 }),
+        makeRecord({ interval_start: '2025-01-02T00:00:00Z', heating_target: 18 }),
+        makeRecord({ interval_start: '2025-01-03T00:00:00Z', heating_target: 18 }),
+    ];
+    viewer.filteredData = [...viewer.data];
+
+    // Presence log straddling the record window: before / inside / after.
+    const beforeEvent = { timestampMs: Date.parse('2024-12-31T12:00:00Z'), structureMode: 'home', changeReason: 'manual' };
+    const insideEvent = { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away', changeReason: 'schedule' };
+    const afterEvent = { timestampMs: Date.parse('2025-01-04T12:00:00Z'), structureMode: 'home', changeReason: 'manual' };
+    viewer.presenceEvents = [beforeEvent, insideEvent, afterEvent];
+    viewer.currentTraits = { home_occupancy: false };
+
+    // --- Wire the real handler: the first prepareChartData() hand-off. ---
+    viewer.prepareChartData();
+    assert.ok(viewer.dataWorker, 'the worker stub should be installed on the viewer');
+    const prepareMessages = viewer.dataWorker.messages.filter(message => message.type === 'prepareChartData');
+    assert.equal(prepareMessages.length, 1, 'prepareChartData() should hand off exactly one worker message');
+    const firstMessage = prepareMessages[0];
+    assert.equal(firstMessage.data.presenceEvents, viewer.presenceEvents,
+        'the worker message should carry the seeded presenceEvents verbatim');
+    assert.deepEqual(firstMessage.data.currentTraits, viewer.currentTraits,
+        'the worker message should carry the seeded currentTraits');
+
+    // Feed the payload a real dataWorker.js would post for the first render.
+    const extras = viewer.buildChartExtras(viewer.data);
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: viewer.getFilteredTimeSeriesData(),
+            setpointEvents: extras.setpointEvents,
+            presenceSpans: extras.presenceSpans,
+            presenceEvents: viewer.presenceEvents,
+            currentTraits: viewer.currentTraits,
+        },
+    });
+    await settle();
+
+    assert.ok(viewer.charts && Object.keys(viewer.charts).length > 0,
+        'the charts should exist after the first worker render');
+
+    // --- Narrow the window to the middle day. ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    const rangeBefore = { ...viewer.activeDateRange };
+    const rowsBefore = viewer.renderedPresenceEventTable.length;
+    assert.ok(rowsBefore >= 1, 'the in-window presence event should render at least one row');
+
+    // --- Switch units: the worker path must re-send the metadata. ---
+    viewer.temperatureUnit = 'F';
+    viewer.recreateChartsWithNewUnits();
+
+    const prepareMessagesAfterToggle = viewer.dataWorker.messages.filter(message => message.type === 'prepareChartData');
+    assert.equal(prepareMessagesAfterToggle.length, prepareMessages.length + 1,
+        'the unit toggle should post exactly one NEW prepareChartData message');
+    const posted = prepareMessagesAfterToggle[prepareMessagesAfterToggle.length - 1];
+    assert.equal(posted.type, 'prepareChartData',
+        'the unit toggle should route through prepareChartData(), not a raw metadata-free message');
+    assert.deepEqual(posted.data.presenceEvents, viewer.presenceEvents,
+        'the unit-toggle message should carry the presenceEvents log');
+    assert.equal(posted.data.presenceEvents.length, viewer.presenceEvents.length);
+    assert.deepEqual(posted.data.currentTraits, viewer.currentTraits,
+        'the unit-toggle message should carry the currentTraits');
+    assert.equal(posted.data.temperatureUnit, 'F',
+        'the unit-toggle message should carry the new temperature unit');
+
+    // --- Simulate the worker reply echoing the posted metadata back. ---
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: viewer.getFilteredTimeSeriesData(),
+            setpointEvents: [],
+            presenceSpans: [],
+            presenceEvents: posted.data.presenceEvents || [],
+            currentTraits: posted.data.currentTraits || {},
+        },
+    });
+    await settle();
+
+    // --- The filtered view survived the unit rebuild. ---
+    // Cross-realm object: compare field-wise (the VM realm's prototype
+    // differs from the test realm's, so deepStrictEqual would misfire).
+    assert.ok(viewer.activeDateRange, 'the active range should survive the unit toggle');
+    assert.equal(viewer.activeDateRange.startMs, rangeBefore.startMs,
+        'the active range start should survive the unit-toggle rebuild');
+    assert.equal(viewer.activeDateRange.endMs, rangeBefore.endMs,
+        'the active range end should survive the unit-toggle rebuild');
+    assert.deepEqual(viewer.getFilteredChartExtras().currentTraits, viewer.currentTraits,
+        'the delivered currentTraits should not be cleared by the unit toggle');
+    assert.equal(viewer.renderedPresenceEventTable.length, rowsBefore,
+        'the rendered event-table rows should survive the unit toggle');
+    for (const row of viewer.renderedPresenceEventTable) {
+        const ms = typeof row.timestampMs === 'number' ? row.timestampMs : Date.parse(row.timestamp);
+        assert.ok(ms >= rangeBefore.startMs && ms <= rangeBefore.endMs,
+            `rendered row at ${new Date(ms).toISOString()} lies outside the preserved range`);
+    }
+    assert.equal(ctx.document.getElementById('presenceEventSection').style.display, 'block',
+        'the presence event section should stay visible after the unit toggle');
+
+    // --- The non-worker branch regenerates points without throwing. ---
+    viewer.dataWorker = null;
+    assert.doesNotThrow(() => viewer.recreateChartsWithNewUnits(),
+        'the workerless unit toggle should not throw');
+    const regenerated = viewer.getFilteredTimeSeriesData();
+    assert.ok(regenerated.length > 0, 'the workerless branch should regenerate points');
+    for (const point of regenerated) {
+        for (const field of NEW_POINT_FIELDS) {
+            assert.ok(field in point, `regenerated point should carry ${field}`);
+        }
+    }
+});
