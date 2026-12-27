@@ -54,7 +54,9 @@ class NestDataViewer {
         this.charts = {};
         this.temperatureUnit = 'F'; // Default to Fahrenheit
         this.runtimeAggregation = '15min'; // Default aggregation
-        this.correlationAggregation = '15min'; // Default aggregation for correlation chart
+        // The correlation-chart aggregation default is initialized in
+        // setupEventListeners alongside its selector listeners, so the
+        // runtime/aggregation selector wiring stays the single source of truth.
         this.timeSeriesData = []; // Cached processed data
         this.isProcessing = false;
         this.dataWorker = null;
@@ -201,13 +203,16 @@ class NestDataViewer {
                 this.saveSetting('runtimeAggregation', event.target.value);
                 if (this.data.length > 0) {
                     this.debouncedUpdate(() => {
-                        this.updateRuntimeChart();
+                        this.refreshRuntimeAggregationCharts();
                     });
                 }
             });
         });
 
         // Correlation aggregation listeners with debouncing
+        if (typeof this.correlationAggregation !== 'string') {
+            this.correlationAggregation = '15min'; // Default aggregation for correlation chart
+        }
         const correlationAggInputs = document.querySelectorAll('input[name="correlationAggregation"]');
         correlationAggInputs.forEach(input => {
             input.addEventListener('change', (event) => {
@@ -1192,6 +1197,11 @@ class NestDataViewer {
                 
             case 'runtimeAggregated':
                 this.updateRuntimeChartWithData(data, aggregationType);
+                // When the presence chart already exists, run the same combined
+                // refresh so both charts reflect the aggregated runtime data.
+                if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('presenceChart')) {
+                    this.refreshRuntimeAggregationCharts();
+                }
                 break;
                 
             case 'temperatureAggregated':
@@ -3777,6 +3787,34 @@ class NestDataViewer {
     updateRuntimeChart() {
         const timeSeriesData = this.getFilteredTimeSeriesData();
         this.createRuntimeChart(timeSeriesData);
+    }
+
+    // Rebuild only the Presence / Away chart from the current filtered time
+    // series. Null-safe under stub documents: missing document/canvas is a
+    // no-op, never a throw.
+    updatePresenceChart() {
+        if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+        const canvas = document.getElementById('presenceChart');
+        if (!canvas) return;
+        if (typeof this.createPresenceChart !== 'function') return;
+        const timeSeriesData = this.getFilteredTimeSeriesData();
+        this.createPresenceChart(timeSeriesData);
+    }
+
+    // Combined refresh used when the runtime aggregation selector changes:
+    // read the filtered time series ONCE and rebuild both the runtime chart
+    // and (when its canvas exists) the Presence / Away chart from that same
+    // array. Documents without #presenceChart rebuild only the runtime chart.
+    refreshRuntimeAggregationCharts() {
+        const timeSeriesData = this.getFilteredTimeSeriesData();
+        if (typeof this.createRuntimeChart === 'function') {
+            this.createRuntimeChart(timeSeriesData);
+        }
+        if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('presenceChart')) {
+            if (typeof this.createPresenceChart === 'function') {
+                this.createPresenceChart(timeSeriesData);
+            }
+        }
     }
 
     // Away counters on prepared points are seconds (Nest convention, see
