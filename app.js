@@ -3480,9 +3480,13 @@ class NestDataViewer {
             }
             this.prepareChartData();
         } else {
-            // Fallback: regenerate synchronously
+            // Fallback: regenerate synchronously. Clearing the cache forces
+            // getFilteredTimeSeriesData() onto its regenerate branch
+            // (buildPreparedPoint), so every point is rebuilt in the newly
+            // selected unit while filteredData/activeDateRange and the derived
+            // extras bundle keep the filtered window.
             this.pendingRangeRestore = null;
-            this.timeSeriesData = this.getFilteredTimeSeriesData();
+            this.timeSeriesData = [];
             this.createCharts();
         }
     }
