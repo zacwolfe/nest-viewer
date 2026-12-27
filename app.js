@@ -86,6 +86,7 @@ class NestDataViewer {
         // Cleared whenever a fresh full bundle is installed.
         this.derivedExtrasFiltered = false;
         this.activeDateRange = null;
+        this.pendingRangeRestore = null;
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
         this._setpointEventsCache = null;
@@ -1074,7 +1075,23 @@ class NestDataViewer {
                     presenceEvents: message.presenceEvents || this.presenceEvents || [],
                     currentTraits: message.currentTraits || this.currentTraits || {}
                 });
-                
+
+                // Restore a pending range from a unit-toggle rebuild, if any,
+                // so the session's active date range and derived extras view
+                // survive the chartDataReady reset. Always clear the field so
+                // it can never leak into a later load.
+                if (this.pendingRangeRestore) {
+                    const { startMs, endMs } = this.pendingRangeRestore;
+                    this.activeDateRange = { startMs, endMs };
+                    const rangeFiltered = this.data.filter(record =>
+                        record.timestamp >= new Date(startMs) && record.timestamp <= new Date(endMs)
+                    );
+                    this.filteredData = rangeFiltered.length > 0 ? rangeFiltered : [...this.data];
+                    this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
+                    this.derivedExtrasFiltered = true;
+                    this.pendingRangeRestore = null;
+                }
+
                 // Break up the work into smaller chunks
                 setTimeout(() => {
                     this.setupDateFilter();
@@ -2417,6 +2434,9 @@ class NestDataViewer {
 
         this.updateProgressStep('processing');
         this.filteredData = [...this.data];
+        // A stale pending range from a unit-toggle rebuild must never leak
+        // into a fallback run.
+        this.pendingRangeRestore = null;
         // Install the initial derived extras view up front (record-window
         // derived, full bundle kept verbatim) so no stale state survives and
         // the first render never exposes out-of-window events.
@@ -3443,18 +3463,26 @@ class NestDataViewer {
     }
 
     recreateChartsWithNewUnits() {
-        // When temperature unit changes, we need to regenerate time series data
+        // When temperature unit changes, we need to regenerate time series data.
+        // Route the worker request through prepareChartData() so the rebuilt
+        // bundle carries presenceEvents/currentTraits, and preserve the active
+        // date range across the chartDataReady reset.
         if (this.dataWorker && this.data.length > 0) {
-            this.dataWorker.postMessage({
-                type: 'prepareChartData',
-                data: {
-                    rawData: this.data,
-                    temperatureUnit: this.temperatureUnit
-                }
-            });
+            if (this.activeDateRange &&
+                typeof this.activeDateRange.startMs === 'number' &&
+                typeof this.activeDateRange.endMs === 'number') {
+                this.pendingRangeRestore = { startMs: this.activeDateRange.startMs, endMs: this.activeDateRange.endMs };
+            } else if (this.activeDateRange) {
+                // Partial range (only one bound set): preserve the object clone.
+                this.pendingRangeRestore = Object.assign({}, this.activeDateRange);
+            } else {
+                this.pendingRangeRestore = null;
+            }
+            this.prepareChartData();
         } else {
             // Fallback: regenerate synchronously
-            this.timeSeriesData = [];
+            this.pendingRangeRestore = null;
+            this.timeSeriesData = this.getFilteredTimeSeriesData();
             this.createCharts();
         }
     }
