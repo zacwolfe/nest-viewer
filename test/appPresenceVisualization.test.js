@@ -5,6 +5,13 @@
  * chart-local presenceTransitionMarkers plugin gating, and the
  * #presenceCoverageNote wording/visibility.
  *
+ * The suite also asserts the remaining milestone acceptance criteria:
+ * presenceBackground auto/manual shading with distinct tints, presence state
+ * in both Temperature and Target tooltips, presenceStats math/DOM output,
+ * lastChange gating (structuremode presenceEvents only, '—' placeholder
+ * otherwise), away-setpoint unit conversion/omission, and the derived-only
+ * demo regression (zero marker strokes, neutral stats, zero console errors).
+ *
  * Uses the VM-sandbox harness (test/helpers/appHarness.js) to run the real
  * committed presenceUtils.js + app.js without a browser.
  */
