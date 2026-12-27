@@ -794,3 +794,107 @@ test('Temperature and Target tooltips surface the presence state for home and aw
 
     assertNoConsoleErrors(ctx);
 });
+
+/* ------------------------------------------------------------------ */
+/* 7) presenceStats math, zero/empty safety, DOM rendering            */
+/*    (appended increment)                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Six records spaced 30 minutes apart (00:00 -> 02:30 UTC). The last record
+ * carries interval_minutes: 30 so it also has a duration. States in order:
+ * home, auto-away, manual-away, home, auto-away, home.
+ */
+function makeThirtyMinuteFixture() {
+    const starts = [
+        '2025-01-01T00:00:00Z',
+        '2025-01-01T00:30:00Z',
+        '2025-01-01T01:00:00Z',
+        '2025-01-01T01:30:00Z',
+        '2025-01-01T02:00:00Z',
+        '2025-01-01T02:30:00Z',
+    ];
+    return [
+        makeRecord({ interval_start: starts[0] }),
+        makeRecord({ interval_start: starts[1], auto_away_time: 1800 }),
+        makeRecord({ interval_start: starts[2], manual_away_time: 1800 }),
+        makeRecord({ interval_start: starts[3] }),
+        makeRecord({ interval_start: starts[4], auto_away_time: 1800 }),
+        makeRecord({ interval_start: starts[5], interval_minutes: 30 }),
+    ];
+}
+
+test('presenceStats math: percentHome, away hours, episodes and durations for 30-minute-interval fixture', () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.data = makeThirtyMinuteFixture();
+    viewer.updateStats();
+
+    const stats = viewer.presenceStats;
+    assert.ok(stats, 'presenceStats snapshot should be set by updateStats()');
+    // 6 records x 30 min = 180 min total; home covers 90 min (records 0, 3, 5).
+    assert.ok(Math.abs(stats.percentHome - 50) < 0.01,
+        `percentHome should be ~50, got ${stats.percentHome}`);
+    // Auto-away: records 1 + 4 = 60 min = 1.0 h; manual-away: record 2 = 30 min = 0.5 h.
+    assert.ok(Math.abs(stats.autoAwayHours - 1.0) < 0.01,
+        `autoAwayHours should be ~1.0, got ${stats.autoAwayHours}`);
+    assert.ok(Math.abs(stats.manualAwayHours - 0.5) < 0.01,
+        `manualAwayHours should be ~0.5, got ${stats.manualAwayHours}`);
+    // Episode 1 = auto-away immediately followed by manual-away (one contiguous
+    // run); episode 2 = the lone auto-away record. Total 2 episodes.
+    assert.equal(stats.awayEpisodes, 2);
+    // Away total = 90 min over 2 episodes -> 45 min average.
+    assert.equal(stats.avgAwayDurationMs, 2700000);
+    // Longest contiguous away run = episode 1 = 60 min.
+    assert.equal(stats.longestAwayDurationMs, 3600000);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('renderPresenceStats writes expected DOM text for the 30-minute-interval fixture', () => {
+    const { ctx, viewer } = makeViewer();
+    const doc = ctx.sandbox.document;
+    viewer.data = makeThirtyMinuteFixture();
+    viewer.updateStats();
+
+    assert.equal(doc.getElementById('presenceTimeHome').textContent, '50.0%');
+    assert.equal(doc.getElementById('presenceAutoAwayHours').textContent, '1.0');
+    assert.equal(doc.getElementById('presenceManualAwayHours').textContent, '0.5');
+    assert.equal(doc.getElementById('presenceAwayEpisodes').textContent, '2');
+    assert.equal(doc.getElementById('presenceAvgAwayDuration').textContent, '0h 45m');
+    assert.equal(doc.getElementById('presenceLongestAwayDuration').textContent, '1h 0m');
+    // Stats card is visible whenever there is data to describe.
+    assert.notEqual(doc.getElementById('presenceStatsCard').style.display, 'none');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceStats is zero/NaN-safe for empty data and a single record without interval fields', () => {
+    const { ctx, viewer } = makeViewer();
+    const numericFields = ['percentHome', 'autoAwayHours', 'manualAwayHours',
+        'avgAwayDurationMs', 'longestAwayDurationMs'];
+
+    // Empty data: updateStats() cannot average temperatures over zero records,
+    // so drive the stats path directly via renderPresenceStats (documented
+    // fallback); stats must stay finite/zero and nothing may throw.
+    viewer.data = [];
+    assert.doesNotThrow(() => viewer.renderPresenceStats([]));
+    assert.ok(viewer.presenceStats, 'presenceStats should exist for empty data');
+    for (const field of numericFields) {
+        assert.ok(Number.isFinite(viewer.presenceStats[field]),
+            `${field} should be finite for empty data, got ${viewer.presenceStats[field]}`);
+    }
+    assert.equal(viewer.presenceStats.awayEpisodes, 0);
+
+    // Single record with no interval fields: duration falls back to 0, so all
+    // numeric stats remain finite and there are no away episodes.
+    viewer.data = [makeRecord({ auto_away_time: 0, manual_away_time: 0 })];
+    assert.doesNotThrow(() => viewer.updateStats());
+    assert.ok(viewer.presenceStats, 'presenceStats should exist for a single record');
+    for (const field of numericFields) {
+        assert.ok(Number.isFinite(viewer.presenceStats[field]),
+            `${field} should be finite for a single interval-less record, got ${viewer.presenceStats[field]}`);
+    }
+    assert.equal(viewer.presenceStats.awayEpisodes, 0);
+
+    assertNoConsoleErrors(ctx);
+});
