@@ -522,3 +522,321 @@ test('setpointMarkers plugin draws nothing for a heat-only mode diff bundle', ()
     assert.equal(chart.ctx.fills.length, 0,
         'no colored fill is drawn for the null-to-number mode diff');
 });
+/* ------------------------------------------------------------------ */
+/* 5) Event table renderer: rows, DOM cells, actor info                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Trait snapshot shaped like the TargetTemperatureSettings payload used in
+ * test/appTakeoutRouting.test.js, extended with the actor fields the
+ * setpoint-event table reads (actorMethod + timeOfAction on the entries).
+ */
+const TABLE_TRAIT_SETTINGS = {
+    targetTemperatureSettings: {
+        heat: [{
+            time_zone: 'America/Los_Angeles',
+            days_of_week: [1, 2, 3, 4, 5],
+            setpoint_celsius: 20,
+            actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+            timeOfAction: '2025-06-15T17:58:00Z'
+        }],
+        cool: [{
+            time_zone: 'America/Los_Angeles',
+            days_of_week: [6, 7],
+            setpoint_celsius: 25,
+            actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+            timeOfAction: '2025-06-15T17:58:00Z'
+        }]
+    }
+};
+
+/**
+ * Viewer whose display time zone is pinned via data[0].time_zone (the field
+ * getDisplayTimeZone() reads), with a hand-installed filteredChartExtras
+ * bundle. Returns { ctx, viewer, events }.
+ */
+function makeTableViewer(events, currentTraits = TABLE_TRAIT_SETTINGS) {
+    const { ctx, viewer } = makeViewer();
+    // Pin the display time zone so timeText is deterministic.
+    viewer.data = [{ time_zone: 'America/Los_Angeles', timestamp: new Date('2025-06-15T12:00:00Z') }];
+    viewer.chartExtras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: currentTraits
+    };
+    viewer.filteredChartExtras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: currentTraits
+    };
+    viewer.derivedExtrasFiltered = true;
+    viewer.activeDateRange = null;
+    return { ctx, viewer, events };
+}
+
+/** Collect the textContent of every td in every row of the tbody stub. */
+function tbodyCellTexts(tbody) {
+    return tbody.children.map((tr) => tr.children.map((td) => td.textContent));
+}
+
+test('renderSetpointEventTable() renders localized rows with field/from/to/delta/source/indoorTemp/presence/actor info', () => {
+    const events = [
+        makeEvent({
+            timestamp: '2025-06-15T18:00:00Z',
+            timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+            source: 'scheduled', field: 'cooling_target',
+            from: 24, to: 25, delta: 1, indoorTemp: 22.5, presenceAtEvent: 'home'
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T19:00:00Z',
+            timestampMs: Date.parse('2025-06-15T19:00:00Z'),
+            source: 'manual', field: 'heating_target',
+            from: 20, to: 18, delta: -2, indoorTemp: 19.5, presenceAtEvent: 'away'
+        }),
+    ];
+    const { ctx, viewer } = makeTableViewer(events);
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.ok(Array.isArray(rows), 'renderedSetpointEventTable is an array');
+    assert.equal(rows.length, 2, 'one row per visible event');
+
+    rows.forEach((row, index) => {
+        const event = events[index];
+        // timeText: non-empty localized string in the pinned display zone.
+        assert.equal(typeof row.timeText, 'string');
+        assert.ok(row.timeText.length > 0, 'timeText is a non-empty string');
+        assert.ok(row.timeText.includes('2025'),
+            `timeText '${row.timeText}' should contain the event year`);
+        // Cross-check against the viewer's own zone formatter.
+        assert.equal(row.timeText, viewer.formatSetpointEventTime(event.timestampMs),
+            'timeText matches formatSetpointEventTime in the display time zone');
+
+        assert.equal(row.field, event.field);
+        assert.equal(row.from, event.from);
+        assert.equal(row.to, event.to);
+        assert.equal(typeof row.delta, 'number');
+        assert.equal(row.delta, event.delta);
+        assert.equal(row.source, event.source);
+        assert.equal(row.indoorTemp, event.indoorTemp);
+        assert.equal(row.presenceAtEvent, event.presenceAtEvent);
+        assert.equal(row.actorMethod, 'HVAC_ACTOR_METHOD_LOCAL');
+        assert.equal(row.actorTimeOfAction, '2025-06-15T17:58:00Z');
+    });
+
+    // The DOM rows carry the same cell texts, and no cell says 'undefined'.
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, 2, 'tbody has one row per rendered event');
+    rowTexts.forEach((cells, index) => {
+        const row = rows[index];
+        assert.equal(cells[0], row.timeText, 'time cell matches timeText');
+        assert.equal(cells[1], row.field, 'field cell matches');
+        assert.equal(cells[2], `${row.from} → ${row.to}`, 'from → to cell matches');
+        assert.equal(cells[3], `${row.delta >= 0 ? '+' : ''}${row.delta}`, 'delta cell carries the signed delta');
+        assert.equal(cells[4], row.source, 'source cell matches');
+        assert.equal(cells[5], String(row.indoorTemp), 'indoor temp cell matches');
+        assert.equal(cells[6], row.presenceAtEvent, 'presence cell matches');
+        assert.ok(cells[7].includes('HVAC_ACTOR_METHOD_LOCAL'),
+            'actor cell carries the actor method');
+        assert.ok(cells[7].includes('2025-06-15T17:58:00Z'),
+            'actor cell carries the timeOfAction');
+        cells.forEach((text) => {
+            assert.ok(!String(text).includes('undefined'),
+                `no cell may contain 'undefined' (got '${text}')`);
+        });
+    });
+});
+
+/* ------------------------------------------------------------------ */
+/* 6) Empty state: mode-only bundle / empty event list                 */
+/* ------------------------------------------------------------------ */
+
+test('renderSetpointEventTable() renders an explicit empty-state row for mode-only and empty bundles', () => {
+    // Mode-only bundle: from null / to null never qualifies.
+    const modeOnly = [makeEvent({
+        source: 'mode', from: null, to: null, delta: null,
+        timestamp: '2025-06-15T18:00:00Z',
+        timestampMs: Date.parse('2025-06-15T18:00:00Z')
+    })];
+    const { ctx, viewer } = makeTableViewer(modeOnly);
+
+    viewer.renderSetpointEventTable();
+    assert.deepEqual(plain(viewer.renderedSetpointEventTable), [],
+        'a mode-only bundle renders no rows');
+    let tbody = ctx.document.getElementById('setpointEventTableBody');
+    assert.equal(tbody.children.length, 1, 'exactly one empty-state row');
+    const emptyText = tbody.children[0].children
+        .map((td) => td.textContent).join(' ');
+    assert.ok(/no setpoint events/i.test(emptyText),
+        `empty-state row should mention no matching events (got '${emptyText}')`);
+
+    // Empty event list behaves the same.
+    const emptyViewer = makeTableViewer([]).viewer;
+    emptyViewer.renderSetpointEventTable();
+    assert.deepEqual(plain(emptyViewer.renderedSetpointEventTable), [],
+        'an empty event list renders no rows');
+    const emptyTbody = ctx.document.getElementById('setpointEventTableBody');
+    assert.equal(emptyTbody.children.length, 1, 'still exactly one empty-state row');
+    const emptyText2 = emptyTbody.children[0].children
+        .map((td) => td.textContent).join(' ');
+    assert.ok(/no setpoint events/i.test(emptyText2),
+        `empty-state row should mention no matching events (got '${emptyText2}')`);
+});
+
+/* ------------------------------------------------------------------ */
+/* 7) Derived-only presence with no trait snapshot                     */
+/* ------------------------------------------------------------------ */
+
+test('renderSetpointEventTable() renders derived-only presence rows with a placeholder actor cell', () => {
+    const events = [makeEvent({
+        timestamp: '2025-06-15T18:00:00Z',
+        timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+        source: 'away', field: 'cooling_target',
+        from: 24, to: 28, delta: 4, indoorTemp: 23, presenceAtEvent: 'away'
+    })];
+    // currentTraits without targetTemperatureSettings (presence-only traits).
+    const { ctx, viewer } = makeTableViewer(events, { structureMode: { home: 'home', away: 'away' } });
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 1, 'the event still renders without a trait snapshot');
+    const row = rows[0];
+    assert.equal(row.actorMethod, '', 'actorMethod is blank without a trait snapshot');
+    assert.equal(row.actorTimeOfAction, null, 'actorTimeOfAction is null without a trait snapshot');
+    assert.equal(row.presenceAtEvent, 'away', 'the derived presence value is present');
+
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, 1);
+    const cells = rowTexts[0];
+    assert.equal(cells[7], '—', 'the actor cell is the em dash placeholder');
+    assert.equal(cells[6], 'away', 'the presence cell carries the derived value');
+    cells.forEach((text) => {
+        assert.ok(!String(text).includes('undefined'),
+            `no cell may contain 'undefined' (got '${text}')`);
+    });
+});
+
+/* ------------------------------------------------------------------ */
+/* 8) Row-click zoom: window, activeDateRange, chart.zoomScale, inputs */
+/* ------------------------------------------------------------------ */
+
+test('clicking a table row zooms charts, date inputs and the table to the event window', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Small multi-hour record window (Date timestamps) plus a pinned zone.
+    const baseMs = Date.parse('2025-06-15T12:00:00Z');
+    viewer.data = [0, 1, 2, 3, 4, 5, 6].map((hours) => ({
+        time_zone: 'America/Los_Angeles',
+        timestamp: new Date(baseMs + hours * 60 * 60 * 1000),
+        indoor_temp: 21,
+        outdoor_temp: 12,
+        heating_target: 20,
+        cooling_target: 24,
+        away_heating_temp: 15,
+        away_cooling_temp: 28,
+    }));
+
+    // One event at a known timestamp inside the window, plus an event far
+    // outside it so the post-zoom table restriction is observable.
+    const eventMs = Date.parse('2025-06-15T14:00:00Z');
+    const farMs = Date.parse('2025-06-15T23:00:00Z');
+    const events = [
+        makeEvent({
+            timestamp: '2025-06-15T14:00:00Z', timestampMs: eventMs,
+            source: 'manual', field: 'cooling_target',
+            from: 24, to: 26, delta: 2, indoorTemp: 22, presenceAtEvent: 'home'
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T23:00:00Z', timestampMs: farMs,
+            source: 'scheduled', field: 'cooling_target',
+            from: 26, to: 25, delta: -1, indoorTemp: 23, presenceAtEvent: 'home'
+        }),
+    ];
+    viewer.chartExtras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: TABLE_TRAIT_SETTINGS
+    };
+    viewer.filteredChartExtras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: TABLE_TRAIT_SETTINGS
+    };
+    viewer.derivedExtrasFiltered = true;
+    viewer.activeDateRange = null;
+
+    // Chart stubs recording zoomScale calls; one without zoomScale must be
+    // skipped without throwing.
+    const zoomingChart = {
+        zoomCalls: [],
+        updateCalls: 0,
+        zoomScale(scale, range, zoomMode) {
+            this.zoomCalls.push({ scale, range, zoomMode });
+        },
+        update() { this.updateCalls += 1; },
+    };
+    const plainChart = { updateCalls: 0, update() { this.updateCalls += 1; } };
+    viewer.charts = { target: zoomingChart, other: plainChart };
+
+    viewer.renderSetpointEventTable();
+    assert.equal(viewer.renderedSetpointEventTable.length, 2,
+        'both events render before the zoom');
+
+    // Click the first rendered row via the delegated tbody listener. The
+    // harness stub's closest() returns null, so the handler reads
+    // target.dataset.timestampMs.
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const row = tbody.children[0];
+    assert.ok(row, 'the table rendered at least one row');
+    assert.equal(row.dataset.timestampMs, String(eventMs),
+        'the row is tagged with its event timestamp');
+    tbody.dispatchEvent({ type: 'click', target: row });
+
+    // The zoom window brackets the event timestamp.
+    const window = viewer.lastSetpointEventZoomWindow;
+    assert.ok(window, 'lastSetpointEventZoomWindow is set');
+    assert.ok(window.startMs <= eventMs && eventMs <= window.endMs,
+        `window [${window.startMs}, ${window.endMs}] must contain the event ms ${eventMs}`);
+
+    // activeDateRange matches the zoom window.
+    assert.ok(viewer.activeDateRange, 'activeDateRange is set');
+    assert.equal(viewer.activeDateRange.startMs, window.startMs);
+    assert.equal(viewer.activeDateRange.endMs, window.endMs);
+
+    // Every chart with zoomScale received the same bounds; charts without
+    // zoomScale were skipped without throwing.
+    assert.equal(zoomingChart.zoomCalls.length, 1, 'the zoomable chart zoomed once');
+    const call = zoomingChart.zoomCalls[0];
+    assert.equal(call.scale, 'x');
+    assert.equal(call.zoomMode, 'none');
+    assert.equal(call.range.min, window.startMs);
+    assert.equal(call.range.max, window.endMs);
+    assert.equal(plainChart.updateCalls > 0, true,
+        'the non-zoomable chart was redrawn without throwing');
+
+    // The date inputs were updated via formatDateForInput.
+    const startInput = ctx.document.getElementById('startDate');
+    const endInput = ctx.document.getElementById('endDate');
+    assert.equal(startInput.value, viewer.formatDateForInput(new Date(window.startMs)));
+    assert.equal(endInput.value, viewer.formatDateForInput(new Date(window.endMs)));
+    assert.ok(startInput.value.length > 0 && endInput.value.length > 0,
+        'date inputs carry non-empty values');
+
+    // The table now contains only events inside the zoomed window.
+    const afterRows = viewer.renderedSetpointEventTable;
+    assert.ok(afterRows.length >= 1, 'at least the clicked event remains');
+    afterRows.forEach((r) => {
+        assert.ok(r.timestampMs >= window.startMs && r.timestampMs <= window.endMs,
+            `row at ${r.timestampMs} must be inside the zoom window`);
+    });
+    assert.ok(!afterRows.some((r) => r.timestampMs === farMs),
+        'the out-of-window event is gone after the zoom');
+});
