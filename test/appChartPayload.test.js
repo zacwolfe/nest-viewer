@@ -1778,3 +1778,159 @@ test('workerless unit toggle regenerates point values and chart datasets in the 
             'points inside the preserved window should carry Fahrenheit outdoor values');
     }
 });
+
+/* ------------------------------------------------------------------ */
+/* 7e) Workerless unit toggle inside a filtered window followed by a  */
+/*     DIFFERENT equal-count date window: the toggle must cache the   */
+/*     FULL series in the new unit (never the filtered subset), so    */
+/*     applying another window with the same record count repaints    */
+/*     that window's points instead of serving a stale empty cache    */
+/*     (closes fallback_unit_toggle_caches_filtered_points).          */
+/* ------------------------------------------------------------------ */
+
+test('workerless unit toggle inside a filtered window repaints a different equal-count date window', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // No Worker stub is installed, so viewer.dataWorker stays falsy and the
+    // synchronous fallback path runs.
+    assert.ok(!viewer.dataWorker, 'the fallback viewer must not carry a data worker');
+
+    // Six records spanning two days with the SAME count per day (3 + 3), so
+    // day 1 and day 2 are equal-count windows.
+    const specs = [
+        ['2025-01-01T00:00:00Z', 21, 12],
+        ['2025-01-01T06:00:00Z', 22.5, 10],
+        ['2025-01-01T12:00:00Z', 23, 14],
+        ['2025-01-02T00:00:00Z', 19, 8],
+        ['2025-01-02T06:00:00Z', 20, 9],
+        ['2025-01-02T12:00:00Z', 24, 15],
+    ];
+    viewer.data = specs.map(([intervalStart, indoorTemp, outdoorTemp]) => makeRecord({
+        interval_start: intervalStart,
+        indoor_temp: indoorTemp,
+        outdoor_temp: outdoorTemp,
+    }));
+    viewer.filteredData = [...viewer.data];
+
+    viewer.prepareChartDataFallback();
+    await settle();
+
+    assert.equal(viewer.timeSeriesData.length, viewer.data.length,
+        'the fallback path should prepare every record');
+
+    const toF = (celsius) => viewer.celsiusToFahrenheit(celsius);
+    const expectedByTime = new Map(viewer.data.map(record => [
+        record.timestamp.getTime(), record,
+    ]));
+
+    // --- Narrow to day 1 (end bound is INCLUSIVE; 23:59 keeps all three). ---
+    ctx.document.getElementById('startDate').value = '2025-01-01T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-01T23:59:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    const day1Start = Date.parse('2025-01-01T00:00:00Z');
+    const day1End = Date.parse('2025-01-01T23:59:00Z');
+    assert.equal(viewer.activeDateRange.startMs, day1Start);
+    assert.equal(viewer.activeDateRange.endMs, day1End);
+
+    const day1Filtered = viewer.getFilteredTimeSeriesData();
+    assert.equal(day1Filtered.length, 3,
+        'the day-1 window should keep exactly its three records');
+    assert.equal(day1Filtered[0].indoorTemp, 21,
+        'the filtered series should carry Celsius values before the toggle');
+
+    // --- Toggle units INSIDE the filtered window: workerless rebuild. ---
+    viewer.temperatureUnit = 'F';
+    viewer.recreateChartsWithNewUnits();
+
+    // Invariant: the FULL series is cached in the new unit, not the 3-point
+    // day-1 subset.
+    assert.equal(viewer.timeSeriesData.length, viewer.data.length,
+        'the workerless toggle must cache the full series in the new unit, not the filtered subset');
+    for (const point of viewer.timeSeriesData) {
+        const record = expectedByTime.get(point.x.getTime());
+        assert.ok(record, `point at ${point.x.toISOString()} should match a seeded record`);
+        assert.equal(point.indoorTemp, toF(record.indoor_temp),
+            `indoorTemp should be Fahrenheit after the toggle (got ${point.indoorTemp}, want ${toF(record.indoor_temp)})`);
+        assert.equal(point.outdoorTemp, toF(record.outdoor_temp),
+            `outdoorTemp should be Fahrenheit after the toggle (got ${point.outdoorTemp}, want ${toF(record.outdoor_temp)})`);
+    }
+
+    // The active window is still day 1, and its points are Fahrenheit.
+    assert.ok(viewer.activeDateRange, 'the active range should survive the workerless toggle');
+    const day1AfterToggle = viewer.getFilteredTimeSeriesData();
+    assert.equal(day1AfterToggle.length, 3,
+        'the day-1 window should still serve three points after the toggle');
+    for (const point of day1AfterToggle) {
+        const x = point.x.getTime();
+        assert.ok(x >= day1Start && x <= day1End,
+            `point at ${new Date(x).toISOString()} escaped the day-1 window`);
+        const record = expectedByTime.get(x);
+        assert.equal(point.indoorTemp, toF(record.indoor_temp),
+            'points inside the day-1 window should carry Fahrenheit values');
+        assert.equal(point.outdoorTemp, toF(record.outdoor_temp),
+            'points inside the day-1 window should carry Fahrenheit outdoor values');
+    }
+
+    // --- Apply the DIFFERENT equal-count window (the defect trigger). ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-02T23:59:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set the day-2 range');
+    const day2Start = Date.parse('2025-01-02T00:00:00Z');
+    const day2End = Date.parse('2025-01-02T23:59:00Z');
+    assert.equal(viewer.activeDateRange.startMs, day2Start);
+    assert.equal(viewer.activeDateRange.endMs, day2End);
+
+    const day2Filtered = viewer.getFilteredTimeSeriesData();
+    assert.equal(day2Filtered.length, 3,
+        'the day-2 window must serve its three points, not a stale empty cache');
+    const day2Records = viewer.data.filter(record =>
+        record.timestamp.getTime() >= day2Start && record.timestamp.getTime() <= day2End);
+    assert.equal(day2Records.length, 3, 'the seeded day-2 records should be three');
+    for (const point of day2Filtered) {
+        const x = point.x.getTime();
+        assert.ok(x >= day2Start && x <= day2End,
+            `point at ${new Date(x).toISOString()} escaped the day-2 window`);
+        const record = expectedByTime.get(x);
+        assert.ok(record, `point at ${new Date(x).toISOString()} should match a seeded record`);
+        assert.equal(point.indoorTemp, toF(record.indoor_temp),
+            'day-2 points should carry Fahrenheit indoor values');
+        assert.equal(point.outdoorTemp, toF(record.outdoor_temp),
+            'day-2 points should carry Fahrenheit outdoor values');
+    }
+
+    // The painted chart reflects the new window with Fahrenheit values.
+    const tempChart = viewer.charts.temperature;
+    assert.ok(tempChart, 'the temperature chart should exist after the new window');
+    const indoorDataset = findDatasetByLabel(tempChart, 'Indoor Temperature');
+    const outdoorDataset = findDatasetByLabel(tempChart, 'Outdoor Temperature');
+    assert.ok(indoorDataset && Array.isArray(indoorDataset.data),
+        'the temperature chart should carry an Indoor Temperature dataset');
+    assert.ok(outdoorDataset && Array.isArray(outdoorDataset.data),
+        'the temperature chart should carry an Outdoor Temperature dataset');
+    assert.equal(indoorDataset.data.length, 3,
+        'the painted Indoor Temperature series should hold the day-2 window');
+    // Element-wise comparison: the painted arrays come from the VM realm, so
+    // deepStrictEqual would reject them on prototype identity alone.
+    const expectedIndoorYs = [toF(19), toF(20), toF(24)];
+    day2Records.forEach((record, index) => {
+        assert.equal(indoorDataset.data[index].y, toF(record.indoor_temp),
+            `painted Indoor Temperature point ${index} should carry the day-2 Fahrenheit value`);
+        assert.equal(indoorDataset.data[index].y, expectedIndoorYs[index],
+            `painted Indoor Temperature point ${index} should equal the expected day-2 value`);
+    });
+    assert.equal(outdoorDataset.data.length, 3,
+        'the painted Outdoor Temperature series should hold the day-2 window');
+    day2Records.forEach((record, index) => {
+        assert.equal(outdoorDataset.data[index].y, toF(record.outdoor_temp),
+            `painted Outdoor Temperature point ${index} should carry the day-2 Fahrenheit value`);
+    });
+
+    // Cache invariant still holds: the full series is cached in Fahrenheit,
+    // never a filtered subset.
+    assert.equal(viewer.timeSeriesData.length, viewer.data.length,
+        'timeSeriesData must still cover every record after applying the new window');
+});
