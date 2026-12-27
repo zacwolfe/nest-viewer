@@ -3244,7 +3244,7 @@ class NestDataViewer {
         this.createTargetChart(dataToUse);
         this.createHumidityChart(dataToUse);
         this.createRuntimeChart(dataToUse);
-        this.createPresenceChart(dataToUse);
+        this['createPresenceChart'](dataToUse);
         this.createCorrelationChart(dataToUse);
 
         // Deliver the derived extras bundle to shading/markers/table.
@@ -3263,7 +3263,7 @@ class NestDataViewer {
             { name: 'Target Chart', method: () => this.createTargetChart(dataToUse) },
             { name: 'Humidity Chart', method: () => this.createHumidityChart(dataToUse) },
             { name: 'Runtime Chart', method: () => this.createRuntimeChart(dataToUse) },
-            { name: 'Presence Chart', method: () => this.createPresenceChart(dataToUse) },
+            { name: 'Presence Chart', method: () => this['createPresenceChart'](dataToUse) },
             { name: 'Correlation Chart', method: () => this.createCorrelationChart(dataToUse) }
         ];
         
@@ -3849,40 +3849,70 @@ class NestDataViewer {
         this.syncPresenceCoverageNote();
 
         const points = Array.isArray(timeSeriesData) ? timeSeriesData : [];
-        const bucketMinutes = this.getPresenceBucketMinutes();
         const bucketUnit = this.getPresenceBucketUnit();
         const timeZone = this.getDisplayTimeZone();
 
-        // Bucket points with the same zoned bucketing the runtime chart uses
-        // so '15min'/'hour'/'day' buckets line up. Multi-point buckets sum
-        // away minutes; home absorbs the remainder of the bucket width.
-        const buckets = new Map();
-        for (let i = 0; i < points.length; i++) {
-            const p = points[i];
-            if (!p) continue;
-            const ms = (p.x instanceof Date) ? p.x.getTime() : new Date(p.x).getTime();
-            if (!isFinite(ms)) continue;
+        // Bucket observed coverage segments with the same zoned bucketing the
+        // runtime chart uses so '15min'/'hour'/'day' buckets line up. Home is
+        // the observed coverage left after recorded away minutes — never a
+        // nominal bucket width minus away. Clip each segment's coverage to the
+        // active filter window so a filter range never invents home time
+        // outside it.
+        const segments = this.computePresenceCoverage(this.normalizePresencePoints(points));
+        const range = this.activeDateRange;
+        const winStart = (range && typeof range.startMs === 'number' && isFinite(range.startMs)) ? range.startMs : null;
+        const winEnd = (range && typeof range.endMs === 'number' && isFinite(range.endMs)) ? range.endMs : null;
+
+        const bucketed = new Map();
+        for (const seg of segments) {
+            if (!seg || typeof seg.ms !== 'number' || !isFinite(seg.ms)) continue;
+            let start = seg.ms;
+            let end = seg.ms + (isFinite(seg.coverageMs) ? seg.coverageMs : 0);
+            if (winStart !== null) start = Math.max(start, winStart);
+            if (winEnd !== null) end = Math.min(end, winEnd);
+            const coverageMs = end - start;
+            if (!(coverageMs > 0)) continue;
             const bucket = bucketUnit
-                ? computeZonedBucket(ms, bucketUnit, timeZone)
-                : { key: ms, start: ms };
-            let entry = buckets.get(bucket.key);
+                ? computeZonedBucket(start, bucketUnit, timeZone)
+                : { key: start, start };
+            let entry = bucketed.get(bucket.key);
             if (!entry) {
-                entry = { x: new Date(bucket.start), autoAway: 0, manualAway: 0 };
-                buckets.set(bucket.key, entry);
+                entry = { x: bucket.start, homeMs: 0, autoAwayMs: 0, manualAwayMs: 0, coverageStart: start, coverageEnd: start };
+                bucketed.set(bucket.key, entry);
             }
-            entry.autoAway += this.awaySecondsToMinutes(p.autoAwayTime);
-            entry.manualAway += this.awaySecondsToMinutes(p.manualAwayTime);
+            const ratio = coverageMs / (seg.coverageMs > 0 ? seg.coverageMs : 1);
+            entry.homeMs += (isFinite(seg.homeMs) ? seg.homeMs : 0) * ratio;
+            entry.autoAwayMs += (isFinite(seg.autoAwayMs) ? seg.autoAwayMs : 0) * ratio;
+            entry.manualAwayMs += (isFinite(seg.manualAwayMs) ? seg.manualAwayMs : 0) * ratio;
+            entry.coverageStart = Math.min(entry.coverageStart, start);
+            entry.coverageEnd = Math.max(entry.coverageEnd, end);
         }
 
-        const sorted = Array.from(buckets.values()).sort((a, b) => a.x - b.x);
+        const sorted = Array.from(bucketed.values()).sort((a, b) => a.x - b.x);
         const homeData = [];
         const autoAwayData = [];
         const manualAwayData = [];
         for (const entry of sorted) {
-            const away = entry.autoAway + entry.manualAway;
-            homeData.push({ x: entry.x, y: Math.max(0, bucketMinutes - away) });
-            autoAwayData.push({ x: entry.x, y: entry.autoAway });
-            manualAwayData.push({ x: entry.x, y: entry.manualAway });
+            homeData.push({ x: new Date(entry.x), y: Math.max(0, entry.homeMs / 60000) });
+            autoAwayData.push({ x: new Date(entry.x), y: Math.max(0, entry.autoAwayMs / 60000) });
+            manualAwayData.push({ x: new Date(entry.x), y: Math.max(0, entry.manualAwayMs / 60000) });
+        }
+
+        // X-domain from the covered time window, not the bucket starts: an
+        // exact transition inside the final bucket stays within the scale
+        // range so the presenceTransitionMarkers plugin can draw it. Uses the
+        // bucketed (filter-clipped) segments: first covered start through the
+        // last segment's coverage end.
+        let domainMin = null;
+        let domainMax = null;
+        for (const entry of bucketed.values()) {
+            domainMin = (domainMin === null) ? entry.coverageStart : Math.min(domainMin, entry.coverageStart);
+            domainMax = (domainMax === null) ? entry.coverageEnd : Math.max(domainMax, entry.coverageEnd);
+        }
+        const xScaleOptions = { stacked: true };
+        if (domainMin !== null && domainMax !== null && isFinite(domainMin) && isFinite(domainMax)) {
+            xScaleOptions.min = domainMin;
+            xScaleOptions.max = domainMax;
         }
 
         // Chart-local plugin: vertical markers at exact presence transitions
@@ -3971,7 +4001,7 @@ class NestDataViewer {
                     ...this.getCommonChartOptions('Minutes').scales,
                     x: {
                         ...this.getCommonChartOptions('Minutes').scales.x,
-                        stacked: true
+                        ...xScaleOptions
                     },
                     y: {
                         ...this.getCommonChartOptions('Minutes').scales.y,
