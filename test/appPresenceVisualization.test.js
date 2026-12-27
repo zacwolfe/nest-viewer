@@ -487,3 +487,310 @@ test('#presenceCoverageNote adds the no-exact-transition-log wording when presen
         'the base wording should lead the note');
     assert.equal(note.style.display, '', 'the note should stay visible');
 });
+/* ------------------------------------------------------------------ */
+/* 6) presenceBackgroundPlugin shading (appended increment)           */
+/* ------------------------------------------------------------------ */
+
+/** Assert the stub console logged zero errors for this test's context. */
+function assertNoConsoleErrors(ctx, message = 'no console errors expected') {
+    const consoleErrors = ctx.logs.filter((entry) => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0,
+        message + (consoleErrors.length
+            ? ` (got ${consoleErrors.length}: ${JSON.stringify(consoleErrors.map((e) => e.args))})`
+            : ''));
+}
+
+/**
+ * Recording 2D context that captures the fillStyle in effect at each
+ * fillRect call: fillRect(x, y, w, h) pushes { x, y, w, h, fillStyle }.
+ */
+function makeFillStyleCtx() {
+    const ctx = {
+        fillStyle: '',
+        fills: [],
+        save() {},
+        restore() {},
+        beginPath() {},
+        rect() {},
+        clip() {},
+        fillRect(x, y, w, h) {
+            ctx.fills.push({ x, y, w, h, fillStyle: ctx.fillStyle });
+        },
+    };
+    return ctx;
+}
+
+/** Stub chart with a fillStyle-recording ctx and a linear x scale. */
+function makeFillChart({ min, max }) {
+    return {
+        ctx: makeFillStyleCtx(),
+        chartArea: { left: 0, right: 400, top: 0, bottom: 200 },
+        scales: {
+            x: {
+                min,
+                max,
+                getPixelForValue: (ms) => ((ms - min) / (max - min)) * 400,
+            },
+        },
+    };
+}
+
+/**
+ * Chart constructor stub that retains the full config (including options and
+ * the chart-local plugin list) so tests can inspect the plugins passed to the
+ * constructor and the tooltip callbacks appended afterwards.
+ */
+function installCapturingChartStub(ctx) {
+    ctx.sandbox.Chart = class CapturingChartStub {
+        constructor(canvas, config) {
+            this.canvas = canvas;
+            this.config = config || {};
+            this.options = this.config.options;
+            this.ctx = {};
+            this.chartArea = { top: 0, bottom: 0, left: 0, right: 0 };
+            this.scales = {
+                x: { getPixelForValue: () => 0 },
+                y: { getPixelForValue: () => 0 },
+            };
+            this.updateCalls = 0;
+        }
+        destroy() {}
+        update() { this.updateCalls += 1; }
+    };
+}
+
+/** Build a viewer whose Chart constructor is the capturing stub. */
+function makeCapturingViewer(options = {}) {
+    const ctx = createAppContext(options);
+    assert.equal(ctx.bootError, null, 'app.js should boot without error');
+    installCapturingChartStub(ctx);
+    const viewer = ctx.createViewer();
+    viewer.temperatureUnit = 'C';
+    return { ctx, viewer };
+}
+
+/** Plugin ids present in a chart config's chart-local plugin list. */
+function chartPluginIds(chart) {
+    const plugins = (chart && chart.config && Array.isArray(chart.config.plugins)) ? chart.config.plugins : [];
+    return plugins.map((plugin) => plugin && plugin.id);
+}
+
+const T0 = Date.parse('2025-01-01T00:00:00Z');
+const HOUR = 3600 * 1000;
+
+test('createPresenceBackgroundPlugin() returns id presenceBackground with beforeDraw that never throws on stub charts', () => {
+    const { ctx, viewer } = makeViewer();
+    const plugin = viewer.createPresenceBackgroundPlugin();
+
+    assert.equal(plugin.id, 'presenceBackground',
+        'the plugin should be identified as presenceBackground');
+    assert.equal(typeof plugin.beforeDraw, 'function',
+        'the plugin should expose a beforeDraw hook');
+
+    // Bare {} chart: returns without throwing.
+    plugin.beforeDraw({});
+    // Chart with no scales: returns without throwing.
+    plugin.beforeDraw({ ctx: makeFillStyleCtx(), chartArea: { left: 0, right: 400, top: 0, bottom: 200 } });
+    // Chart with no ctx: returns without throwing.
+    plugin.beforeDraw({ chartArea: { left: 0, right: 400, top: 0, bottom: 200 }, scales: { x: { min: 0, max: 1 } } });
+    // Fully-formed chart but no extras data: still safe.
+    const goodChart = makeFillChart({ min: T0, max: T0 + HOUR });
+    plugin.beforeDraw(goodChart);
+    assert.equal(goodChart.ctx.fills.length, 0, 'no spans available means no fills');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceBackground shades auto-away and manual-away spans with distinct tints and skips home spans', () => {
+    const { ctx, viewer } = makeViewer();
+    const plugin = viewer.createPresenceBackgroundPlugin();
+
+    const windowMin = T0;
+    const windowMax = T0 + HOUR;
+    const span = (state, startMs, endMs) => ({ state, startMs, endMs });
+
+    // Home span: zero fillRect calls.
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: [span('home', windowMin + 5 * 60 * 1000, windowMin + 10 * 60 * 1000)],
+    });
+    let chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 0, 'home spans should never be shaded');
+
+    // Auto-away + manual-away spans: one fill each, distinct fillStyle values.
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: [
+            span('auto-away', windowMin + 10 * 60 * 1000, windowMin + 20 * 60 * 1000),
+            span('manual-away', windowMin + 30 * 60 * 1000, windowMin + 40 * 60 * 1000),
+        ],
+    });
+    chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 2, 'each away span should produce exactly one fill');
+    const autoFill = chart.ctx.fills.find((f) => f.fillStyle === 'rgba(102, 126, 234, 0.12)');
+    const manualFill = chart.ctx.fills.find((f) => f.fillStyle === 'rgba(230, 126, 34, 0.14)');
+    assert.ok(autoFill, `an auto-away fill should use the auto-away tint (got ${chart.ctx.fills.map((f) => f.fillStyle).join(', ')})`);
+    assert.ok(manualFill, `a manual-away fill should use the manual-away tint (got ${chart.ctx.fills.map((f) => f.fillStyle).join(', ')})`);
+    assert.notEqual(autoFill.fillStyle, manualFill.fillStyle,
+        'auto-away and manual-away tints must differ');
+
+    // Span entirely outside the visible window (endMs < scale.min): no fills,
+    // proving shading clears when the filter range excludes away spans.
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: [
+            span('auto-away', windowMin - 2 * HOUR, windowMin - HOUR),
+            span('manual-away', windowMin + 2 * HOUR, windowMin + 3 * HOUR),
+        ],
+    });
+    chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 0,
+        'spans entirely outside the x-scale window should produce no fills');
+
+    // Straddling the window edge: filled only inside the chart area.
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: [
+            span('auto-away', windowMin - 10 * 60 * 1000, windowMin + 15 * 60 * 1000),
+        ],
+    });
+    chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 1, 'a straddling span should still be filled once');
+    const straddle = chart.ctx.fills[0];
+    assert.ok(straddle.x >= 0, `clipped fill should start at/after the chart-area left edge (x=${straddle.x})`);
+    assert.ok(straddle.x + straddle.w <= 400,
+        `clipped fill should end at/before the chart-area right edge (x+w=${straddle.x + straddle.w})`);
+    // Left edge of the window maps to pixel 0: the straddling span starts there.
+    assert.equal(straddle.x, 0, 'the straddling span should be clamped to the window start');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('getDerivedExtrasPlugins() exposes exactly one presenceBackground plugin and both Temperature and Target charts include it', () => {
+    const { ctx, viewer } = makeCapturingViewer();
+
+    // Single shading source: exactly one presenceBackground plugin, no
+    // duplicate inline presence-shading plugin.
+    const derived = viewer.getDerivedExtrasPlugins();
+    assert.ok(Array.isArray(derived), 'getDerivedExtrasPlugins() should return an array');
+    const presenceBackgroundCount = derived.filter((plugin) => plugin && plugin.id === 'presenceBackground').length;
+    assert.equal(presenceBackgroundCount, 1,
+        'getDerivedExtrasPlugins() should contain exactly one presenceBackground plugin');
+    assert.equal(typeof derived.find((p) => p.id === 'presenceBackground').beforeDraw, 'function',
+        'the single presenceBackground plugin should carry the beforeDraw hook');
+
+    // Drive both chart creators with the capturing stub and inspect the
+    // plugin lists handed to the Chart constructor.
+    const records = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', auto_away_time: 600 }),
+    ];
+    viewer.data = records;
+    viewer.prepareChartDataFallback();
+    return settle().then(() => {
+        const timeSeriesData = viewer.getFilteredTimeSeriesData();
+        viewer.createTemperatureChart(timeSeriesData);
+        viewer.createTargetChart(timeSeriesData);
+
+        const tempChart = viewer.charts.temperature;
+        const targetChart = viewer.charts.target;
+        assert.ok(tempChart, 'the Temperature chart should be created');
+        assert.ok(targetChart, 'the Target chart should be created');
+
+        const tempIds = chartPluginIds(tempChart);
+        const targetIds = chartPluginIds(targetChart);
+        assert.equal(tempIds.filter((id) => id === 'presenceBackground').length, 1,
+            'the Temperature chart plugin list should include presenceBackground exactly once');
+        assert.equal(targetIds.filter((id) => id === 'presenceBackground').length, 1,
+            'the Target chart plugin list should include presenceBackground exactly once');
+        assert.ok(tempIds.includes('setpointMarkers'),
+            'the Temperature chart should also carry the setpoint markers plugin');
+        assert.ok(targetIds.includes('setpointMarkers'),
+            'the Target chart should also carry the setpoint markers plugin');
+
+        assertNoConsoleErrors(ctx);
+    });
+});
+
+test('Temperature and Target tooltips surface the presence state for home and away points', async () => {
+    const { ctx, viewer } = makeCapturingViewer();
+
+    await prepareViewer(viewer, [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:30:00Z', manual_away_time: 300 }),
+    ]);
+
+    const timeSeriesData = viewer.getFilteredTimeSeriesData();
+    viewer.createTemperatureChart(timeSeriesData);
+    viewer.createTargetChart(timeSeriesData);
+
+    const homePoint = timeSeriesData[0];
+    const autoPoint = timeSeriesData[1];
+    const manualPoint = timeSeriesData[2];
+    assert.equal(homePoint.presenceState, 'home');
+    assert.equal(autoPoint.presenceState, 'auto-away');
+    assert.equal(manualPoint.presenceState, 'manual-away');
+
+    for (const [name, chart] of [['Temperature', viewer.charts.temperature], ['Target', viewer.charts.target]]) {
+        assert.ok(chart, `the ${name} chart should exist`);
+        const tooltip = chart.options && chart.options.plugins && chart.options.plugins.tooltip;
+        assert.ok(tooltip, `the ${name} chart should carry tooltip options`);
+        const afterBody = tooltip.callbacks && tooltip.callbacks.afterBody;
+        assert.equal(typeof afterBody, 'function',
+            `the ${name} chart tooltip should carry an afterBody presence callback`);
+
+        // Dataset points carry presenceState for every prepared record.
+        for (const ds of chart.config.data.datasets) {
+            assert.equal(ds.data.length, 3, `${name} dataset ${ds.label} should carry three points`);
+            const expectedStates = ['home', 'auto-away', 'manual-away'];
+            ds.data.forEach((p, i) => assert.equal(p.presenceState, expectedStates[i],
+                `${name} dataset ${ds.label} point ${i} should carry the presence states`));
+        }
+
+        // Behavioral assertion: invoke the committed afterBody callback with a
+        // minimal synthetic tooltip context.
+        const linesFor = (point) => {
+            const lines = afterBody([{ raw: point }], {});
+            return Array.isArray(lines) ? lines.join('\n') : String(lines);
+        };
+        assert.match(linesFor(homePoint), /home/i,
+            `${name} tooltip should surface the home presence state`);
+        assert.match(linesFor(autoPoint), /auto-away/i,
+            `${name} tooltip should surface the auto-away presence state`);
+        assert.match(linesFor(manualPoint), /manual-away/i,
+            `${name} tooltip should surface the manual-away presence state`);
+        assert.ok(linesFor(homePoint).includes('Presence: home'),
+            `${name} tooltip should use the Presence: <state> label format`);
+    }
+
+    // Presence value derived via PresenceUtils matches when the prepared point
+    // omits presenceState entirely.
+    const utils = ctx.PresenceUtils;
+    assert.ok(utils && typeof utils.presenceStateFromRecord === 'function',
+        'PresenceUtils.presenceStateFromRecord should be available');
+    const stripPresence = (point) => {
+        const copy = Object.assign({}, point);
+        delete copy.presenceState;
+        return copy;
+    };
+    // presenceStateFromRecord classifies raw record counters; feed it the
+    // prepared point's away counters (presenceState omitted) and the derived
+    // value must match the prepared point's presenceState.
+    const recordShaped = (point) => ({
+        auto_away_time: point.autoAwayTime,
+        manual_away_time: point.manualAwayTime,
+    });
+    assert.equal(utils.presenceStateFromRecord(recordShaped(stripPresence(homePoint))), homePoint.presenceState);
+    assert.equal(utils.presenceStateFromRecord(recordShaped(stripPresence(autoPoint))), autoPoint.presenceState);
+    assert.equal(utils.presenceStateFromRecord(recordShaped(stripPresence(manualPoint))), manualPoint.presenceState);
+    assert.equal(utils.presenceStateFromRecord(recordShaped(stripPresence(homePoint))), 'home');
+    assert.equal(utils.presenceStateFromRecord(recordShaped(stripPresence(autoPoint))), 'auto-away');
+    assert.equal(utils.presenceStateFromRecord(recordShaped(stripPresence(manualPoint))), 'manual-away');
+    // And the viewer-level resolver agrees with the prepared states.
+    assert.equal(viewer.getPresenceStateForPoint(stripPresence(homePoint)), homePoint.presenceState);
+    assert.equal(viewer.getPresenceStateForPoint(stripPresence(autoPoint)), autoPoint.presenceState);
+    assert.equal(viewer.getPresenceStateForPoint(stripPresence(manualPoint)), manualPoint.presenceState);
+
+    assertNoConsoleErrors(ctx);
+});
