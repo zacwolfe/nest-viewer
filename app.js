@@ -4005,8 +4005,15 @@ class NestDataViewer {
         const endInput = document.getElementById('endDate');
         
         // Format dates for datetime-local input (YYYY-MM-DDTHH:MM)
-        startInput.value = this.formatDateForInput(firstDate);
-        endInput.value = this.formatDateForInput(lastDate);
+        // Values follow the active date range (if any) so a restored range
+        // (e.g. a worker unit-toggle reply) is not silently widened back to the
+        // first record when the user edits only one bound. min/max always
+        // describe the full dataset window.
+        const range = this.activeDateRange;
+        const hasStart = range && typeof range.startMs === 'number' && isFinite(range.startMs);
+        const hasEnd = range && typeof range.endMs === 'number' && isFinite(range.endMs);
+        startInput.value = this.formatDateForInput(hasStart ? new Date(range.startMs) : firstDate);
+        endInput.value = this.formatDateForInput(hasEnd ? new Date(range.endMs) : lastDate);
         
         // Set min/max values
         startInput.min = this.formatDateForInput(firstDate);
