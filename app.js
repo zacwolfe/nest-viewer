@@ -2778,6 +2778,187 @@ class NestDataViewer {
     // PresenceUtils.presenceStateFromRecord so records missing the presence
     // fields (demo/single-file data) still work. Every division is guarded
     // against zero records / zero duration; never returns NaN/Infinity.
+    // ---- Shared presence coverage model ----
+    // Canonical helpers used anywhere presence coverage is computed. All
+    // methods are null-safe (non-array input, null entries) and never touch
+    // the DOM.
+
+    // Parse a timestamp-ish value into epoch ms, or null when unparseable.
+    presenceToMs(value) {
+        if (value instanceof Date) {
+            const t = value.getTime();
+            return isNaN(t) ? null : t;
+        }
+        if (typeof value === 'number') return isFinite(value) ? value : null;
+        if (typeof value === 'string' && value) {
+            const parsed = Date.parse(value);
+            return isNaN(parsed) ? null : parsed;
+        }
+        return null;
+    }
+
+    // Normalize raw Nest export records into the shared coverage shape:
+    // { ms, ownIntervalMs, autoAwayMs, manualAwayMs, state }.
+    // auto_away_time / manual_away_time are SECONDS in the export.
+    normalizePresenceRecords(records) {
+        const list = Array.isArray(records) ? records : [];
+        const utils = this.getPresenceUtils();
+        const stateOf = (rec) => {
+            if (utils && typeof utils.presenceStateFromRecord === 'function') {
+                try {
+                    return utils.presenceStateFromRecord(rec);
+                } catch (err) {
+                    // Fall through to the inline precedence below.
+                }
+            }
+            const manual = (typeof rec.manual_away_time === 'number' && isFinite(rec.manual_away_time)) ? rec.manual_away_time : 0;
+            const auto = (typeof rec.auto_away_time === 'number' && isFinite(rec.auto_away_time)) ? rec.auto_away_time : 0;
+            if (manual !== 0) return 'manual-away';
+            if (auto !== 0) return 'auto-away';
+            return 'home';
+        };
+        return list.map((rec) => {
+            if (!rec || typeof rec !== 'object') {
+                return { ms: null, ownIntervalMs: null, autoAwayMs: 0, manualAwayMs: 0, state: 'home' };
+            }
+            const ms = this.presenceToMs(rec.timestamp !== undefined ? rec.timestamp : rec.interval_start);
+            let ownIntervalMs = null;
+            if (typeof rec.interval === 'number' && isFinite(rec.interval) && rec.interval > 0) {
+                ownIntervalMs = rec.interval;
+            } else if (typeof rec.interval_minutes === 'number' && isFinite(rec.interval_minutes) && rec.interval_minutes > 0) {
+                ownIntervalMs = rec.interval_minutes * 60000;
+            }
+            const autoAwayMs = (typeof rec.auto_away_time === 'number' && isFinite(rec.auto_away_time) && rec.auto_away_time > 0)
+                ? rec.auto_away_time * 1000 : 0;
+            const manualAwayMs = (typeof rec.manual_away_time === 'number' && isFinite(rec.manual_away_time) && rec.manual_away_time > 0)
+                ? rec.manual_away_time * 1000 : 0;
+            return { ms, ownIntervalMs, autoAwayMs, manualAwayMs, state: stateOf(rec) };
+        });
+    }
+
+    // Normalize prepared chart points into the same shared coverage shape.
+    // Prepared away counters (autoAwayTime / manualAwayTime) are SECONDS.
+    normalizePresencePoints(points) {
+        const list = Array.isArray(points) ? points : [];
+        return list.map((p) => {
+            if (!p || typeof p !== 'object') {
+                return { ms: null, ownIntervalMs: null, autoAwayMs: 0, manualAwayMs: 0, state: 'home' };
+            }
+            const ms = this.presenceToMs(p.x);
+            const autoAwayMs = (typeof p.autoAwayTime === 'number' && isFinite(p.autoAwayTime) && p.autoAwayTime > 0)
+                ? p.autoAwayTime * 1000 : 0;
+            const manualAwayMs = (typeof p.manualAwayTime === 'number' && isFinite(p.manualAwayTime) && p.manualAwayTime > 0)
+                ? p.manualAwayTime * 1000 : 0;
+            let state;
+            if (typeof p.presenceState === 'string' && p.presenceState) {
+                state = p.presenceState;
+            } else if (manualAwayMs !== 0) {
+                state = 'manual-away';
+            } else if (autoAwayMs !== 0) {
+                state = 'auto-away';
+            } else {
+                state = 'home';
+            }
+            return { ms, ownIntervalMs: null, autoAwayMs, manualAwayMs, state };
+        });
+    }
+
+    // Compute per-item observed coverage for normalized presence items:
+    // { ms, coverageMs, autoAwayMs, manualAwayMs, homeMs, state, gapAfter }.
+    // One entry per input item, same length/order. Coverage is capped by the
+    // gap to the next item, recorded away counters are capped at coverage,
+    // and unattributed coverage becomes homeMs.
+    computePresenceCoverage(items) {
+        const list = Array.isArray(items) ? items : [];
+        const normalized = list.map((item) => {
+            if (!item || typeof item !== 'object') {
+                return { ms: null, ownIntervalMs: null, autoAwayMs: 0, manualAwayMs: 0, state: 'home' };
+            }
+            return {
+                ms: (typeof item.ms === 'number' && isFinite(item.ms)) ? item.ms : null,
+                ownIntervalMs: (typeof item.ownIntervalMs === 'number' && isFinite(item.ownIntervalMs) && item.ownIntervalMs > 0)
+                    ? item.ownIntervalMs : null,
+                autoAwayMs: (typeof item.autoAwayMs === 'number' && isFinite(item.autoAwayMs) && item.autoAwayMs > 0)
+                    ? item.autoAwayMs : 0,
+                manualAwayMs: (typeof item.manualAwayMs === 'number' && isFinite(item.manualAwayMs) && item.manualAwayMs > 0)
+                    ? item.manualAwayMs : 0,
+                state: (typeof item.state === 'string' && item.state) ? item.state : 'home'
+            };
+        });
+        if (normalized.length === 0) return [];
+
+        // Canonical interval: first positive ownIntervalMs, else the smallest
+        // positive finite gap between consecutive non-null ms values, else 0.
+        let canonicalIntervalMs = 0;
+        for (let i = 0; i < normalized.length; i++) {
+            if (normalized[i].ownIntervalMs !== null) {
+                canonicalIntervalMs = normalized[i].ownIntervalMs;
+                break;
+            }
+        }
+        if (canonicalIntervalMs === 0) {
+            let smallest = Infinity;
+            for (let i = 0; i < normalized.length - 1; i++) {
+                const a = normalized[i].ms;
+                const b = normalized[i + 1].ms;
+                if (a !== null && b !== null && b > a) {
+                    const gap = b - a;
+                    if (gap > 0 && gap < smallest) smallest = gap;
+                }
+            }
+            canonicalIntervalMs = isFinite(smallest) ? smallest : 0;
+        }
+
+        return normalized.map((item, i) => {
+            const nominal = item.ownIntervalMs !== null ? item.ownIntervalMs : canonicalIntervalMs;
+            let gap = Infinity;
+            if (i < normalized.length - 1) {
+                const nextMs = normalized[i + 1].ms;
+                if (item.ms !== null && nextMs !== null && nextMs > item.ms) {
+                    gap = nextMs - item.ms;
+                }
+            }
+            let coverageMs = isFinite(gap) ? Math.min(nominal, gap) : nominal;
+            if (!isFinite(coverageMs) || coverageMs < 0) coverageMs = 0;
+
+            // Away attribution: cap recorded counters at observed coverage;
+            // derived-only records (state away but zero counters) get the
+            // whole coverage for their state's away bucket.
+            let auto = Math.min(item.autoAwayMs, coverageMs);
+            let manual = Math.min(item.manualAwayMs, Math.max(0, coverageMs - auto));
+            if (item.autoAwayMs === 0 && item.manualAwayMs === 0) {
+                if (item.state === 'auto-away') {
+                    auto = coverageMs;
+                    manual = 0;
+                } else if (item.state === 'manual-away') {
+                    manual = coverageMs;
+                    auto = 0;
+                }
+            }
+            const homeMs = Math.max(0, coverageMs - auto - manual);
+
+            // State: derived-only home stays 'home'; finite counters report
+            // the counter precedence state.
+            let state = item.state;
+            if (item.autoAwayMs !== 0 || item.manualAwayMs !== 0) {
+                if (item.manualAwayMs !== 0) state = 'manual-away';
+                else if (item.autoAwayMs !== 0) state = 'auto-away';
+            } else if (state !== 'home' && state !== 'auto-away' && state !== 'manual-away') {
+                state = 'home';
+            }
+
+            return {
+                ms: item.ms,
+                coverageMs,
+                autoAwayMs: auto,
+                manualAwayMs: manual,
+                homeMs,
+                state,
+                gapAfter: isFinite(gap) ? gap > nominal : false
+            };
+        });
+    }
+
     computePresenceStats(records) {
         const stats = {
             percentHome: 0,
