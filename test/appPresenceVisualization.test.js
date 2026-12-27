@@ -15,13 +15,10 @@
  * Uses the VM-sandbox harness (test/helpers/appHarness.js) to run the real
  * committed presenceUtils.js + app.js without a browser.
  *
- * Reproduction note (presence-repro-fix): this suite passes in isolation
- * (`node --test test/appPresenceVisualization.test.js`, 24/24). When run
- * alongside test/appChartPayload.test.js, the only failures come from that
- * read-only suite itself (it expects plugin id 'presenceShading' while the
- * committed app.js registers 'presenceBackground'); it fails identically when
- * run alone, so there is no cross-file interference with this suite and no
- * production defect in the committed presence feature to correct here.
+ * Plugin-id contract: the presence shading plugin id is 'presenceShading',
+ * shared by app.js's createPresenceBackgroundPlugin(),
+ * test/appChartPayload.test.js and this suite. Shading applies only to
+ * non-home (auto-away / manual-away) presence spans; home spans are skipped.
  */
 
 'use strict';
@@ -593,12 +590,12 @@ function chartPluginIds(chart) {
 const T0 = Date.parse('2025-01-01T00:00:00Z');
 const HOUR = 3600 * 1000;
 
-test('createPresenceBackgroundPlugin() returns id presenceBackground with beforeDraw that never throws on stub charts', () => {
+test('createPresenceBackgroundPlugin() returns id presenceShading with beforeDraw that never throws on stub charts', () => {
     const { ctx, viewer } = makeViewer();
     const plugin = viewer.createPresenceBackgroundPlugin();
 
-    assert.equal(plugin.id, 'presenceBackground',
-        'the plugin should be identified as presenceBackground');
+    assert.equal(plugin.id, 'presenceShading',
+        'the plugin should be identified as presenceShading');
     assert.equal(typeof plugin.beforeDraw, 'function',
         'the plugin should expose a beforeDraw hook');
 
@@ -681,18 +678,18 @@ test('presenceBackground shades auto-away and manual-away spans with distinct ti
     assertNoConsoleErrors(ctx);
 });
 
-test('getDerivedExtrasPlugins() exposes exactly one presenceBackground plugin and both Temperature and Target charts include it', () => {
+test('getDerivedExtrasPlugins() exposes exactly one presenceShading plugin and both Temperature and Target charts include it', () => {
     const { ctx, viewer } = makeCapturingViewer();
 
     // Single shading source: exactly one presenceBackground plugin, no
     // duplicate inline presence-shading plugin.
     const derived = viewer.getDerivedExtrasPlugins();
     assert.ok(Array.isArray(derived), 'getDerivedExtrasPlugins() should return an array');
-    const presenceBackgroundCount = derived.filter((plugin) => plugin && plugin.id === 'presenceBackground').length;
-    assert.equal(presenceBackgroundCount, 1,
-        'getDerivedExtrasPlugins() should contain exactly one presenceBackground plugin');
-    assert.equal(typeof derived.find((p) => p.id === 'presenceBackground').beforeDraw, 'function',
-        'the single presenceBackground plugin should carry the beforeDraw hook');
+    const presenceShadingCount = derived.filter((plugin) => plugin && plugin.id === 'presenceShading').length;
+    assert.equal(presenceShadingCount, 1,
+        'getDerivedExtrasPlugins() should contain exactly one presenceShading plugin');
+    assert.equal(typeof derived.find((p) => p.id === 'presenceShading').beforeDraw, 'function',
+        'the single presenceShading plugin should carry the beforeDraw hook');
 
     // Drive both chart creators with the capturing stub and inspect the
     // plugin lists handed to the Chart constructor.
@@ -714,10 +711,10 @@ test('getDerivedExtrasPlugins() exposes exactly one presenceBackground plugin an
 
         const tempIds = chartPluginIds(tempChart);
         const targetIds = chartPluginIds(targetChart);
-        assert.equal(tempIds.filter((id) => id === 'presenceBackground').length, 1,
-            'the Temperature chart plugin list should include presenceBackground exactly once');
-        assert.equal(targetIds.filter((id) => id === 'presenceBackground').length, 1,
-            'the Target chart plugin list should include presenceBackground exactly once');
+        assert.equal(tempIds.filter((id) => id === 'presenceShading').length, 1,
+            'the Temperature chart plugin list should include presenceShading exactly once');
+        assert.equal(targetIds.filter((id) => id === 'presenceShading').length, 1,
+            'the Target chart plugin list should include presenceShading exactly once');
         assert.ok(tempIds.includes('setpointMarkers'),
             'the Temperature chart should also carry the setpoint markers plugin');
         assert.ok(targetIds.includes('setpointMarkers'),
@@ -1111,8 +1108,8 @@ test('derived-only demo data: charts build, no transition markers, stats stay ne
     // presenceBackground plugin registered exactly once on Temperature/Target.
     for (const key of ['temperature', 'target']) {
         const ids = chartPluginIds(viewer.charts[key]);
-        const count = ids.filter((id) => id === 'presenceBackground').length;
-        assert.equal(count, 1, `the ${key} chart should include presenceBackground exactly once (got ${ids.join(', ')})`);
+        const count = ids.filter((id) => id === 'presenceShading').length;
+        assert.equal(count, 1, `the ${key} chart should include presenceShading exactly once (got ${ids.join(', ')})`);
     }
 
     // Transition markers: derived-only mode must draw zero strokes. Drive the
