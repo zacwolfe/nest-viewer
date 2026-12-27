@@ -3964,15 +3964,19 @@ class NestDataViewer {
             manualAwayData.push({ x: new Date(entry.x), y: Math.max(0, entry.manualAwayMs / 60000) });
         }
 
-        // X-domain from the covered time window, not the bucket starts: an
-        // exact transition inside the final bucket stays within the scale
-        // range so the presenceTransitionMarkers plugin can draw it. Uses the
-        // bucketed (filter-clipped) segments: first covered start through the
-        // last segment's coverage end.
+        // X-domain: min covers BOTH the first covered segment start and every
+        // plotted bucket start (bars are drawn at entry.x, so a mid-bucket
+        // filter start must not clip the first bar), while max is the last
+        // covered end so an exact transition inside the final bucket stays
+        // within the scale range for the presenceTransitionMarkers plugin.
+        // Uses the bucketed (filter-clipped) segments.
         let domainMin = null;
         let domainMax = null;
         for (const entry of bucketed.values()) {
-            domainMin = (domainMin === null) ? entry.coverageStart : Math.min(domainMin, entry.coverageStart);
+            const entryMin = (typeof entry.x === 'number' && isFinite(entry.x))
+                ? Math.min(entry.coverageStart, entry.x)
+                : entry.coverageStart;
+            domainMin = (domainMin === null) ? entryMin : Math.min(domainMin, entryMin);
             domainMax = (domainMax === null) ? entry.coverageEnd : Math.max(domainMax, entry.coverageEnd);
         }
         const xScaleOptions = { stacked: true };
