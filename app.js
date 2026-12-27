@@ -1197,9 +1197,13 @@ class NestDataViewer {
                 
             case 'runtimeAggregated':
                 this.updateRuntimeChartWithData(data, aggregationType);
-                // Rebuild ONLY the presence chart from the current filtered time
-                // series. updatePresenceChart() never posts aggregateRuntime, so this
-                // cannot re-enter the worker and loop.
+                // Gate-2 invariant (a): handling a worker runtimeAggregated
+                // message must never post aggregateRuntime back to the worker
+                // (no request/response loop). Rebuild ONLY the presence chart
+                // from the current filtered time series. updatePresenceChart()
+                // never posts aggregateRuntime, so this cannot re-enter the
+                // worker and loop; refreshRuntimeAggregationCharts() must not
+                // be restored here.
                 if (typeof this.updatePresenceChart === 'function') {
                     this.updatePresenceChart();
                 }
@@ -3979,6 +3983,11 @@ class NestDataViewer {
             domainMin = (domainMin === null) ? entryMin : Math.min(domainMin, entryMin);
             domainMax = (domainMax === null) ? entry.coverageEnd : Math.max(domainMax, entry.coverageEnd);
         }
+        // Gate-2 invariant (b): the x-domain must contain every plotted bucket
+        // x, including a first bucket whose zoned bucket start precedes the
+        // first covered segment / active-filter start. domainMin therefore
+        // takes min(coverageStart, entry.x) per bucket above, and must NOT be
+        // reverted to the coverageStart-only form.
         const xScaleOptions = { stacked: true };
         if (domainMin !== null && domainMax !== null && isFinite(domainMin) && isFinite(domainMax)) {
             xScaleOptions.min = domainMin;
