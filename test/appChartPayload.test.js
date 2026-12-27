@@ -1934,3 +1934,132 @@ test('workerless unit toggle inside a filtered window repaints a different equal
     assert.equal(viewer.timeSeriesData.length, viewer.data.length,
         'timeSeriesData must still cover every record after applying the new window');
 });
+
+/* ------------------------------------------------------------------ */
+/* 7f) Unit toggle on the worker path: the deferred setupDateFilter() */
+/*     must describe the PRESERVED range (not the full dataset), so   */
+/*     editing only one bound keeps the other bound instead of        */
+/*     silently widening it back to the first record (closes          */
+/*     unit_toggle_resets_date_inputs).                               */
+/* ------------------------------------------------------------------ */
+
+test('unit toggle keeps date inputs aligned with the restored range so one-bound edits keep the other bound', async () => {
+    const { ctx, viewer } = makeWorkerViewer();
+
+    // Records spanning 2025-01-01..2025-01-03.
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', heating_target: 20 }),
+        makeRecord({ interval_start: '2025-01-02T00:00:00Z', heating_target: 18 }),
+        makeRecord({ interval_start: '2025-01-03T00:00:00Z', heating_target: 18 }),
+    ];
+    viewer.filteredData = [...viewer.data];
+
+    const beforeEvent = { timestampMs: Date.parse('2024-12-31T12:00:00Z'), structureMode: 'home', changeReason: 'manual' };
+    const insideEvent = { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away', changeReason: 'schedule' };
+    const afterEvent = { timestampMs: Date.parse('2025-01-04T12:00:00Z'), structureMode: 'home', changeReason: 'manual' };
+    viewer.presenceEvents = [beforeEvent, insideEvent, afterEvent];
+    viewer.currentTraits = { home_occupancy: false };
+
+    // --- First worker render. ---
+    viewer.prepareChartData();
+    assert.ok(viewer.dataWorker, 'the worker stub should be installed on the viewer');
+    const prepareMessages = viewer.dataWorker.messages.filter(message => message.type === 'prepareChartData');
+    assert.equal(prepareMessages.length, 1, 'prepareChartData() should hand off exactly one worker message');
+
+    const extras = viewer.buildChartExtras(viewer.data);
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: viewer.getFilteredTimeSeriesData(),
+            setpointEvents: extras.setpointEvents,
+            presenceSpans: extras.presenceSpans,
+            presenceEvents: viewer.presenceEvents,
+            currentTraits: viewer.currentTraits,
+        },
+    });
+    await settle();
+
+    // --- Narrow the window to the middle day. ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    const rangeBefore = { startMs: viewer.activeDateRange.startMs, endMs: viewer.activeDateRange.endMs };
+    assert.equal(rangeBefore.startMs, Date.parse('2025-01-02T00:00:00Z'));
+    assert.equal(rangeBefore.endMs, Date.parse('2025-01-03T00:00:00Z'));
+
+    // --- Toggle units on the worker path and feed the reply. ---
+    viewer.temperatureUnit = 'F';
+    viewer.recreateChartsWithNewUnits();
+
+    const prepareMessagesAfterToggle = viewer.dataWorker.messages.filter(message => message.type === 'prepareChartData');
+    assert.equal(prepareMessagesAfterToggle.length, prepareMessages.length + 1,
+        'the unit toggle should post exactly one NEW prepareChartData message');
+    const posted = prepareMessagesAfterToggle[prepareMessagesAfterToggle.length - 1];
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: viewer.getFilteredTimeSeriesData(),
+            setpointEvents: [],
+            presenceSpans: [],
+            presenceEvents: posted.data.presenceEvents || [],
+            currentTraits: posted.data.currentTraits || {},
+        },
+    });
+    await settle();
+
+    // --- The inputs now describe the PRESERVED range, not the full dataset. ---
+    const startInput = ctx.document.getElementById('startDate');
+    const endInput = ctx.document.getElementById('endDate');
+    assert.equal(startInput.value, viewer.formatDateForInput(new Date(rangeBefore.startMs)),
+        'the start input should hold the preserved range start after the unit toggle');
+    assert.equal(endInput.value, viewer.formatDateForInput(new Date(rangeBefore.endMs)),
+        'the end input should hold the preserved range end after the unit toggle');
+    assert.notEqual(startInput.value, viewer.formatDateForInput(new Date(viewer.data[0].timestamp)),
+        'the start input must not fall back to the first record');
+
+    // min/max always describe the full dataset window.
+    const firstRecordInput = viewer.formatDateForInput(new Date(viewer.data[0].timestamp));
+    const lastRecordInput = viewer.formatDateForInput(viewer.data[viewer.data.length - 1].timestamp);
+    assert.equal(startInput.min, firstRecordInput, 'startDate.min should describe the first record');
+    assert.equal(startInput.max, lastRecordInput, 'startDate.max should describe the last record');
+    assert.equal(endInput.min, firstRecordInput, 'endDate.min should describe the first record');
+    assert.equal(endInput.max, lastRecordInput, 'endDate.max should describe the last record');
+
+    // --- Edit ONLY the end bound: the preserved start must survive. ---
+    const editedEndMs = Date.parse('2025-01-03T23:59:00Z');
+    endInput.value = viewer.formatDateForInput(new Date(editedEndMs));
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range after the end edit');
+    assert.equal(viewer.activeDateRange.startMs, rangeBefore.startMs,
+        'the preserved start bound must survive a one-bound edit');
+    assert.equal(viewer.activeDateRange.endMs, editedEndMs,
+        'the edited end bound should be applied');
+    assert.ok(viewer.activeDateRange.endMs >= rangeBefore.endMs,
+        'the edited end bound should not narrow below the preserved range');
+
+    for (const record of viewer.filteredData) {
+        assert.ok(record.timestamp.getTime() >= rangeBefore.startMs,
+            `record at ${record.timestamp.toISOString()} escaped the preserved start bound`);
+    }
+    const filteredMs = viewer.filteredData.map(record => record.timestamp.getTime());
+    assert.ok(filteredMs.includes(Date.parse('2025-01-02T00:00:00Z')),
+        'the 2025-01-02 record should still be present');
+    assert.ok(filteredMs.includes(Date.parse('2025-01-03T00:00:00Z')),
+        'the 2025-01-03 record should be present after the end edit');
+    assert.ok(!filteredMs.includes(Date.parse('2025-01-01T00:00:00Z')),
+        'the 2025-01-01 record must stay excluded');
+
+    // --- The reset path still restores full-range inputs. ---
+    viewer.resetDateFilter();
+    assert.equal(startInput.value, firstRecordInput,
+        'resetDateFilter() should restore the first record as the start input');
+    assert.equal(endInput.value, lastRecordInput,
+        'resetDateFilter() should restore the last record as the end input');
+    assert.equal(startInput.min, firstRecordInput, 'resetDateFilter() should keep startDate.min at the first record');
+    assert.equal(endInput.min, firstRecordInput, 'resetDateFilter() should keep endDate.min at the first record');
+    assert.equal(startInput.max, lastRecordInput, 'resetDateFilter() should keep startDate.max at the last record');
+    assert.equal(endInput.max, lastRecordInput, 'resetDateFilter() should keep endDate.max at the last record');
+});
