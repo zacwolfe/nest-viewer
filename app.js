@@ -1,3 +1,8 @@
+// Bounded maximum for the gap-based presence cadence fallback. An unobserved
+// gap must never define the export cadence: a two-record export separated by
+// two days yields at most a 1 h nominal interval per record instead of 48 h.
+const PRESENCE_CADENCE_FALLBACK_CAP_MS = 60 * 60 * 1000;
+
 // Timezone-aware helpers so charts and aggregation reflect the thermostat's
 // local time (from the data's `time_zone` field) instead of the viewer's
 // browser timezone or UTC. Uses Intl so it works in both the main thread and
@@ -2842,6 +2847,13 @@ class NestDataViewer {
                 ownIntervalMs = rec.interval;
             } else if (typeof rec.interval_minutes === 'number' && isFinite(rec.interval_minutes) && rec.interval_minutes > 0) {
                 ownIntervalMs = rec.interval_minutes * 60000;
+            } else {
+                // Every real Nest HvacRuntime row carries interval_end, so the
+                // export itself owns the interval: interval_end - interval_start.
+                const endMs = this.presenceToMs(rec.interval_end);
+                if (endMs !== null && ms !== null && (endMs - ms) > 0) {
+                    ownIntervalMs = endMs - ms;
+                }
             }
             const autoAwayMs = (typeof rec.auto_away_time === 'number' && isFinite(rec.auto_away_time) && rec.auto_away_time > 0)
                 ? rec.auto_away_time * 1000 : 0;
@@ -2878,11 +2890,22 @@ class NestDataViewer {
         });
     }
 
+    // Active filter window as { startMs, endMs } (each a finite number or
+    // null). Null-safe when activeDateRange is absent or partial.
+    getPresenceCoverageWindow() {
+        const range = this.activeDateRange;
+        const startMs = (range && typeof range.startMs === 'number' && isFinite(range.startMs)) ? range.startMs : null;
+        const endMs = (range && typeof range.endMs === 'number' && isFinite(range.endMs)) ? range.endMs : null;
+        return { startMs, endMs };
+    }
+
     // Compute per-item observed coverage for normalized presence items:
-    // { ms, coverageMs, autoAwayMs, manualAwayMs, homeMs, state, gapAfter }.
+    // { ms, startMs, coverageMs, autoAwayMs, manualAwayMs, homeMs, state, gapAfter }.
     // One entry per input item, same length/order. Coverage is capped by the
     // gap to the next item, recorded away counters are capped at coverage,
-    // and unattributed coverage becomes homeMs.
+    // and unattributed coverage becomes homeMs. Each covered span is then
+    // intersected with the shared activeDateRange window so stats and chart
+    // read the SAME window-clipped segments.
     computePresenceCoverage(items) {
         const list = Array.isArray(items) ? items : [];
         const normalized = list.map((item) => {
@@ -2901,6 +2924,7 @@ class NestDataViewer {
             };
         });
         if (normalized.length === 0) return [];
+        const win = this.getPresenceCoverageWindow();
 
         // Canonical interval: first positive ownIntervalMs, else the smallest
         // positive finite gap between consecutive non-null ms values, else 0.
@@ -2921,7 +2945,14 @@ class NestDataViewer {
                     if (gap > 0 && gap < smallest) smallest = gap;
                 }
             }
-            canonicalIntervalMs = isFinite(smallest) ? smallest : 0;
+            // An unobserved gap must never define the export cadence: a
+            // two-record export separated by two days would otherwise credit
+            // each record with a 48 h nominal interval. Clamp the gap-based
+            // fallback to a bounded maximum (1 h) so unobserved time is never
+            // treated as coverage. Records carrying ownIntervalMs are untouched.
+            canonicalIntervalMs = isFinite(smallest)
+                ? Math.min(smallest, PRESENCE_CADENCE_FALLBACK_CAP_MS)
+                : 0;
         }
 
         return normalized.map((item, i) => {
@@ -2962,12 +2993,36 @@ class NestDataViewer {
                 state = 'home';
             }
 
+            // Shared coverage window: intersect the covered span
+            // [ms, ms + coverageMs] with [winStart, winEnd] and scale the
+            // away/home split proportionally. gapAfter stays derived from the
+            // ORIGINAL (unclipped) gap vs nominal so a data gap still breaks
+            // away episodes. Items with no finite ms keep zero coverage.
+            let clippedStart = item.ms;
+            let clippedEnd = item.ms !== null ? item.ms + coverageMs : null;
+            if (clippedEnd !== null) {
+                if (win.startMs !== null) clippedStart = Math.max(clippedStart, win.startMs);
+                if (win.endMs !== null) clippedEnd = Math.min(clippedEnd, win.endMs);
+            }
+            const clippedMs = (clippedStart !== null && clippedEnd !== null)
+                ? Math.max(0, clippedEnd - clippedStart) : 0;
+            let clippedAuto = auto;
+            let clippedManual = manual;
+            let clippedHome = homeMs;
+            if (coverageMs > 0 && clippedMs < coverageMs) {
+                const ratio = clippedMs / coverageMs;
+                clippedAuto = auto * ratio;
+                clippedManual = manual * ratio;
+                clippedHome = homeMs * ratio;
+            }
+
             return {
                 ms: item.ms,
-                coverageMs,
-                autoAwayMs: auto,
-                manualAwayMs: manual,
-                homeMs,
+                startMs: clippedStart,
+                coverageMs: clippedMs,
+                autoAwayMs: clippedAuto,
+                manualAwayMs: clippedManual,
+                homeMs: clippedHome,
                 state,
                 gapAfter: isFinite(gap) ? gap > nominal : false
             };
@@ -3925,23 +3980,19 @@ class NestDataViewer {
         // Bucket observed coverage segments with the same zoned bucketing the
         // runtime chart uses so '15min'/'hour'/'day' buckets line up. Home is
         // the observed coverage left after recorded away minutes — never a
-        // nominal bucket width minus away. Clip each segment's coverage to the
-        // active filter window so a filter range never invents home time
-        // outside it.
+        // nominal bucket width minus away. The segments already arrive
+        // window-clipped and proportionally scaled from the shared coverage
+        // model (computePresenceCoverage applies the activeDateRange window),
+        // so stats and chart read one shared coverage computation.
         const segments = this.computePresenceCoverage(this.normalizePresencePoints(points));
-        const range = this.activeDateRange;
-        const winStart = (range && typeof range.startMs === 'number' && isFinite(range.startMs)) ? range.startMs : null;
-        const winEnd = (range && typeof range.endMs === 'number' && isFinite(range.endMs)) ? range.endMs : null;
 
         const bucketed = new Map();
         for (const seg of segments) {
-            if (!seg || typeof seg.ms !== 'number' || !isFinite(seg.ms)) continue;
-            let start = seg.ms;
-            let end = seg.ms + (isFinite(seg.coverageMs) ? seg.coverageMs : 0);
-            if (winStart !== null) start = Math.max(start, winStart);
-            if (winEnd !== null) end = Math.min(end, winEnd);
-            const coverageMs = end - start;
-            if (!(coverageMs > 0)) continue;
+            if (!seg || !(seg.coverageMs > 0)) continue;
+            const start = (typeof seg.startMs === 'number' && isFinite(seg.startMs))
+                ? seg.startMs : seg.ms;
+            if (typeof start !== 'number' || !isFinite(start)) continue;
+            const end = start + seg.coverageMs;
             const bucket = bucketUnit
                 ? computeZonedBucket(start, bucketUnit, timeZone)
                 : { key: start, start };
@@ -3950,10 +4001,9 @@ class NestDataViewer {
                 entry = { x: bucket.start, homeMs: 0, autoAwayMs: 0, manualAwayMs: 0, coverageStart: start, coverageEnd: start };
                 bucketed.set(bucket.key, entry);
             }
-            const ratio = coverageMs / (seg.coverageMs > 0 ? seg.coverageMs : 1);
-            entry.homeMs += (isFinite(seg.homeMs) ? seg.homeMs : 0) * ratio;
-            entry.autoAwayMs += (isFinite(seg.autoAwayMs) ? seg.autoAwayMs : 0) * ratio;
-            entry.manualAwayMs += (isFinite(seg.manualAwayMs) ? seg.manualAwayMs : 0) * ratio;
+            entry.homeMs += (isFinite(seg.homeMs) ? seg.homeMs : 0);
+            entry.autoAwayMs += (isFinite(seg.autoAwayMs) ? seg.autoAwayMs : 0);
+            entry.manualAwayMs += (isFinite(seg.manualAwayMs) ? seg.manualAwayMs : 0);
             entry.coverageStart = Math.min(entry.coverageStart, start);
             entry.coverageEnd = Math.max(entry.coverageEnd, end);
         }
