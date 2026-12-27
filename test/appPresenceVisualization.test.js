@@ -1931,3 +1931,216 @@ test('out-of-selection away setpoints are omitted under a C->F toggle; an in-ran
 
     assertNoConsoleErrors(ctx);
 });
+
+/* ------------------------------------------------------------------ */
+/* 13) Appended regressions: interval_end-driven coverage agreement   */
+/*     between presence chart and stats, including the real           */
+/*     date-filter path (cycle-3 counterexample) and the             */
+/*     normalizePresencePoints() interval_end fallback lock.          */
+/* ------------------------------------------------------------------ */
+
+test('interval_end-only records: chart and stats agree on 30 observed minutes through the production date-filter path', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Two interval_end-only records (no interval / interval_minutes fields):
+    // 10:00-10:15 with a 600 s auto-away counter, 10:30-10:45 home. The
+    // 10:15 -> 10:30 gap is unobserved and must never be credited.
+    const records = [
+        makeRecord({
+            interval_start: '2025-01-01T10:00:00Z',
+            interval_end: '2025-01-01T10:15:00Z',
+            auto_away_time: 600,
+        }),
+        makeRecord({
+            interval_start: '2025-01-01T10:30:00Z',
+            interval_end: '2025-01-01T10:45:00Z',
+        }),
+    ];
+    await prepareViewer(viewer, records);
+
+    // Apply the 10:00-11:00 selection through the PRODUCTION filter path:
+    // filters filteredData, sets activeDateRange, rebuilds filteredChartExtras
+    // and calls updateStats().
+    viewer.applyDateFilterFromChart(new Date('2025-01-01T10:00:00Z'), new Date('2025-01-01T11:00:00Z'));
+    assert.ok(viewer.activeDateRange, 'applyDateFilterFromChart should set activeDateRange');
+    assert.equal(viewer.activeDateRange.startMs, Date.parse('2025-01-01T10:00:00Z'));
+    assert.equal(viewer.activeDateRange.endMs, Date.parse('2025-01-01T11:00:00Z'));
+
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+    const presenceChart = viewer.charts.presence;
+    assert.ok(presenceChart, 'the presence chart should exist after createPresenceChart()');
+    const datasets = presenceChart.config.data.datasets;
+    assert.equal(datasets.length, 3, 'the presence chart should carry three datasets');
+
+    const sumDataset = (label) => datasets
+        .find((ds) => ds.label === label)
+        .data.reduce((acc, point) => acc + point.y, 0);
+    const chartTotalMinutes = datasets.reduce(
+        (acc, ds) => acc + ds.data.reduce((sum, point) => sum + point.y, 0), 0);
+    const chartAutoMinutes = sumDataset('Auto-Away (minutes)');
+    const chartHomeMinutes = sumDataset('Home (minutes)');
+    const chartManualMinutes = sumDataset('Manual-Away (minutes)');
+
+    // The interval_end-derived cadence credits exactly the two observed
+    // 15-minute spans: 30 minutes total (the old spacing-based cadence that
+    // spanned the 10:15 -> 10:30 gap produced 60).
+    assert.ok(Math.abs(chartTotalMinutes - 30) < 0.001,
+        `chart datasets should total exactly 30 observed minutes, got ${chartTotalMinutes}`);
+    assert.ok(Math.abs(chartAutoMinutes - 10) < 0.001,
+        `Auto-Away dataset should total 10 minutes (600 s), got ${chartAutoMinutes}`);
+    assert.ok(Math.abs(chartHomeMinutes - 20) < 0.001,
+        `Home dataset should total 20 minutes, got ${chartHomeMinutes}`);
+    assert.ok(Math.abs(chartManualMinutes) < 0.001,
+        `Manual-Away dataset should total 0 minutes, got ${chartManualMinutes}`);
+
+    // 15-minute aggregation over the 10:00-11:00 window: only the two covered
+    // buckets exist (10:00 and 10:30), never the gap bucket.
+    const bucketCount = datasets.find((ds) => ds.label === 'Home (minutes)').data.length;
+    assert.equal(bucketCount, 2,
+        `the chart should carry exactly 2 fifteen-minute buckets, got ${bucketCount}`);
+
+    // Stats side (updateStats() ran inside applyDateFilterFromChart):
+    const stats = viewer.presenceStats;
+    assert.ok(stats, 'presenceStats snapshot should be set by updateStats()');
+    assert.ok(Math.abs(stats.autoAwayHours - (10 / 60)) < 0.001,
+        `autoAwayHours should be 10/60, got ${stats.autoAwayHours}`);
+    assert.ok(Math.abs(stats.percentHome - ((20 / 30) * 100)) < 0.01,
+        `percentHome should be (20/30)*100, got ${stats.percentHome}`);
+    assert.equal(stats.awayEpisodes, 1,
+        `awayEpisodes should be 1 (the gap breaks any second run), got ${stats.awayEpisodes}`);
+    assert.ok(stats.autoAwayHours * 3600000 <= 600000 + 1,
+        `away time should never exceed the recorded 600000 ms, got ${stats.autoAwayHours * 3600000}`);
+
+    // Chart / stats agreement on the away total and the observed coverage.
+    assert.ok(Math.abs((chartAutoMinutes / 60) - stats.autoAwayHours) < 0.001,
+        `chart away minutes (${chartAutoMinutes}) and stats autoAwayHours (${stats.autoAwayHours}) should agree`);
+    const statsTotalMinutes = stats.autoAwayHours * 60
+        + stats.manualAwayHours * 60
+        + (stats.percentHome / 100) * 30;
+    assert.ok(Math.abs(statsTotalMinutes - 30) < 0.01,
+        `stats-implied observed total should be 30 minutes, got ${statsTotalMinutes}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('interval_end records alongside a no-interval record: fallback cadence credits exactly 45 observed minutes', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Three 15-minute-spaced records: the first two carry interval_end, the
+    // last carries NO interval information at all, so the cadence fallback
+    // must still credit it exactly 15 minutes (the observed spacing), never
+    // the full gap and never a spacing-based cadence other than 15 min.
+    const records = [
+        makeRecord({
+            interval_start: '2025-01-01T00:00:00Z',
+            interval_end: '2025-01-01T00:15:00Z',
+            auto_away_time: 300,
+        }),
+        makeRecord({
+            interval_start: '2025-01-01T00:15:00Z',
+            interval_end: '2025-01-01T00:30:00Z',
+        }),
+        makeRecord({ interval_start: '2025-01-01T00:30:00Z' }),
+    ];
+    await prepareViewer(viewer, records);
+    viewer.updateStats();
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+
+    const presenceChart = viewer.charts.presence;
+    assert.ok(presenceChart, 'the presence chart should exist after createPresenceChart()');
+    const datasets = presenceChart.config.data.datasets;
+    assert.equal(datasets.length, 3, 'the presence chart should carry three datasets');
+
+    const sumDataset = (label) => datasets
+        .find((ds) => ds.label === label)
+        .data.reduce((acc, point) => acc + point.y, 0);
+    const chartTotalMinutes = datasets.reduce(
+        (acc, ds) => acc + ds.data.reduce((sum, point) => sum + point.y, 0), 0);
+    const chartAutoMinutes = sumDataset('Auto-Away (minutes)');
+    const chartHomeMinutes = sumDataset('Home (minutes)');
+
+    // 3 x 15 = 45 observed minutes exactly; 5 away minutes (300 s) on the
+    // first record, 40 home minutes.
+    assert.ok(Math.abs(chartTotalMinutes - 45) < 0.001,
+        `chart datasets should total exactly 45 observed minutes, got ${chartTotalMinutes}`);
+    assert.ok(Math.abs(chartAutoMinutes - 5) < 0.001,
+        `Auto-Away dataset should total 5 minutes (300 s), got ${chartAutoMinutes}`);
+    assert.ok(Math.abs(chartHomeMinutes - 40) < 0.001,
+        `Home dataset should total 40 minutes, got ${chartHomeMinutes}`);
+
+    // Each of the three buckets is a 15-minute bucket whose y values sum to
+    // exactly 15 minutes (guards against crediting the last record the full
+    // gap or a non-15-minute cadence for the first two).
+    const homeData = datasets.find((ds) => ds.label === 'Home (minutes)').data;
+    const autoData = datasets.find((ds) => ds.label === 'Auto-Away (minutes)').data;
+    const manualData = datasets.find((ds) => ds.label === 'Manual-Away (minutes)').data;
+    assert.equal(homeData.length, 3, `expected 3 buckets, got ${homeData.length}`);
+    for (let i = 0; i < 3; i++) {
+        const bucketMinutes = homeData[i].y + autoData[i].y + manualData[i].y;
+        assert.ok(Math.abs(bucketMinutes - 15) < 0.001,
+            `bucket ${i} should sum to 15 minutes, got ${bucketMinutes}`);
+    }
+
+    // Stats side agrees with the chart on the same observed totals.
+    const stats = viewer.presenceStats;
+    assert.ok(stats, 'presenceStats snapshot should be set by updateStats()');
+    assert.ok(Math.abs(stats.autoAwayHours - (5 / 60)) < 0.001,
+        `autoAwayHours should be 5/60, got ${stats.autoAwayHours}`);
+    assert.ok(Math.abs(stats.percentHome - ((40 / 45) * 100)) < 0.01,
+        `percentHome should be (40/45)*100, got ${stats.percentHome}`);
+    assert.ok(Math.abs((chartAutoMinutes / 60) - stats.autoAwayHours) < 0.001,
+        `chart away minutes (${chartAutoMinutes}) and stats autoAwayHours (${stats.autoAwayHours}) should agree`);
+    const statsAwayMinutes = (stats.autoAwayHours + stats.manualAwayHours) * 60;
+    assert.ok(Math.abs(statsAwayMinutes - chartAutoMinutes) < 0.001,
+        `stats away minutes (${statsAwayMinutes}) should agree with the chart (${chartAutoMinutes})`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('normalizePresencePoints() preserves the interval_end-derived ownIntervalMs, including the prepared-point fallback path', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // A fresh prepared pair: one record with interval_end, one with no
+    // interval information at all.
+    const records = [
+        makeRecord({
+            interval_start: '2025-01-01T00:00:00Z',
+            interval_end: '2025-01-01T00:15:00Z',
+            auto_away_time: 300,
+        }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z' }),
+    ];
+    const points = await prepareViewer(viewer, records);
+    assert.equal(points.length, 2, 'prepareViewer should produce two prepared points');
+
+    // Direct call on the prepared points: the interval_end record keeps its
+    // export-owned 15-minute interval; the interval-less record stays null.
+    const normalized = viewer.normalizePresencePoints(points);
+    assert.equal(normalized.length, 2, 'normalizePresencePoints should return one item per point');
+    assert.equal(normalized[0].ownIntervalMs, 900000,
+        `the interval_end record should keep ownIntervalMs === 900000, got ${normalized[0].ownIntervalMs}`);
+    assert.equal(normalized[1].ownIntervalMs, null,
+        `the record with no interval information should keep ownIntervalMs === null, got ${normalized[1].ownIntervalMs}`);
+
+    // Lock the fix on the prepared-point fallback branch too: with
+    // viewer.data cleared, getPresenceCoverageSegments() falls back to the
+    // prepared points, and normalizePresencePoints() must still derive the
+    // interval_end interval from the point itself.
+    viewer.data = [];
+    const fallbackNormalized = viewer.normalizePresencePoints(points);
+    assert.equal(fallbackNormalized.length, 2, 'normalizePresencePoints should still return one item per point');
+    assert.equal(fallbackNormalized[0].ownIntervalMs, 900000,
+        `with viewer.data cleared, the interval_end point should still yield ownIntervalMs === 900000, got ${fallbackNormalized[0].ownIntervalMs}`);
+    assert.equal(fallbackNormalized[1].ownIntervalMs, null,
+        `with viewer.data cleared, the interval-less point should still yield ownIntervalMs === null, got ${fallbackNormalized[1].ownIntervalMs}`);
+
+    // The fallback branch must actually be exercised end-to-end: the shared
+    // coverage build on the prepared points still credits the interval_end
+    // record its 15 minutes and never the gap.
+    const segments = viewer.getPresenceCoverageSegments({ points });
+    assert.equal(segments.length, 2, 'coverage segments should be built from the prepared points');
+    assert.ok(Math.abs(segments[0].coverageMs - 900000) < 0.001,
+        `the interval_end point should carry 900000 ms of coverage, got ${segments[0].coverageMs}`);
+
+    assertNoConsoleErrors(ctx);
+});
