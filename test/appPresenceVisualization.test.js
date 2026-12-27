@@ -159,6 +159,21 @@ function makeViewer(options = {}) {
     return { ctx, viewer };
 }
 
+/**
+ * Read the production gap-cadence fallback cap (PRESENCE_CADENCE_FALLBACK_CAP_MS)
+ * straight from app.js source so coverage expectations are derived from the
+ * shipped constant instead of a hard-coded guess. Returns the evaluated ms
+ * value (the documented 1 h cap).
+ */
+function readPresenceCadenceCapMs() {
+    const source = fs.readFileSync(path.join(REPO_ROOT, 'app.js'), 'utf8');
+    const match = source.match(/const\s+PRESENCE_CADENCE_FALLBACK_CAP_MS\s*=\s*([^;]+);/);
+    assert.ok(match, 'app.js should define PRESENCE_CADENCE_FALLBACK_CAP_MS');
+    const value = new Function(`return (${match[1].trim()});`)();
+    assert.equal(typeof value, 'number', 'PRESENCE_CADENCE_FALLBACK_CAP_MS should evaluate to a number');
+    return value;
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Let the prepareChartDataFallback() setTimeout chain run to completion. */
@@ -1321,6 +1336,29 @@ test('stats gap regression: an auto-away record followed by a two-day gap credit
     assert.ok(stats.autoAwayHours < 1,
         `autoAwayHours should stay below 1 (the 48h gap is unobserved), got ${stats.autoAwayHours}`);
 
+    // Exact coverage numbers: the gap-based cadence fallback is clamped to
+    // the production cap (PRESENCE_CADENCE_FALLBACK_CAP_MS, 1 h), so the
+    // observed coverage is exactly 2 x capMs = 2 h — never the 96 h the raw
+    // two-day span would imply, and never the ~99.8% the old gap-crediting
+    // behaviour produced.
+    const capMs = readPresenceCadenceCapMs();
+    assert.equal(capMs, 60 * 60 * 1000,
+        `the production cadence fallback cap should be the documented 1 h, got ${capMs}`);
+    assert.equal(stats.awayEpisodes, 1,
+        `the two-day gap should break the run into exactly 1 away episode, got ${stats.awayEpisodes}`);
+    const expectedPercentHome = (2 * capMs - 600000) / (2 * capMs) * 100;
+    assert.ok(Math.abs(stats.percentHome - expectedPercentHome) < 0.01,
+        `percentHome should be exactly ${expectedPercentHome} (2 x 1h coverage minus the 600000 ms away), got ${stats.percentHome}`);
+    assert.ok(stats.percentHome < 99,
+        `percentHome must stay below 99 (gap-crediting produced ~99.8), got ${stats.percentHome}`);
+    // The coverage total implied by percentHome + away hours is exactly 2 h:
+    // total = awayMs / (1 - percentHome/100). Explicitly fail on 96 h.
+    const impliedCoverageMs = (stats.autoAwayHours * 3600000) / (1 - stats.percentHome / 100);
+    assert.ok(Math.abs(impliedCoverageMs - 2 * capMs) < 1,
+        `implied coverage total should be 2 x capMs (7200000 ms), got ${impliedCoverageMs}`);
+    assert.ok(Math.abs(impliedCoverageMs - 96 * 3600000) > 1,
+        `coverage must never be the raw 96 h two-day span, got ${impliedCoverageMs}`);
+
     assertNoConsoleErrors(ctx);
 });
 
@@ -1685,6 +1723,211 @@ test('refreshRuntimeAggregationCharts() still posts exactly one aggregateRuntime
     assert.ok(viewer.charts.presence, 'the refresh path should rebuild the presence chart');
     assert.equal(viewer.charts.presence.config.data.datasets.length, 3,
         'the rebuilt presence chart should carry three datasets');
+
+    assertNoConsoleErrors(ctx);
+});
+
+/* ------------------------------------------------------------------ */
+/* 12) Appended regressions: exact two-day-gap coverage numbers,      */
+/*     mid-interval filter agreement between chart and stats, the     */
+/*     pre-first-bucket transition marker pixel, and out-of-selection */
+/*     away setpoint omission with single-conversion rendering        */
+/* ------------------------------------------------------------------ */
+
+test('mid-interval filter: chart buckets and presence stats agree on exactly 22 observed minutes', async () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.runtimeAggregation = '15min';
+
+    // Four 15-minute records; the second carries the recorded away counter.
+    const records = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', interval_minutes: 15 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', interval_minutes: 15, auto_away_time: 600 }),
+        makeRecord({ interval_start: '2025-01-01T00:30:00Z', interval_minutes: 15 }),
+        makeRecord({ interval_start: '2025-01-01T00:45:00Z', interval_minutes: 15 }),
+    ];
+    await prepareViewer(viewer, records);
+
+    // Filter ending MID-interval: 22 observed minutes (00:00 -> 00:22).
+    const startMs = Date.parse('2025-01-01T00:00:00Z');
+    const endMs = Date.parse('2025-01-01T00:22:00Z');
+    viewer.activeDateRange = { startMs, endMs };
+
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+    viewer.updateStats();
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should exist after createPresenceChart()');
+    const datasets = chart.config.data.datasets;
+    assert.equal(datasets.length, 3, 'the presence chart should carry three datasets');
+
+    // Chart side: the three datasets summed over all buckets total exactly
+    // the 22 observed minutes — the mid-interval filter end clips coverage,
+    // it never extends it to the full 60-minute record span.
+    const chartTotalMinutes = datasets.reduce((sum, ds) =>
+        sum + ds.data.reduce((bucketSum, point) => bucketSum + point.y, 0), 0);
+    assert.ok(Math.abs(chartTotalMinutes - 22) < 0.001,
+        `chart bucket minutes should total exactly 22, got ${chartTotalMinutes}`);
+
+    // Away hours from the chart match the stats snapshot.
+    const autoDs = datasets.find((ds) => /auto.?away/i.test(ds.label));
+    assert.ok(autoDs, 'the chart should carry an Auto-Away dataset');
+    const chartAutoMinutes = autoDs.data.reduce((sum, point) => sum + point.y, 0);
+    const stats = viewer.presenceStats;
+    assert.ok(Math.abs(chartAutoMinutes / 60 - stats.autoAwayHours) < 0.001,
+        `chart auto-away hours (${chartAutoMinutes / 60}) should match stats autoAwayHours (${stats.autoAwayHours})`);
+
+    // Stats side: away hours + home share account for exactly the 22 observed
+    // minutes (not the 60-minute full-record span). The 00:15 record's away
+    // counter is proportionally clipped to the 7 in-window minutes, so the
+    // observed split is 4.667 away + 17.333 home minutes.
+    const statsTotalMinutes = stats.autoAwayHours * 60 + (stats.percentHome / 100) * 22;
+    assert.ok(Math.abs(statsTotalMinutes - 22) < 0.001,
+        `stats coverage implied by away hours + home share should be 22 minutes, got ${statsTotalMinutes}`);
+    const clippedAwayMinutes = (600 * (7 / 15)) / 60; // 4.667 away minutes
+    assert.ok(Math.abs(stats.autoAwayHours - clippedAwayMinutes / 60) < 0.001,
+        `autoAwayHours should be the clipped ${clippedAwayMinutes} away minutes, got ${stats.autoAwayHours}`);
+    assert.ok(Math.abs(stats.percentHome - ((22 - clippedAwayMinutes) / 22) * 100) < 0.01,
+        `percentHome should be the ${22 - clippedAwayMinutes} home minutes of the 22 observed minutes, got ${stats.percentHome}`);
+    assert.ok(stats.autoAwayHours * 3600000 <= 600000 + 1,
+        `away time should never exceed the recorded 600000 ms, got ${stats.autoAwayHours * 3600000}`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('pre-first-bucket transition: the 10:08 marker lies inside the x-domain and strokes at its exact pixel', async () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.runtimeAggregation = '15min';
+
+    // Records at 10:15 / 10:30 / 10:45 with 15-minute intervals; the filter
+    // starts at 10:05, BEFORE the first retained record.
+    const records = [
+        makeRecord({ interval_start: '2025-01-01T10:15:00Z', interval_minutes: 15 }),
+        makeRecord({ interval_start: '2025-01-01T10:30:00Z', interval_minutes: 15 }),
+        makeRecord({ interval_start: '2025-01-01T10:45:00Z', interval_minutes: 15 }),
+    ];
+    await prepareViewer(viewer, records);
+
+    const filterStartMs = Date.parse('2025-01-01T10:05:00Z');
+    const filterEndMs = Date.parse('2025-01-01T10:55:00Z');
+    viewer.activeDateRange = { startMs: filterStartMs, endMs: filterEndMs };
+
+    // A transition at 10:08 — between the filter start and the first retained
+    // record (10:15). It must never be clipped by the bucket starts.
+    const transitionMs = Date.parse('2025-01-01T10:08:00Z');
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [{ timestampMs: transitionMs, structureMode: 'away', changeReason: 'auto' }],
+        presenceSpans: [],
+        awaySetpoints: [],
+    });
+
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should exist after createPresenceChart()');
+
+    // Derive the x-domain from the chart config (fallback: dataset x range).
+    const xScaleOptions = ((chart.config.options || {}).scales || {}).x || {};
+    let min = xScaleOptions.min;
+    let max = xScaleOptions.max;
+    if (typeof min !== 'number' || typeof max !== 'number') {
+        const allX = chart.config.data.datasets.flatMap((ds) => ds.data.map((point) => (
+            point.x instanceof Date ? point.x.getTime() : Number(point.x)
+        )));
+        min = Math.min(...allX);
+        max = Math.max(...allX);
+    }
+    assert.ok(typeof min === 'number' && typeof max === 'number' && isFinite(min) && isFinite(max),
+        `the x-domain should be finite numeric bounds (got min=${min}, max=${max})`);
+    assert.ok(min <= transitionMs && transitionMs <= max,
+        `the x-domain [${min}, ${max}] must contain the 10:08 transition (${transitionMs})`);
+
+    // The first retained bucket starts at 10:15; the domain must not clip it.
+    const datasets = chart.config.data.datasets;
+    const firstBucketMs = datasets.reduce((earliest, ds) => {
+        if (!ds.data.length) return earliest;
+        const x = ds.data[0].x instanceof Date ? ds.data[0].x.getTime() : Number(ds.data[0].x);
+        return Math.min(earliest, x);
+    }, Infinity);
+    assert.ok(firstBucketMs >= min,
+        `the first retained bucket (${firstBucketMs}) must be >= x-domain min (${min})`);
+
+    // Drive the chart-local presenceTransitionMarkers hook against a linear
+    // scale over the same [min, max]: exactly one stroke, at the 10:08 pixel.
+    const markerPlugin = findPresencePlugin(chart);
+    assert.ok(markerPlugin, 'the presence chart should carry the transition-markers plugin');
+    const markerChart = makePluginChart({ min, max });
+    markerPlugin.afterDatasetsDraw(markerChart);
+    assert.equal(markerChart.ctx.strokes.length, 1,
+        `exactly one marker stroke expected, got ${markerChart.ctx.strokes.length}`);
+    const expectedPixel = ((transitionMs - min) / (max - min)) * 400;
+    assert.ok(Math.abs(markerChart.ctx.strokes[0] - expectedPixel) <= 1,
+        `the marker stroke should land at the 10:08 pixel (~${expectedPixel}), got ${markerChart.ctx.strokes[0]}`);
+    // The marker is never drawn left of the x-domain start: the 10:08
+    // transition sits between the filter start (10:05) and the first retained
+    // bucket (10:15), so its pixel must be >= the domain-left pixel and
+    // strictly left of the first bucket's pixel (never clipped away).
+    const firstBucketPixel = ((firstBucketMs - min) / (max - min)) * 400;
+    assert.ok(markerChart.ctx.strokes[0] >= 0,
+        `the marker pixel (${markerChart.ctx.strokes[0]}) must be >= the domain-left pixel (0)`);
+    assert.ok(markerChart.ctx.strokes[0] < firstBucketPixel,
+        `the 10:08 marker pixel (${markerChart.ctx.strokes[0]}) should sit left of the first bucket pixel (${firstBucketPixel})`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('out-of-selection away setpoints are omitted under a C->F toggle; an in-range 15°C setpoint converts exactly once', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // In-window record carries the raw 15°C / 28°C setpoints; the only other
+    // setpoint-bearing record sits AFTER the selection ends (10:00 > 09:55).
+    const inRange = makeRecord({ interval_start: '2025-01-01T09:00:00Z', away_heating_temp: 15, away_cooling_temp: 28 });
+    const outOfRange = makeRecord({ interval_start: '2025-01-01T10:00:00Z', away_heating_temp: 15, away_cooling_temp: 28 });
+    viewer.data = [inRange, outOfRange];
+    viewer.activeDateRange = {
+        startMs: Date.parse('2025-01-01T08:00:00Z'),
+        endMs: Date.parse('2025-01-01T09:55:00Z'),
+    };
+
+    // Start in Celsius: the in-range raw values render as 15.0°C / 28.0°C.
+    assert.equal(viewer.temperatureUnit, 'C');
+    viewer.updateStats();
+    const setpointsEl = ctx.sandbox.document.getElementById('presenceAwaySetpoints');
+    assert.ok(setpointsEl.textContent.includes('15.0°C'),
+        `Celsius mode should carry 15.0°C (got "${setpointsEl.textContent}")`);
+
+    // Toggle to Fahrenheit: 15°C converts exactly once to 59.0°F. No double
+    // conversion (which would yield ~102°F) and no raw '15'/'28' leakage.
+    viewer.temperatureUnit = 'F';
+    viewer.updateStats();
+    assert.ok(setpointsEl.textContent.includes('59.0°F'),
+        `Fahrenheit mode should carry 59.0°F (got "${setpointsEl.textContent}")`);
+    assert.ok(!setpointsEl.textContent.includes('15'),
+        `the raw 15 value must not leak into the rendered text (got "${setpointsEl.textContent}")`);
+    assert.ok(!setpointsEl.textContent.includes('28'),
+        `the raw 28 value must not leak into the rendered text (got "${setpointsEl.textContent}")`);
+    assert.ok(Math.abs(viewer.presenceStats.awayHeatingTemp - 59) < 0.01,
+        `presenceStats.awayHeatingTemp should be ~59 in Fahrenheit, got ${viewer.presenceStats.awayHeatingTemp}`);
+    assert.ok(Math.abs(viewer.presenceStats.awayCoolingTemp - 82.4) < 0.01,
+        `presenceStats.awayCoolingTemp should be ~82.4 in Fahrenheit, got ${viewer.presenceStats.awayCoolingTemp}`);
+
+    // Now move the selection entirely past the setpoint-bearing records: the
+    // out-of-selection setpoints must be omitted and the row hidden.
+    viewer.activeDateRange = {
+        startMs: Date.parse('2025-01-01T11:00:00Z'),
+        endMs: Date.parse('2025-01-01T12:00:00Z'),
+    };
+    viewer.updateStats();
+    const row = ctx.sandbox.document.getElementById('presenceAwaySetpointsRow');
+    assert.equal(row.style.display, 'none',
+        'the away setpoints row should be hidden when no setpoint exists in the selection');
+    assert.equal(setpointsEl.textContent, '',
+        `the setpoints text should be empty out-of-selection (got "${setpointsEl.textContent}")`);
+    assert.ok(!setpointsEl.textContent.includes('59'),
+        `no '59' text should remain out-of-selection (got "${setpointsEl.textContent}")`);
+    assert.equal(viewer.presenceStats.awayHeatingTemp, null,
+        'presenceStats.awayHeatingTemp should be null out-of-selection');
+    assert.equal(viewer.presenceStats.awayCoolingTemp, null,
+        'presenceStats.awayCoolingTemp should be null out-of-selection');
 
     assertNoConsoleErrors(ctx);
 });
