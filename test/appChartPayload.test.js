@@ -2201,3 +2201,174 @@ test('chartDataReady without a pending payload keeps the active range and date i
     assert.equal(startInput.max, lastRecordInput, 'resetDateFilter() should keep startDate.max at the last record');
     assert.equal(endInput.max, lastRecordInput, 'resetDateFilter() should keep endDate.max at the last record');
 });
+
+/* ------------------------------------------------------------------ */
+/* 7h) A replacement parseComplete must clear the stale range so the  */
+/*     following chartDataReady covers the new dataset instead of     */
+/*     re-clipping it to the previous window (blank-chart defect).    */
+/* ------------------------------------------------------------------ */
+
+test('a replacement parseComplete clears the stale range so the next chartDataReady covers the new dataset', async () => {
+    const { ctx, viewer } = makeWorkerViewer();
+
+    // Records spanning 2025-01-01..2025-01-03.
+    viewer.data = [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', heating_target: 20 }),
+        makeRecord({ interval_start: '2025-01-02T00:00:00Z', heating_target: 18 }),
+        makeRecord({ interval_start: '2025-01-03T00:00:00Z', heating_target: 18 }),
+    ];
+    viewer.filteredData = [...viewer.data];
+
+    const beforeEvent = { timestampMs: Date.parse('2024-12-31T12:00:00Z'), structureMode: 'home', changeReason: 'manual' };
+    const insideEvent = { timestampMs: Date.parse('2025-01-02T06:00:00Z'), structureMode: 'away', changeReason: 'schedule' };
+    const afterEvent = { timestampMs: Date.parse('2025-01-04T12:00:00Z'), structureMode: 'home', changeReason: 'manual' };
+    const juneEvent = { timestampMs: Date.parse('2025-06-02T06:00:00Z'), structureMode: 'away', changeReason: 'schedule' };
+    viewer.presenceEvents = [beforeEvent, insideEvent, afterEvent, juneEvent];
+    viewer.currentTraits = { home_occupancy: false };
+
+    // --- First worker render over the January dataset. ---
+    viewer.prepareChartData();
+    assert.ok(viewer.dataWorker, 'the worker stub should be installed on the viewer');
+    const prepareMessages = viewer.dataWorker.messages.filter(message => message.type === 'prepareChartData');
+    assert.equal(prepareMessages.length, 1, 'prepareChartData() should hand off exactly one worker message');
+
+    const extras = viewer.buildChartExtras(viewer.data);
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: viewer.getFilteredTimeSeriesData(),
+            setpointEvents: extras.setpointEvents,
+            presenceSpans: extras.presenceSpans,
+            presenceEvents: viewer.presenceEvents,
+            currentTraits: viewer.currentTraits,
+        },
+    });
+    await settle();
+
+    // --- Narrow the window to the middle January day. ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    const staleRange = { startMs: viewer.activeDateRange.startMs, endMs: viewer.activeDateRange.endMs };
+    assert.equal(staleRange.startMs, Date.parse('2025-01-02T00:00:00Z'));
+    assert.equal(staleRange.endMs, Date.parse('2025-01-03T00:00:00Z'));
+    assert.ok(viewer.filteredData.length < viewer.data.length,
+        'the narrowed window must hold strictly fewer records than the full dataset');
+
+    // --- Replacement dataset uploaded through the real handler. A fresh
+    // upload resets the presence log to the staged Takeout metadata, so stage
+    // a straddling log (pre-window / in-new-window / post-window) to model
+    // the metadata the worker would echo back with chartDataReady. ---
+    viewer.pendingPresenceEvents = [beforeEvent, juneEvent, afterEvent];
+    const newRecords = [
+        makeRecord({ interval_start: '2025-06-01T00:00:00Z', heating_target: 19 }),
+        makeRecord({ interval_start: '2025-06-02T00:00:00Z', heating_target: 19 }),
+        makeRecord({ interval_start: '2025-06-03T00:00:00Z', heating_target: 19 }),
+    ];
+    viewer.handleWorkerMessage({ type: 'parseComplete', data: newRecords, stats: {} });
+
+    assert.equal(viewer.activeDateRange, null,
+        'parseComplete must clear the stale active range from the previous dataset');
+    assert.equal(viewer.pendingRangeRestore, null,
+        'parseComplete must clear any pending range restore');
+    assert.equal(viewer.data.length, 3, 'the replacement dataset should hold exactly the new records');
+    assert.equal(viewer.filteredData.length, 3,
+        'parseComplete must not keep a stale-window subset of the new dataset');
+    // The adopted log comes from the sandbox realm, so compare via joined
+    // timestamp lists rather than deepEqual (cross-realm array prototypes).
+    const adoptedMs = viewer.presenceEvents
+        .map(ev => ev.timestampMs)
+        .sort((a, b) => a - b)
+        .join(',');
+    const stagedMs = [beforeEvent.timestampMs, juneEvent.timestampMs, afterEvent.timestampMs]
+        .sort((a, b) => a - b)
+        .join(',');
+    assert.equal(adoptedMs, stagedMs,
+        'parseComplete adopts the staged presence log for the new dataset');
+
+    // --- Follow-up worker reply for the new dataset. ---
+    const newExtras = viewer.buildChartExtras(viewer.data);
+    viewer.dataWorker.onmessage({
+        data: {
+            type: 'chartDataReady',
+            data: viewer.getFilteredTimeSeriesData(),
+            setpointEvents: newExtras.setpointEvents,
+            presenceSpans: newExtras.presenceSpans,
+            presenceEvents: viewer.presenceEvents,
+            currentTraits: viewer.currentTraits,
+        },
+    });
+    await settle();
+
+    // --- The new dataset is fully visible, not clipped to the stale range. ---
+    assert.equal(viewer.activeDateRange, null,
+        'the fresh chartDataReady must not restore the stale January range');
+    assert.equal(viewer.filteredData.length, 3,
+        'all three replacement records stay in the filtered view');
+    const points = viewer.getFilteredTimeSeriesData();
+    assert.equal(points.length, 3,
+        'the chart data must cover every replacement record (a stale range would yield 0)');
+    const newFirstMs = Date.parse('2025-06-01T00:00:00Z');
+    const newLastMs = Date.parse('2025-06-03T00:00:00Z');
+    for (const point of points) {
+        assert.ok(point.x >= newFirstMs && point.x <= newLastMs,
+            `point at ${new Date(point.x).toISOString()} escaped the new dataset window`);
+    }
+
+    // --- Date inputs describe the new dataset's full record window. ---
+    const startInput = ctx.document.getElementById('startDate');
+    const endInput = ctx.document.getElementById('endDate');
+    const firstRecordInput = viewer.formatDateForInput(new Date(viewer.data[0].timestamp));
+    const lastRecordInput = viewer.formatDateForInput(new Date(viewer.data[viewer.data.length - 1].timestamp));
+    assert.equal(startInput.value, firstRecordInput,
+        'the start input should describe the first record of the new dataset');
+    assert.equal(endInput.value, lastRecordInput,
+        'the end input should describe the last record of the new dataset');
+    assert.equal(startInput.min, firstRecordInput, 'startDate.min should describe the new first record');
+    assert.equal(endInput.min, firstRecordInput, 'endDate.min should describe the new first record');
+    assert.equal(startInput.max, lastRecordInput, 'startDate.max should describe the new last record');
+    assert.equal(endInput.max, lastRecordInput, 'endDate.max should describe the new last record');
+    assert.notEqual(startInput.value, viewer.formatDateForInput(new Date(staleRange.startMs)),
+        'the inputs must not keep the stale range start');
+
+    // --- The derived extras view follows the new records. ---
+    assert.equal(viewer.chartExtras.presenceEvents.length, 3,
+        'chartExtras keeps the exact full presence log across the replacement');
+    const fullMs = viewer.chartExtras.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(fullMs.includes(beforeEvent.timestampMs), 'the bundle keeps the pre-window event');
+    assert.ok(!fullMs.includes(insideEvent.timestampMs),
+        'the old January event is not part of the replacement dataset log');
+    assert.ok(fullMs.includes(afterEvent.timestampMs), 'the bundle keeps the post-window event');
+    assert.ok(fullMs.includes(juneEvent.timestampMs), 'the bundle keeps the new-window event');
+
+    const filtered = viewer.getFilteredChartExtras();
+    const filteredMs = filtered.presenceEvents.map(ev => ev.timestampMs);
+    assert.ok(filteredMs.includes(juneEvent.timestampMs),
+        'the derived view keeps the in-new-window presence event');
+    assert.ok(!filteredMs.includes(beforeEvent.timestampMs),
+        'the derived view excludes the pre-window presence event');
+    assert.ok(!filteredMs.includes(insideEvent.timestampMs),
+        'the derived view excludes the out-of-new-window January event');
+    assert.ok(!filteredMs.includes(afterEvent.timestampMs),
+        'the derived view excludes the post-window presence event');
+    assert.notEqual(filtered.presenceEvents, viewer.chartExtras.presenceEvents,
+        'the filtered view does not alias the full bundle');
+
+    // --- The merge branch of parseComplete clears the range too. ---
+    viewer.applyDateFilter(); // re-establish a stale range over the new dataset
+    assert.ok(viewer.activeDateRange, 'precondition: a stale range exists before the merge parse');
+    viewer.mergeOnNextParse = true;
+    viewer.pendingRangeRestore = { startMs: staleRange.startMs, endMs: staleRange.endMs };
+    viewer.handleWorkerMessage({ type: 'parseComplete', data: [newRecords[1]], stats: {} });
+
+    assert.equal(viewer.activeDateRange, null,
+        'the merge branch of parseComplete must also clear the active range');
+    assert.equal(viewer.pendingRangeRestore, null,
+        'the merge branch of parseComplete must also clear the pending range restore');
+    assert.equal(viewer.data.length, 3,
+        'merging the duplicate interval keeps one record per window slot');
+    assert.equal(viewer.filteredData.length, 3,
+        'the merge branch must not keep a stale-window subset');
+});
