@@ -330,7 +330,7 @@ test('hourly aggregation: four records collapse into one bucket with auto 40 / m
     assert.equal(homeDs.data[0].y, 0, 'home = 60 - (40 + 20) = 0');
 });
 
-test('daily aggregation: one bucket sums away minutes and home = max(0, 1440 - away)', async () => {
+test('daily aggregation: one bucket sums away minutes and home = observed coverage minus away (0 here)', async () => {
     const { viewer } = makeViewer();
     viewer.runtimeAggregation = 'daily';
 
@@ -342,20 +342,23 @@ test('daily aggregation: one bucket sums away minutes and home = max(0, 1440 - a
     assert.equal(autoDs.data.length, 1, 'the four records should collapse into one daily bucket');
     assert.equal(autoDs.data[0].y, 40, 'auto-away daily total should be 40 minutes');
     assert.equal(manualDs.data[0].y, 20, 'manual-away daily total should be 20 minutes');
-    // home = max(0, 1440 - away); away here is 60 minutes.
-    assert.equal(homeDs.data[0].y, Math.max(0, 1440 - (40 + 20)),
-        'home should be the full day minus away minutes');
-    assert.equal(homeDs.data[0].y, 1380);
+    // Observed-coverage model: home is the coverage left AFTER recorded away
+    // minutes — never the nominal bucket width minus away. The fixture's four
+    // 15-minute records cover 4 x 15 = 60 minutes, and the recorded away
+    // counters (40 + 20) cover all of it, so home must be exactly 0.
+    assert.equal(homeDs.data[0].y, 0,
+        'home should be observed coverage (60) minus recorded away minutes (60) = 0, not 1440 - away');
 });
 
-test('home-only records yield home = full bucket width and zero away minutes', async () => {
+test('home-only records yield home = observed coverage (record spacing) and zero away minutes', async () => {
     const { viewer } = makeViewer();
     viewer.runtimeAggregation = '15min';
 
-    await prepareViewer(viewer, [
+    const records = [
         makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
         makeRecord({ interval_start: '2025-01-01T00:15:00Z' }),
-    ]);
+    ];
+    await prepareViewer(viewer, records);
     viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
 
     const datasets = viewer.charts.presence.config.data.datasets;
@@ -363,7 +366,15 @@ test('home-only records yield home = full bucket width and zero away minutes', a
     assert.equal(autoDs.data.length, 2);
     for (const point of autoDs.data) assert.equal(point.y, 0, 'no away minutes expected');
     for (const point of manualDs.data) assert.equal(point.y, 0, 'no away minutes expected');
-    for (const point of homeDs.data) assert.equal(point.y, 15, 'home should fill the whole 15-minute bucket');
+    // Observed-coverage model: home equals the covered minutes derived from
+    // the fixture's record spacing (15 minutes), never a nominal bucket width
+    // constant. Derive the expectation from the records themselves.
+    const coveredMinutes = (Date.parse(records[1].interval_start) - Date.parse(records[0].interval_start)) / 60000;
+    assert.equal(coveredMinutes, 15, 'fixture spacing should be 15 minutes');
+    for (const point of homeDs.data) {
+        assert.equal(point.y, coveredMinutes,
+            `home should equal the observed covered minutes (${coveredMinutes}), not a nominal bucket width`);
+    }
 });
 
 test('records missing the away counters entirely produce finite y values (no NaN)', async () => {
@@ -393,6 +404,109 @@ test('records missing the away counters entirely produce finite y values (no NaN
             assert.ok(point.y >= 0, 'bucket minutes should never be negative');
         }
     }
+});
+
+test('selector refresh: changing runtimeAggregation and calling refreshRuntimeAggregationCharts() re-buckets the presence chart', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Start on the 15min aggregation with prepared points.
+    viewer.runtimeAggregation = '15min';
+    await prepareViewer(viewer, fourAwayRecords());
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+
+    const before = viewer.charts.presence.config.data.datasets;
+    assert.equal(before[1].data.length, 4, 'the 15min chart should carry four buckets');
+
+    // Switch the aggregation the way the selector listener does, then drive
+    // the PRODUCTION combined refresh path the listener invokes — not
+    // createPresenceChart() directly.
+    viewer.runtimeAggregation = 'hourly';
+    assert.equal(typeof viewer.refreshRuntimeAggregationCharts, 'function',
+        'the selector listener should call refreshRuntimeAggregationCharts()');
+    viewer.refreshRuntimeAggregationCharts();
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should still exist after the refresh');
+    const datasets = chart.config.data.datasets;
+    assert.equal(datasets.length, 3, 'the rebuilt chart should carry three datasets');
+    const [homeDs, autoDs, manualDs] = datasets;
+    assert.equal(autoDs.data.length, 1,
+        'the rebuilt chart should have a single hourly bucket, not four 15-minute buckets');
+    // Away minutes equal the summed per-record away minutes: 4 x 10 auto, 4 x 5 manual.
+    assert.equal(autoDs.data[0].y, 40, 'hourly auto-away should sum to 40 minutes');
+    assert.equal(manualDs.data[0].y, 20, 'hourly manual-away should sum to 20 minutes');
+    assert.equal(homeDs.data[0].y, 0, 'hourly home should be observed coverage (60) minus away (60) = 0');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('final-bucket marker: a transition later in the final daily bucket strokes at its event pixel', async () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.runtimeAggregation = 'daily';
+
+    await prepareViewer(viewer, fourAwayRecords());
+
+    // One structuremode transition later on the same day as the last bucket
+    // start (2025-01-01T00:00Z): 00:50 UTC.
+    const eventMs = Date.parse('2025-01-01T00:50:00Z');
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: [],
+        presenceEvents: [{ timestampMs: eventMs, structureMode: 'away' }],
+    });
+
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should exist');
+    const plugin = findPresencePlugin(chart);
+    assert.ok(plugin, 'the presence chart should carry the presenceTransitionMarkers plugin');
+
+    // Derive the x-scale limits from the CREATED chart CONFIG (the
+    // options.scales.x.min/max the chart was built with), falling back to the
+    // dataset x range when absent. The coverage model extends the domain to
+    // the last segment's coverage end, so an event inside the final bucket
+    // stays within the domain.
+    const scales = (chart.config.options && chart.config.options.scales) || {};
+    const xScale = scales.x || {};
+    let min = xScale.min;
+    let max = xScale.max;
+    if (typeof min !== 'number' || typeof max !== 'number') {
+        const xs = [];
+        for (const ds of chart.config.data.datasets) {
+            for (const point of ds.data) {
+                const ms = (point.x instanceof Date) ? point.x.getTime() : Number(point.x);
+                if (Number.isFinite(ms)) xs.push(ms);
+            }
+        }
+        min = Math.min(...xs);
+        max = Math.max(...xs);
+    }
+    assert.ok(Number.isFinite(min) && Number.isFinite(max) && max > min,
+        `the chart config should carry finite x-scale limits (got ${min}..${max})`);
+
+    const bucketStart = Date.parse('2025-01-01T00:00:00Z');
+    assert.ok(min <= bucketStart && eventMs <= max,
+        'the event must sit inside the derived x-domain');
+
+    const markerChart = makePluginChart({ min, max });
+    plugin.afterDatasetsDraw(markerChart);
+
+    // Exactly one stroke, at the pixel computed from the event timestamp
+    // relative to the derived domain. This fails if the domain were derived
+    // from bucket starts only (the event would fall outside the scale).
+    assert.equal(markerChart.ctx.strokes.length, 1,
+        `exactly one marker stroke expected for the in-final-bucket event (got ${markerChart.ctx.strokes.length})`);
+    const expectedPx = ((eventMs - min) / (max - min)) * 400;
+    const strokePx = markerChart.ctx.strokes[0];
+    assert.ok(Math.abs(strokePx - expectedPx) < 0.001,
+        `stroke should land at the event pixel ${expectedPx} (got ${strokePx})`);
+    assert.ok(strokePx >= 0 && strokePx <= 400,
+        `stroke x should be inside the chart area (got ${strokePx})`);
+    const bucketStartPx = ((bucketStart - min) / (max - min)) * 400;
+    assert.ok(strokePx > bucketStartPx,
+        `the marker must be drawn after the bucket-start pixel (stroke ${strokePx} vs bucket ${bucketStartPx})`);
+
+    assertNoConsoleErrors(ctx);
 });
 
 /* ------------------------------------------------------------------ */
