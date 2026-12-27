@@ -217,6 +217,13 @@ class NestDataViewer {
                 if (this.charts && this.charts.target) {
                     this.createTargetChart(this.getFilteredTimeSeriesData());
                 }
+                try {
+                    if (typeof this.redrawChartsWithDerivedExtras === 'function') {
+                        this.redrawChartsWithDerivedExtras();
+                    }
+                } catch (err) {
+                    // Never let a redraw failure break the toggle handler.
+                }
             });
         }
 
@@ -228,6 +235,13 @@ class NestDataViewer {
                 if (this.charts && this.charts.target) {
                     this.createTargetChart(this.getFilteredTimeSeriesData());
                 }
+                try {
+                    if (typeof this.redrawChartsWithDerivedExtras === 'function') {
+                        this.redrawChartsWithDerivedExtras();
+                    }
+                } catch (err) {
+                    // Never let a redraw failure break the toggle handler.
+                }
             });
         }
 
@@ -238,6 +252,20 @@ class NestDataViewer {
                 this.saveSetting('hideGradualAdjustments', event.target.checked);
                 if (this.charts && this.charts.target) {
                     this.createTargetChart(this.getFilteredTimeSeriesData());
+                }
+                try {
+                    if (typeof this.renderSetpointEventTable === 'function') {
+                        this.renderSetpointEventTable();
+                    }
+                } catch (err) {
+                    // Never let a table render failure break the toggle handler.
+                }
+                try {
+                    if (typeof this.redrawChartsWithDerivedExtras === 'function') {
+                        this.redrawChartsWithDerivedExtras();
+                    }
+                } catch (err) {
+                    // Never let a redraw failure break the toggle handler.
                 }
             });
         }
@@ -254,6 +282,20 @@ class NestDataViewer {
                 this.saveSetting('minSetpointDelta', value);
                 if (this.charts && this.charts.target) {
                     this.createTargetChart(this.getFilteredTimeSeriesData());
+                }
+                try {
+                    if (typeof this.renderSetpointEventTable === 'function') {
+                        this.renderSetpointEventTable();
+                    }
+                } catch (err) {
+                    // Never let a table render failure break the toggle handler.
+                }
+                try {
+                    if (typeof this.redrawChartsWithDerivedExtras === 'function') {
+                        this.redrawChartsWithDerivedExtras();
+                    }
+                } catch (err) {
+                    // Never let a redraw failure break the toggle handler.
                 }
             });
         }
