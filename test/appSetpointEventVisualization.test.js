@@ -723,7 +723,114 @@ test('renderSetpointEventTable() renders derived-only presence rows with a place
 });
 
 /* ------------------------------------------------------------------ */
-/* 8) Row-click zoom: window, activeDateRange, chart.zoomScale, inputs */
+/* 8) Canvas reuse regression: 'Canvas is already in use'              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Strict Chart stub enforcing Chart.js's single-instance-per-canvas rule:
+ * the constructor throws Error('Canvas is already in use') when the same
+ * canvas element is passed twice in a row without an intervening destroy().
+ * Returns { configs, liveCharts } where liveCharts maps canvas -> instance.
+ */
+function installStrictChartStub(ctx) {
+    const configs = [];
+    const liveCharts = new Map();
+    ctx.sandbox.Chart = class StrictChartStub {
+        constructor(canvas, config) {
+            if (liveCharts.has(canvas)) {
+                throw new Error('Canvas is already in use');
+            }
+            this.canvas = canvas;
+            this.config = config || {};
+            this.ctx = {};
+            this.chartArea = { top: 0, bottom: 0, left: 0, right: 0 };
+            this.scales = {
+                x: { getPixelForValue: () => 0 },
+                y: { getPixelForValue: () => 0 },
+            };
+            this.destroyed = false;
+            liveCharts.set(canvas, this);
+            configs.push(this.config);
+        }
+        destroy() {
+            this.destroyed = true;
+            liveCharts.delete(this.canvas);
+        }
+        update() {}
+    };
+    return { configs, liveCharts };
+}
+
+test('rebuilding the target chart on the same canvas never throws "Canvas is already in use"', () => {
+    const ctx = createAppContext();
+    assert.equal(ctx.bootError, null, 'app.js should boot without error');
+    const { configs, liveCharts } = installStrictChartStub(ctx);
+    const viewer = ctx.createViewer();
+
+    viewer.timeSeriesData = [
+        makePoint('2025-01-01T00:00:00Z'),
+        makePoint('2025-01-01T01:00:00Z'),
+    ];
+
+    // Build the initial target chart on the (stable) targetChart canvas.
+    viewer.createTargetChart(viewer.getFilteredTimeSeriesData());
+    const canvas = ctx.document.getElementById('targetChart');
+    const first = liveCharts.get(canvas);
+    assert.ok(first, 'the first chart instance is live on the canvas');
+    assert.equal(first.destroyed, false);
+
+    // Re-invoking createTargetChart directly must destroy the old instance
+    // and install a live replacement without throwing.
+    assert.doesNotThrow(() => viewer.createTargetChart(viewer.getFilteredTimeSeriesData()),
+        'createTargetChart() rebuilds without "Canvas is already in use"');
+    const second = liveCharts.get(canvas);
+    assert.ok(second && second !== first, 'a replacement chart instance is live');
+    assert.equal(second.destroyed, false);
+    assert.equal(first.destroyed, true, 'the previous instance was destroyed');
+
+    // updateTargetChart() (the single helper) is safe too, including when
+    // called repeatedly in a row.
+    assert.doesNotThrow(() => viewer.updateTargetChart(), 'updateTargetChart() does not throw');
+    const third = liveCharts.get(canvas);
+    assert.ok(third && third !== second, 'updateTargetChart() installed a live replacement');
+    assert.equal(third.destroyed, false);
+    assert.equal(second.destroyed, true);
+    assert.doesNotThrow(() => viewer.updateTargetChart(),
+        'consecutive updateTargetChart() calls stay safe');
+
+    // Drive each of the four setpoint control handlers through their change
+    // listeners; each must refresh via updateTargetChart() without throwing
+    // and still reach the table/redraw follow-ups.
+    const handlers = [
+        ['showSchedCoolingTarget', { checked: true }],
+        ['showSchedHeatingTarget', { checked: true }],
+        ['hideGradualAdjustments', { checked: true }],
+        ['minSetpointDelta', { value: '1' }],
+    ];
+    for (const [id, targetProps] of handlers) {
+        const el = ctx.document.getElementById(id);
+        const changeHandlers = el._handlers.get('change') || [];
+        assert.ok(changeHandlers.length > 0, `${id} should have a change listener`);
+        for (const fn of changeHandlers) {
+            assert.doesNotThrow(() => fn.call(el, {
+                target: Object.assign({ value: el.value, checked: el.checked }, targetProps),
+            }), `${id} handler rebuilds the target chart without throwing`);
+        }
+        const live = liveCharts.get(canvas);
+        assert.ok(live && !live.destroyed,
+            `${id} left a live target chart instance on the canvas`);
+    }
+
+    // Every rebuild captured a fresh config; the last one is the live chart.
+    assert.ok(configs.length >= 2 + handlers.length,
+        'each rebuild captured a config');
+    const latest = liveCharts.get(canvas);
+    assert.ok(latest, 'a chart instance remains live after all handlers');
+    assert.equal(latest.destroyed, false);
+});
+
+/* ------------------------------------------------------------------ */
+/* 9) Row-click zoom: window, activeDateRange, chart.zoomScale, inputs */
 /* ------------------------------------------------------------------ */
 
 test('clicking a table row zooms charts, date inputs and the table to the event window', () => {

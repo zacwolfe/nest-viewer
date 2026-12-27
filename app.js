@@ -214,8 +214,8 @@ class NestDataViewer {
             schedCoolingEl.addEventListener('change', (event) => {
                 this.showSchedCoolingTarget = event.target.checked;
                 this.saveSetting('showSchedCoolingTarget', event.target.checked);
-                if (this.charts && this.charts.target) {
-                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                if (this.charts && this.charts.target && typeof this.updateTargetChart === 'function') {
+                    this.updateTargetChart();
                 }
                 try {
                     if (typeof this.redrawChartsWithDerivedExtras === 'function') {
@@ -232,8 +232,8 @@ class NestDataViewer {
             schedHeatingEl.addEventListener('change', (event) => {
                 this.showSchedHeatingTarget = event.target.checked;
                 this.saveSetting('showSchedHeatingTarget', event.target.checked);
-                if (this.charts && this.charts.target) {
-                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                if (this.charts && this.charts.target && typeof this.updateTargetChart === 'function') {
+                    this.updateTargetChart();
                 }
                 try {
                     if (typeof this.redrawChartsWithDerivedExtras === 'function') {
@@ -250,8 +250,8 @@ class NestDataViewer {
             hideGradualEl.addEventListener('change', (event) => {
                 this.hideGradualAdjustments = event.target.checked;
                 this.saveSetting('hideGradualAdjustments', event.target.checked);
-                if (this.charts && this.charts.target) {
-                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                if (this.charts && this.charts.target && typeof this.updateTargetChart === 'function') {
+                    this.updateTargetChart();
                 }
                 try {
                     if (typeof this.renderSetpointEventTable === 'function') {
@@ -280,8 +280,8 @@ class NestDataViewer {
                 }
                 this.minSetpointDelta = value;
                 this.saveSetting('minSetpointDelta', value);
-                if (this.charts && this.charts.target) {
-                    this.createTargetChart(this.getFilteredTimeSeriesData());
+                if (this.charts && this.charts.target && typeof this.updateTargetChart === 'function') {
+                    this.updateTargetChart();
                 }
                 try {
                     if (typeof this.renderSetpointEventTable === 'function') {
@@ -4385,6 +4385,19 @@ class NestDataViewer {
         this.createTemperatureChart(timeSeriesData);
     }
 
+    updateTargetChart() {
+        // createTargetChart() also destroys any existing instance, so the
+        // double destroy here is guarded and idempotent.
+        if (this.charts && this.charts.target) {
+            try {
+                this.charts.target.destroy();
+            } catch (err) {
+                // Stub charts without destroy() must not break the refresh.
+            }
+        }
+        this.createTargetChart(this.getFilteredTimeSeriesData());
+    }
+
     createTargetChart(timeSeriesData) {
         // Pre-process data to avoid mapping during chart creation. Each point
         // carries its presence state so the tooltip can show it.
@@ -4474,6 +4487,20 @@ class NestDataViewer {
             });
         }
         
+        // Defensive: destroy any existing instance on this canvas before
+        // assigning a new Chart, or Chart.js throws 'Canvas is already in use'.
+        this.charts = this.charts || {};
+        if (this.charts.target) {
+            try {
+                if (typeof this.charts.target.destroy === 'function') {
+                    this.charts.target.destroy();
+                }
+            } catch (err) {
+                // Stub chart without a working destroy() — keep going.
+            }
+            this.charts.target = null;
+        }
+
         this.charts.target = new Chart(document.getElementById('targetChart'), {
             type: 'line',
             data: {
