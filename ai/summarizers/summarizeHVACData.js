@@ -13,6 +13,185 @@
      */
 
     const DEFAULT_GAP_TOLERANCE_MINUTES = 35;
+    const DEFAULT_PRESENCE_INTERVAL_MS = 900000;
+    const DEFAULT_SETPOINT_MIN_DELTA = 0.5;
+
+    /**
+     * Resolve the canonical presence helpers. Browser script order loads
+     * presenceUtils.js before this file, so prefer globalScope.PresenceUtils;
+     * in Node fall back to a lazy require (presenceUtils.js lives at the repo
+     * root). Degrades to null only if the module genuinely cannot be loaded —
+     * never throws.
+     */
+    let cachedPresenceUtils;
+    let presenceUtilsResolved = false;
+
+    function resolvePresenceUtils() {
+        if (presenceUtilsResolved) {
+            return cachedPresenceUtils;
+        }
+        presenceUtilsResolved = true;
+        if (globalScope && globalScope.PresenceUtils) {
+            cachedPresenceUtils = globalScope.PresenceUtils;
+            return cachedPresenceUtils;
+        }
+        try {
+            cachedPresenceUtils = require('../../presenceUtils');
+        } catch (error) {
+            cachedPresenceUtils = null;
+        }
+        return cachedPresenceUtils;
+    }
+
+    function emptyPresenceBreakdown() {
+        return {
+            homeHours: 0,
+            autoAwayHours: 0,
+            manualAwayHours: 0,
+            awayEpisodeCount: 0,
+            avgAwayEpisodeMinutes: null,
+            longestAwayEpisodeMinutes: null,
+            awayHeatingSetpoint: null,
+            awayCoolingSetpoint: null,
+            homePercentOfTime: null
+        };
+    }
+
+    function emptySetpointChanges(minDelta) {
+        return {
+            manualOverrideCount: 0,
+            scheduledCount: 0,
+            awayTransitionCount: 0,
+            gradualCount: 0,
+            modeCount: 0,
+            totalCount: 0,
+            // Threshold applied to target deltas, in the record's native
+            // temperature unit (unconverted).
+            minDelta
+        };
+    }
+
+    /**
+     * Presence breakdown over the windowed records, derived with the canonical
+     * PresenceUtils helpers (buildPresenceSpans + presenceStateFromRecord).
+     */
+    function buildPresenceBreakdown(records, options = {}) {
+        const presenceUtils = resolvePresenceUtils();
+        if (!presenceUtils || typeof presenceUtils.buildPresenceSpans !== 'function') {
+            return emptyPresenceBreakdown();
+        }
+
+        const defaultIntervalMs = Number.isFinite(options.defaultIntervalMs)
+            ? options.defaultIntervalMs
+            : DEFAULT_PRESENCE_INTERVAL_MS;
+        const spans = presenceUtils.buildPresenceSpans(records, { defaultIntervalMs });
+
+        let homeMs = 0;
+        let autoAwayMs = 0;
+        let manualAwayMs = 0;
+        const awayEpisodeMinutes = [];
+
+        spans.forEach(span => {
+            const durationMs = Math.max(0, span.endMs - span.startMs);
+            if (span.state === 'home') {
+                homeMs += durationMs;
+            } else {
+                // auto-away / manual-away (any non-home state counts as away)
+                if (span.state === 'auto-away') {
+                    autoAwayMs += durationMs;
+                } else if (span.state === 'manual-away') {
+                    manualAwayMs += durationMs;
+                }
+                awayEpisodeMinutes.push(durationMs / 60000);
+            }
+        });
+
+        const totalMs = homeMs + autoAwayMs + manualAwayMs;
+        const toHours = ms => ms / 3600000;
+
+        // Away setpoints: first finite away_heating_temp / away_cooling_temp
+        // found on the windowed records (null when absent).
+        let awayHeatingSetpoint = null;
+        let awayCoolingSetpoint = null;
+        for (let i = 0; i < records.length; i += 1) {
+            if (presenceUtils.presenceStateFromRecord(records[i]) === 'home') {
+                continue;
+            }
+            if (awayHeatingSetpoint === null) {
+                const heating = Number(records[i].away_heating_temp);
+                if (Number.isFinite(heating)) {
+                    awayHeatingSetpoint = heating;
+                }
+            }
+            if (awayCoolingSetpoint === null) {
+                const cooling = Number(records[i].away_cooling_temp);
+                if (Number.isFinite(cooling)) {
+                    awayCoolingSetpoint = cooling;
+                }
+            }
+            if (awayHeatingSetpoint !== null && awayCoolingSetpoint !== null) {
+                break;
+            }
+        }
+
+        return {
+            homeHours: round(toHours(homeMs)),
+            autoAwayHours: round(toHours(autoAwayMs)),
+            manualAwayHours: round(toHours(manualAwayMs)),
+            awayEpisodeCount: awayEpisodeMinutes.length,
+            avgAwayEpisodeMinutes: awayEpisodeMinutes.length
+                ? round(average(awayEpisodeMinutes))
+                : null,
+            longestAwayEpisodeMinutes: awayEpisodeMinutes.length
+                ? round(Math.max(...awayEpisodeMinutes))
+                : null,
+            awayHeatingSetpoint,
+            awayCoolingSetpoint,
+            homePercentOfTime: totalMs > 0 ? round((homeMs / totalMs) * 100) : null
+        };
+    }
+
+    /**
+     * Setpoint-change counts derived with the canonical
+     * PresenceUtils.deriveSetpointEvents classification (which already prefers
+     * away counters over schedule comparison and treats null<->number target
+     * changes as mode changes). minDelta is in the record's native temperature
+     * unit (unconverted).
+     */
+    function buildSetpointChanges(records, options = {}) {
+        const minDelta = Number.isFinite(options.setpointMinDelta)
+            ? options.setpointMinDelta
+            : DEFAULT_SETPOINT_MIN_DELTA;
+        const presenceUtils = resolvePresenceUtils();
+        if (!presenceUtils || typeof presenceUtils.deriveSetpointEvents !== 'function') {
+            return emptySetpointChanges(minDelta);
+        }
+
+        const events = presenceUtils.deriveSetpointEvents(records, { minDelta });
+        const counts = {
+            manual: 0,
+            scheduled: 0,
+            away: 0,
+            gradual: 0,
+            mode: 0
+        };
+
+        events.forEach(event => {
+            if (Object.prototype.hasOwnProperty.call(counts, event.source)) {
+                counts[event.source] += 1;
+            }
+        });
+
+        return {
+            manualOverrideCount: counts.manual,
+            scheduledCount: counts.scheduled,
+            awayTransitionCount: counts.away,
+            gradualCount: counts.gradual,
+            modeCount: counts.mode,
+            totalCount: events.length,
+            minDelta
+        };
+    }
 
     function toFiniteNumbers(values) {
         // Exclude null/undefined/'' explicitly: Number(null) and Number('')
@@ -289,7 +468,9 @@
             breakdownGranularity: 'weekly',
             breakdownBucketCount: 0,
             periodBreakdown: [],
-            weeklyBreakdown: []
+            weeklyBreakdown: [],
+            presenceBreakdown: emptyPresenceBreakdown(),
+            setpointChanges: emptySetpointChanges(DEFAULT_SETPOINT_MIN_DELTA)
         };
     }
 
@@ -408,7 +589,13 @@
             periodBreakdown,
             // Retained for backward compatibility; equals periodBreakdown when
             // granularity is weekly, otherwise empty.
-            weeklyBreakdown: breakdownGranularity === 'weekly' ? periodBreakdown : []
+            weeklyBreakdown: breakdownGranularity === 'weekly' ? periodBreakdown : [],
+            presenceBreakdown: buildPresenceBreakdown(windowedRecords, {
+                defaultIntervalMs: Number.isFinite(options.defaultIntervalMs)
+                    ? options.defaultIntervalMs
+                    : DEFAULT_PRESENCE_INTERVAL_MS
+            }),
+            setpointChanges: buildSetpointChanges(windowedRecords, options)
         };
     }
 
