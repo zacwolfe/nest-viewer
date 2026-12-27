@@ -2227,6 +2227,9 @@ class NestDataViewer {
         const optionalTemp = (value) => (value === null || value === undefined) ? null : this.getTemperatureForDisplay(value);
         return {
             x: d.timestamp,
+            // Unit the temperature fields below were converted to, so
+            // consumers can verify a cached point matches the active unit.
+            tempUnit: this.temperatureUnit,
             indoorTemp: this.getTemperatureForDisplay(d.indoor_temp),
             outdoorTemp: this.getTemperatureForDisplay(d.outdoor_temp),
             coolingTarget: this.getTemperatureForDisplay(d.cooling_target),
@@ -3153,8 +3156,12 @@ class NestDataViewer {
     }
 
     // Away heating/cooling setpoints from the current records (falling back
-    // to the latest prepared point / filtered extras). Raw values are
-    // converted with getTemperatureForDisplay() into the active display unit.
+    // to the latest in-window prepared point / filtered extras). The selected
+    // raw records are the single raw source, converted exactly once with
+    // getTemperatureForDisplay() into the active display unit. Every fallback
+    // is range-restricted to the active coverage window AND unit-verified
+    // (its stamped unit must equal this.temperatureUnit) before it is
+    // accepted; a mismatched point is skipped entirely, never converted.
     // Returns { heatingTemp, coolingTemp } with null for missing sides.
     getAwaySetpointsForStats(records) {
         let heating = null;
@@ -3166,11 +3173,37 @@ class NestDataViewer {
         let heatingIsRaw = false;
         let coolingIsRaw = false;
         const list = Array.isArray(records) ? records : [];
+        const window = this.getPresenceCoverageWindow();
+        const windowStart = (window && typeof window.startMs === 'number' && isFinite(window.startMs)) ? window.startMs : null;
+        const windowEnd = (window && typeof window.endMs === 'number' && isFinite(window.endMs)) ? window.endMs : null;
+        // True when a timestamp (Date / number / parseable string) lies inside
+        // the active window; always true when the window has no bounds.
+        const inWindow = (ts) => {
+            if (windowStart === null && windowEnd === null) return true;
+            let ms = null;
+            if (ts instanceof Date) {
+                ms = ts.getTime();
+            } else if (typeof ts === 'number') {
+                ms = ts;
+            } else if (ts !== undefined && ts !== null) {
+                const parsed = Date.parse(String(ts));
+                if (!isNaN(parsed)) ms = parsed;
+            }
+            if (ms === null || !isFinite(ms)) return false;
+            if (windowStart !== null && ms < windowStart) return false;
+            if (windowEnd !== null && ms > windowEnd) return false;
+            return true;
+        };
+        const recordInWindow = (rec) => inWindow(rec.timestamp !== undefined && rec.timestamp !== null ? rec.timestamp : rec.ms);
 
-        // Preferred: the latest record carrying either away setpoint.
+        // Preferred: the latest in-window record carrying either away
+        // setpoint. Out-of-selection records can never supply a setpoint.
+        // Raw values stay unconverted here and get exactly one conversion at
+        // the end.
         for (let i = list.length - 1; i >= 0; i--) {
             const rec = list[i];
             if (!rec || typeof rec !== 'object') continue;
+            if (!recordInWindow(rec)) continue;
             if (heating === null && typeof rec.away_heating_temp === 'number' && isFinite(rec.away_heating_temp)) {
                 heating = rec.away_heating_temp;
                 heatingIsRaw = true;
@@ -3182,11 +3215,15 @@ class NestDataViewer {
             if (heating !== null && cooling !== null) break;
         }
 
-        // Fallback: the latest prepared point (already display-converted).
+        // Fallback: the latest in-window prepared point whose stamped tempUnit
+        // matches the active display unit (already display-converted; never
+        // convert a mismatched point — skip it entirely).
         if ((heating === null || cooling === null) && Array.isArray(this.timeSeriesData) && this.timeSeriesData.length > 0) {
             for (let i = this.timeSeriesData.length - 1; i >= 0; i--) {
                 const point = this.timeSeriesData[i];
                 if (!point || typeof point !== 'object') continue;
+                if (point.tempUnit !== this.temperatureUnit) continue;
+                if (!inWindow(point.x)) continue;
                 if (heating === null && typeof point.awayHeatingTemp === 'number' && isFinite(point.awayHeatingTemp)) {
                     heating = point.awayHeatingTemp;
                     heatingIsRaw = false;
@@ -3200,15 +3237,18 @@ class NestDataViewer {
         }
 
         // Fallback: the filtered extras bundle (if it carries setpoints).
-        // Extras are produced from the same prepared conversion, so treat
-        // them as already display-unit and do not convert again.
+        // Accept an entry only when its stamped unit (tempUnit or unit) equals
+        // the active display unit; otherwise skip it — never convert it.
         if (heating === null || cooling === null) {
             try {
                 const extras = this.getFilteredChartExtras();
                 const source = extras && Array.isArray(extras.awaySetpoints) ? extras.awaySetpoints : null;
                 if (source && source.length > 0) {
-                    const last = source[source.length - 1];
-                    if (last && typeof last === 'object') {
+                    for (let i = source.length - 1; i >= 0; i--) {
+                        const last = source[i];
+                        if (!last || typeof last !== 'object') continue;
+                        const stampedUnit = (last.tempUnit !== undefined && last.tempUnit !== null) ? last.tempUnit : last.unit;
+                        if (stampedUnit !== this.temperatureUnit) continue;
                         if (heating === null && typeof last.awayHeatingTemp === 'number' && isFinite(last.awayHeatingTemp)) {
                             heating = last.awayHeatingTemp;
                             heatingIsRaw = false;
@@ -3217,6 +3257,7 @@ class NestDataViewer {
                             cooling = last.awayCoolingTemp;
                             coolingIsRaw = false;
                         }
+                        if (heating !== null && cooling !== null) break;
                     }
                 }
             } catch (err) {
@@ -4018,12 +4059,15 @@ class NestDataViewer {
             manualAwayData.push({ x: new Date(entry.x), y: Math.max(0, entry.manualAwayMs / 60000) });
         }
 
-        // X-domain: min covers BOTH the first covered segment start and every
-        // plotted bucket start (bars are drawn at entry.x, so a mid-bucket
-        // filter start must not clip the first bar), while max is the last
-        // covered end so an exact transition inside the final bucket stays
-        // within the scale range for the presenceTransitionMarkers plugin.
-        // Uses the bucketed (filter-clipped) segments.
+        // X-domain: min covers the first covered segment start, every plotted
+        // bucket start (bars are drawn at entry.x, so a mid-bucket filter
+        // start must not clip the first bar), the active window start, and any
+        // in-range presence transition timestamps; max covers the last covered
+        // end, the active window end, and any in-range presence transition
+        // timestamps. That guarantees every timestamp the
+        // presenceTransitionMarkers plugin draws lies inside the scale range
+        // (the plugin's own min/max skip stays unchanged). Uses the bucketed
+        // (filter-clipped) segments.
         let domainMin = null;
         let domainMax = null;
         for (const entry of bucketed.values()) {
@@ -4038,6 +4082,41 @@ class NestDataViewer {
         // first covered segment / active-filter start. domainMin therefore
         // takes min(coverageStart, entry.x) per bucket above, and must NOT be
         // reverted to the coverageStart-only form.
+        // Fold in the active filter window bounds so the scale always spans
+        // the selection even when coverage is sparse.
+        const window = this.getPresenceCoverageWindow();
+        const windowStart = (window && typeof window.startMs === 'number' && isFinite(window.startMs)) ? window.startMs : null;
+        const windowEnd = (window && typeof window.endMs === 'number' && isFinite(window.endMs)) ? window.endMs : null;
+        if (windowStart !== null) {
+            domainMin = (domainMin === null) ? windowStart : Math.min(domainMin, windowStart);
+        }
+        if (windowEnd !== null) {
+            domainMax = (domainMax === null) ? windowEnd : Math.max(domainMax, windowEnd);
+        }
+        // Fold in in-range presence transition timestamps so a transition
+        // inside the selection is never clipped by bucket starts. Malformed
+        // extras must never throw or widen the domain.
+        try {
+            const extras = this.getFilteredChartExtras();
+            const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
+            for (const ev of events) {
+                if (!ev || typeof ev !== 'object') continue;
+                let ms = null;
+                if (typeof ev.timestampMs === 'number' && isFinite(ev.timestampMs)) {
+                    ms = ev.timestampMs;
+                } else if (ev.timestamp !== undefined && ev.timestamp !== null) {
+                    const parsed = (ev.timestamp instanceof Date) ? ev.timestamp.getTime() : Date.parse(String(ev.timestamp));
+                    if (!isNaN(parsed)) ms = parsed;
+                }
+                if (ms === null || !isFinite(ms)) continue;
+                if (windowStart !== null && ms < windowStart) continue;
+                if (windowEnd !== null && ms > windowEnd) continue;
+                domainMin = (domainMin === null) ? ms : Math.min(domainMin, ms);
+                domainMax = (domainMax === null) ? ms : Math.max(domainMax, ms);
+            }
+        } catch (err) {
+            // Extras unavailable; keep the bucket/window-derived domain.
+        }
         const xScaleOptions = { stacked: true };
         if (domainMin !== null && domainMax !== null && isFinite(domainMin) && isFinite(domainMax)) {
             xScaleOptions.min = domainMin;
