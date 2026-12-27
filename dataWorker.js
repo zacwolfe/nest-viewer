@@ -1,5 +1,17 @@
 // Web Worker for processing large datasets
 
+// Guarded bootstrap: load shared presence/setpoint helpers when available.
+try {
+    if (typeof importScripts === 'function' && typeof PresenceUtils === 'undefined') {
+        importScripts('presenceUtils.js');
+    }
+} catch (e) {}
+
+function getPresenceUtils() {
+    return (typeof globalThis !== 'undefined' && globalThis.PresenceUtils) ||
+        (typeof PresenceUtils !== 'undefined' ? PresenceUtils : null);
+}
+
 // Timezone-aware bucketing helpers (mirrors app.js) so aggregation reflects the
 // thermostat's local time from the data's `time_zone` field rather than UTC.
 function getZonedParts(ms, timeZone) {
@@ -191,7 +203,27 @@ class DataProcessor {
             indoorHumidity: d.indoor_humidity,
             outdoorHumidity: d.outdoor_humidity,
             coolingTime: d.cooling_time / 60, // Convert to minutes
-            heatingTime: d.heating_time / 60  // Convert to minutes
+            heatingTime: d.heating_time / 60, // Convert to minutes
+            autoAwayTime: (typeof d.auto_away_time === 'number' && Number.isFinite(d.auto_away_time))
+                ? d.auto_away_time : 0,
+            manualAwayTime: (typeof d.manual_away_time === 'number' && Number.isFinite(d.manual_away_time))
+                ? d.manual_away_time : 0,
+            presenceState: (() => {
+                const pu = getPresenceUtils();
+                if (pu && typeof pu.presenceStateFromRecord === 'function') {
+                    return pu.presenceStateFromRecord(d);
+                }
+                // Inline fallback: identical manual > auto > home precedence.
+                const manual = (typeof d.manual_away_time === 'number' && Number.isFinite(d.manual_away_time)) ? d.manual_away_time : 0;
+                const auto = (typeof d.auto_away_time === 'number' && Number.isFinite(d.auto_away_time)) ? d.auto_away_time : 0;
+                if (manual !== 0) return 'manual-away';
+                if (auto !== 0) return 'auto-away';
+                return 'home';
+            })(),
+            schedHeatingTarget: this.convertTemperature(d.sched_heating_target, temperatureUnit),
+            schedCoolingTarget: this.convertTemperature(d.sched_cooling_target, temperatureUnit),
+            awayHeatingTemp: this.convertTemperature(d.away_heating_temp, temperatureUnit),
+            awayCoolingTemp: this.convertTemperature(d.away_cooling_temp, temperatureUnit)
         }));
     }
 }
@@ -271,15 +303,27 @@ self.onmessage = function(e) {
                 });
                 break;
                 
-            case 'prepareChartData':
-                const { rawData, temperatureUnit } = data;
+            case 'prepareChartData': {
+                const { rawData, temperatureUnit, presenceEvents = [], currentTraits = {} } = data || {};
                 const timeSeriesData = DataProcessor.prepareTimeSeriesData(rawData, temperatureUnit);
-                
+                const utils = getPresenceUtils();
+                const setpointEvents = (utils && typeof utils.deriveSetpointEvents === 'function')
+                    ? utils.deriveSetpointEvents(rawData)
+                    : [];
+                const presenceSpans = (utils && typeof utils.buildPresenceSpans === 'function')
+                    ? utils.buildPresenceSpans(rawData)
+                    : [];
+
                 self.postMessage({
                     type: 'chartDataReady',
-                    data: timeSeriesData
+                    data: timeSeriesData,
+                    setpointEvents,
+                    presenceSpans,
+                    presenceEvents: Array.isArray(presenceEvents) ? presenceEvents : [],
+                    currentTraits: (currentTraits && typeof currentTraits === 'object') ? currentTraits : {}
                 });
                 break;
+            }
                 
             case 'aggregateRuntime':
                 const { runtimeData, aggregationType, timeZone: runtimeTz } = data;
