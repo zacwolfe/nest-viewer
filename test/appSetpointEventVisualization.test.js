@@ -517,6 +517,8 @@ test('setpointMarkers plugin draws nothing for a heat-only mode diff bundle', ()
 
     assert.equal(chart.$setpointMarkers.length, 0,
         'a mode-only bundle produces zero markers');
+    assert.equal(chart.ctx.strokes.length, 0,
+        'no tick stroke is drawn for the null-to-number mode diff');
     assert.equal(chart.ctx.arcs.length, 0,
         'no colored arc is drawn for the null-to-number mode diff');
     assert.equal(chart.ctx.fills.length, 0,

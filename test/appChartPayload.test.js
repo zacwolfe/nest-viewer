@@ -130,9 +130,25 @@ function countOverlappingSpans(spans, startMs, endMs) {
         && span.endMs >= startMs && span.startMs <= endMs).length;
 }
 
-/** Count setpoint events whose timestamp falls inside [startMs, endMs]. */
-function countInRangeSetpoints(events, startMs, endMs) {
+/**
+ * Count setpoint events whose timestamp falls inside [startMs, endMs] AND
+ * that satisfy the same visibility rules as viewer.getVisibleSetpointEvents()
+ * (source !== 'mode', non-null from/to, gradual hidden when
+ * hideGradualAdjustments is set, |delta| below the effective min delta
+ * dropped). The setpointMarkers tick pass paints only these events, so this
+ * mirrors the strokes the plugin may draw.
+ */
+function countInRangeSetpoints(viewer, events, startMs, endMs) {
+    const minDelta = viewer.getEffectiveMinSetpointDelta();
+    const hideGradual = !!viewer.hideGradualAdjustments;
     return events.filter(event => {
+        if (!event || typeof event !== 'object') return false;
+        if (event.source === 'mode') return false;
+        if (event.from === null || event.from === undefined) return false;
+        if (event.to === null || event.to === undefined) return false;
+        if (hideGradual && event.source === 'gradual') return false;
+        const delta = event.delta;
+        if (typeof delta === 'number' && isFinite(delta) && Math.abs(delta) < minDelta) return false;
         const ms = typeof event.timestampMs === 'number'
             ? event.timestampMs
             : Date.parse(event.timestamp);
@@ -1367,7 +1383,7 @@ test('retained presence/setpoint plugins render the zoomed window and charts red
     const expectedFullFills = countOverlappingSpans(
         fullExtras.presenceSpans, firstRecordMs, lastRecordMs);
     const expectedFullStrokes = countInRangeSetpoints(
-        fullExtras.setpointEvents, firstRecordMs, lastRecordMs);
+        viewer, fullExtras.setpointEvents, firstRecordMs, lastRecordMs);
     assert.ok(expectedFullFills > 0, 'the full window should overlap at least one presence span');
     assert.ok(expectedFullStrokes > 0, 'the full window should contain setpoint events');
     assert.equal(fakeFull.ctx.fills.length, expectedFullFills,
@@ -1404,7 +1420,7 @@ test('retained presence/setpoint plugins render the zoomed window and charts red
     const expectedZoomFills = countOverlappingSpans(
         zoomExtras.presenceSpans, middleStartMs, middleEndMs);
     const expectedZoomStrokes = countInRangeSetpoints(
-        zoomExtras.setpointEvents, middleStartMs, middleEndMs);
+        viewer, zoomExtras.setpointEvents, middleStartMs, middleEndMs);
     assert.equal(fakeZoom.ctx.fills.length, expectedZoomFills,
         'zoomed shading fills should match the spans overlapping the zoom window');
     assert.ok(fakeZoom.ctx.fills.length < fullFillCount,
@@ -1437,7 +1453,7 @@ test('retained presence/setpoint plugins render the zoomed window and charts red
         countOverlappingSpans(reZoomExtras.presenceSpans, middleStartMs, middleEndMs),
         'retained plugins should draw only the zoom window after a zoom-range change');
     assert.equal(fakeZoomAgain.ctx.strokes.length,
-        countInRangeSetpoints(reZoomExtras.setpointEvents, middleStartMs, middleEndMs),
+        countInRangeSetpoints(viewer, reZoomExtras.setpointEvents, middleStartMs, middleEndMs),
         'retained markers should draw only the zoom-window setpoint events after a zoom-range change');
     for (const fill of fakeZoomAgain.ctx.fills) {
         assert.ok(fill.x >= 0 && fill.x + fill.w <= 400,
@@ -1457,7 +1473,7 @@ test('retained presence/setpoint plugins render the zoomed window and charts red
         countOverlappingSpans(interactionExtras.presenceSpans, middleStartMs, middleEndMs),
         'retained plugins should stay restricted to the interaction window');
     assert.equal(fakeInteraction.ctx.strokes.length,
-        countInRangeSetpoints(interactionExtras.setpointEvents, middleStartMs, middleEndMs),
+        countInRangeSetpoints(viewer, interactionExtras.setpointEvents, middleStartMs, middleEndMs),
         'retained markers should stay restricted to the interaction window');
     for (const fill of fakeInteraction.ctx.fills) {
         assert.ok(fill.x >= 0 && fill.x + fill.w <= 400,

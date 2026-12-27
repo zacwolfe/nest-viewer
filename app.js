@@ -3786,18 +3786,25 @@ class NestDataViewer {
                     const viewMin = xScale.min;
                     const viewMax = xScale.max;
 
-                    // Pass 1: one tick stroke per in-range event from the
-                    // filtered bundle — every event, including mode events
-                    // with null from/to, so the stroke count always matches
-                    // the in-range setpoint-event count exactly.
-                    const extras = viewer.getFilteredChartExtras();
-                    const allEvents = (extras && Array.isArray(extras.setpointEvents)) ? extras.setpointEvents : [];
+                    // Single authoritative visibility filter: both the tick
+                    // pass and the colored-dot pass draw from this array only,
+                    // so no event excluded by the filter (mode events, null
+                    // endpoints, hidden gradual, |delta| < minDelta) can ever
+                    // produce a stroke/lineTo/arc/fill.
+                    const events = viewer.getVisibleSetpointEvents();
 
+                    // Pass 1: one tick stroke per visible in-range event.
                     ctx.save();
                     ctx.strokeStyle = 'rgba(46, 204, 113, 0.85)';
                     ctx.lineWidth = 2;
-                    allEvents.forEach((event) => {
+                    events.forEach((event) => {
                         if (!event || typeof event !== 'object') return;
+                        // Defensive: never paint mode events or null endpoints
+                        // even if a hand-built list slips through.
+                        if (event.source === 'mode') return;
+                        if (event.from === null || event.from === undefined) return;
+                        if (event.to === null || event.to === undefined) return;
+
                         const tsMs = viewer.getSetpointEventTimestampMs(event);
                         if (tsMs === null) return;
                         if (typeof viewMin === 'number' && tsMs < viewMin) return;
@@ -3813,13 +3820,9 @@ class NestDataViewer {
                     });
                     ctx.restore();
 
-                    // Pass 2: source-colored dots + hitboxes for the visible
-                    // (non-mode, delta-filtered) events. arc/fill are feature-
-                    // detected so recording/stub contexts without them never
-                    // throw.
-                    const events = viewer.getVisibleSetpointEvents();
-                    if (!events.length) return;
-
+                    // Pass 2: source-colored dots + hitboxes for the same
+                    // visible events. arc/fill are feature-detected so
+                    // recording/stub contexts without them never throw.
                     ctx.save();
 
                     events.forEach((event) => {
