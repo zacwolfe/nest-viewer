@@ -327,6 +327,14 @@
             cursor: crosshair;
         }
 
+        .chart-note {
+            margin-top: 12px;
+            color: #666;
+            font-size: 0.86rem;
+            line-height: 1.5;
+            text-align: center;
+        }
+
         .chart-wrapper:hover {
             box-shadow: 0 2px 8px rgba(102, 126, 234, 0.2);
             border-radius: 10px;
@@ -1444,6 +1452,41 @@
             </div>
         </div>
 
+        <section id="presenceStatsCard" class="stats-grid" style="display: none;">
+            <div class="stat-card">
+                <div class="stat-value" id="presenceTimeHome">-</div>
+                <div class="stat-label">% Time Home</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceAutoAwayHours">-</div>
+                <div class="stat-label">Auto-Away Hours</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceManualAwayHours">-</div>
+                <div class="stat-label">Manual-Away Hours</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceAwayEpisodes">-</div>
+                <div class="stat-label">Away Episodes</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceAvgAwayDuration">-</div>
+                <div class="stat-label">Avg Away Duration</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceLongestAwayDuration">-</div>
+                <div class="stat-label">Longest Away Duration</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceLastChange">-</div>
+                <div class="stat-label">Last Presence Change</div>
+            </div>
+            <div class="stat-card" id="presenceAwaySetpointsRow" style="display: none;">
+                <div class="stat-value" id="presenceAwaySetpoints">-</div>
+                <div class="stat-label">Away Heating / Cooling Setpoints</div>
+            </div>
+        </section>
+
         <div id="chartsSection" class="charts-section" style="display: none;">
             <div class="chart-container">
                 <h3 class="chart-title">🌡️ Temperature Analysis</h3>
@@ -1514,6 +1557,14 @@
                 <div class="chart-wrapper">
                     <canvas id="correlationChart"></canvas>
                 </div>
+            </div>
+
+            <div class="chart-container">
+                <h3 class="chart-title">🏠 Presence / Away</h3>
+                <div class="chart-wrapper">
+                    <canvas id="presenceChart"></canvas>
+                </div>
+                <p class="chart-note" id="presenceCoverageNote">Presence transitions come from homeaway_history, which covers only the last ~30 days of this export. Home / auto-away / manual-away time is derived from the HVAC runtime away counters.</p>
             </div>
 
             <div id="aiSection" class="chart-container" style="margin-top: 30px;">
