@@ -1519,3 +1519,172 @@ test('away setpoints from already display-unit prepared points are not converted
         assertNoConsoleErrors(ctx);
     }
 });
+
+/* ------------------------------------------------------------------ */
+/* 11) Appended regressions: mid-bucket daily first bucket inside the */
+/*     x-domain (presence_domain_clips_first_bucket), and no          */
+/*     aggregateRuntime re-request from the runtimeAggregated handler  */
+/*     (runtime_aggregated_presence_refresh_loop)                     */
+/* ------------------------------------------------------------------ */
+
+test('daily aggregation with a mid-bucket date filter keeps the first daily bucket inside the x-domain', async () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.runtimeAggregation = 'daily';
+
+    // Four 15-minute records starting MID-DAY (14:30 UTC), each carrying away
+    // counters so the daily bucket is non-empty: 4 x (auto 10 + manual 5).
+    const records = [
+        makeRecord({ interval_start: '2025-01-01T14:30:00Z', auto_away_time: 600, manual_away_time: 300 }),
+        makeRecord({ interval_start: '2025-01-01T14:45:00Z', auto_away_time: 600, manual_away_time: 300 }),
+        makeRecord({ interval_start: '2025-01-01T15:00:00Z', auto_away_time: 600, manual_away_time: 300 }),
+        makeRecord({ interval_start: '2025-01-01T15:15:00Z', auto_away_time: 600, manual_away_time: 300 }),
+    ];
+    await prepareViewer(viewer, records);
+
+    // Active date filter starting mid-bucket: 14:30 -> 15:30 UTC. The daily
+    // bucket for 2025-01-01 starts at 00:00 UTC, far below the filter start.
+    const filterStartMs = Date.parse('2025-01-01T14:30:00Z');
+    const filterEndMs = Date.parse('2025-01-01T15:30:00Z');
+    viewer.activeDateRange = { startMs: filterStartMs, endMs: filterEndMs };
+
+    viewer.createPresenceChart(viewer.getFilteredTimeSeriesData());
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should exist after createPresenceChart()');
+    const xScale = ((chart.config.options || {}).scales || {}).x || {};
+    assert.equal(typeof xScale.min, 'number',
+        `the chart config should carry a numeric x-scale min (got ${xScale.min})`);
+    assert.equal(typeof xScale.max, 'number',
+        `the chart config should carry a numeric x-scale max (got ${xScale.max})`);
+
+    // The first plotted bucket is the daily bucket for 2025-01-01, drawn at
+    // its bucket start (00:00 UTC). Under the old bucket-start-clipped domain
+    // (min = filter start 14:30) this bar fell OUTSIDE the scale; the domain
+    // must cover every plotted bucket x.
+    const datasets = chart.config.data.datasets;
+    assert.equal(datasets.length, 3, 'the presence chart should carry three datasets');
+    const [homeDs, autoDs, manualDs] = datasets;
+    assert.equal(autoDs.data.length, 1, 'the four records should collapse into one daily bucket');
+    const firstBucketMs = (autoDs.data[0].x instanceof Date)
+        ? autoDs.data[0].x.getTime()
+        : Number(autoDs.data[0].x);
+    assert.ok(firstBucketMs >= xScale.min,
+        `the first plotted bucket x (${firstBucketMs}) must be >= xScale.min (${xScale.min})`);
+    assert.ok(firstBucketMs <= xScale.max,
+        `the first plotted bucket x (${firstBucketMs}) must be <= xScale.max (${xScale.max})`);
+
+    // The bucket is plotted, not dropped: it still carries the summed away
+    // minutes for the fixture (4 x 10 auto, 4 x 5 manual; home = 60 - 60 = 0).
+    assert.equal(autoDs.data[0].y, 40, 'the daily bucket should carry 4 x 10 = 40 auto-away minutes');
+    assert.equal(manualDs.data[0].y, 20, 'the daily bucket should carry 4 x 5 = 20 manual-away minutes');
+    assert.equal(homeDs.data[0].y, 0, 'home should be observed coverage (60) minus away (60) = 0');
+
+    // Final-bucket marker contract intact: the x-domain max still covers the
+    // last record's covered end (15:15 + 15-minute spacing = 15:30 UTC), so a
+    // transition inside the final bucket stays within the scale range.
+    const lastRecordEndMs = Date.parse('2025-01-01T15:15:00Z') + 15 * 60 * 1000;
+    assert.ok(xScale.max >= lastRecordEndMs,
+        `xScale.max (${xScale.max}) must cover the final record's covered end (${lastRecordEndMs})`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('runtimeAggregated handler rebuilds the presence chart without re-requesting aggregateRuntime from the worker', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // The harness document caches stub elements by id, so #presenceChart is
+    // always reachable; updatePresenceChart()/createPresenceChart() rely on it.
+    const canvas = ctx.sandbox.document.getElementById('presenceChart');
+    assert.ok(canvas, 'the stub document should provide a #presenceChart element');
+
+    // 1500 raw 15-minute records (first four carry away counters) so the
+    // filtered series exceeds the >1000-point worker threshold and any
+    // createRuntimeChart() call would take the dataWorker.postMessage path.
+    const bigRecords = [];
+    const bigBaseMs = Date.parse('2025-01-01T00:00:00Z');
+    for (let i = 0; i < 1500; i += 1) {
+        const iso = new Date(bigBaseMs + i * 15 * 60 * 1000).toISOString();
+        const away = i < 4 ? { auto_away_time: 600, manual_away_time: 300 } : {};
+        bigRecords.push(makeRecord(Object.assign({ interval_start: iso }, away)));
+    }
+    await prepareViewer(viewer, bigRecords);
+
+    assert.ok(viewer.getFilteredTimeSeriesData().length > 1000,
+        'the filtered series should exceed the 1000-point worker threshold');
+
+    // Recording dataWorker stub: every postMessage is captured.
+    const posted = [];
+    viewer.dataWorker = { postMessage: (msg) => { posted.push(msg); } };
+    viewer.showLoading = () => {};
+
+    // Dispatch ONE synthetic runtimeAggregated worker message into the real
+    // handler. The payload shape matches handleWorkerMessage()'s destructuring
+    // ({ type, data, aggregationType }) and the worker's own reply contract.
+    const aggregatedRuntime = [
+        { x: new Date(Date.parse('2025-01-01T00:00:00Z')), coolingTime: 2, heatingTime: 3 },
+    ];
+    viewer.handleWorkerMessage({
+        type: 'runtimeAggregated',
+        data: aggregatedRuntime,
+        aggregationType: '15min',
+    });
+
+    // Zero aggregateRuntime re-requests from the handler: the presence rebuild
+    // must never re-enter the worker (the old loop re-posted here forever).
+    assert.equal(posted.length, 0,
+        `the runtimeAggregated handler must not post any worker message (got ${posted.length}: ${JSON.stringify(posted.map((m) => m && m.type))})`);
+
+    // ...while the presence chart IS rebuilt from the current filtered series
+    // (1500 fifteen-minute buckets; the first four carry the away counters).
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the runtimeAggregated handler should rebuild viewer.charts.presence');
+    assert.equal(chart.config.data.datasets.length, 3,
+        'the rebuilt presence chart should carry three datasets');
+    const [homeDs, autoDs, manualDs] = chart.config.data.datasets;
+    assert.equal(autoDs.data.length, 1500,
+        'the rebuilt chart should bucket all 1500 records as 15-minute points');
+    assert.equal(autoDs.data[0].y, 10, 'auto-away should be 600s / 60 = 10 minutes');
+    assert.equal(manualDs.data[0].y, 5, 'manual-away should be 300s / 60 = 5 minutes');
+    assert.equal(homeDs.data[0].y, 0, 'home absorbs the remainder: 15 - (10 + 5) = 0');
+    // The runtime chart was also rebuilt from the delivered aggregated data.
+    assert.ok(viewer.charts.runtime, 'the runtime chart should be rebuilt by the handler');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('refreshRuntimeAggregationCharts() still posts exactly one aggregateRuntime message for a >1000-point viewer', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Same >1000-point setup as the loop regression: the selector refresh path
+    // must still request aggregation exactly once (not zero, not twice).
+    const bigRecords = [];
+    const bigBaseMs = Date.parse('2025-01-01T00:00:00Z');
+    for (let i = 0; i < 1500; i += 1) {
+        bigRecords.push(makeRecord({
+            interval_start: new Date(bigBaseMs + i * 15 * 60 * 1000).toISOString(),
+        }));
+    }
+    await prepareViewer(viewer, bigRecords);
+
+    const posted = [];
+    viewer.dataWorker = { postMessage: (msg) => { posted.push(msg); } };
+    viewer.showLoading = () => {};
+
+    assert.equal(typeof viewer.refreshRuntimeAggregationCharts, 'function',
+        'the selector listener should call refreshRuntimeAggregationCharts()');
+    viewer.refreshRuntimeAggregationCharts();
+
+    assert.equal(posted.length, 1,
+        `the selector refresh path should post exactly one worker message (got ${posted.length})`);
+    assert.equal(posted[0].type, 'aggregateRuntime',
+        `the single posted message should be the aggregateRuntime request (got ${posted[0].type})`);
+    assert.equal(posted[0].data.aggregationType, viewer.runtimeAggregation,
+        'the aggregateRuntime request should carry the current aggregation type');
+
+    // The presence chart is rebuilt from the same filtered series.
+    assert.ok(viewer.charts.presence, 'the refresh path should rebuild the presence chart');
+    assert.equal(viewer.charts.presence.config.data.datasets.length, 3,
+        'the rebuilt presence chart should carry three datasets');
+
+    assertNoConsoleErrors(ctx);
+});
