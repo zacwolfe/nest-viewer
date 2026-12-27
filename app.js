@@ -3488,6 +3488,10 @@ class NestDataViewer {
             this.pendingRangeRestore = null;
             this.timeSeriesData = [];
             this.createCharts();
+            // createCharts() consumed the regenerated window but left the
+            // cache empty; re-cache the rebuilt points so timeSeriesData
+            // carries the new-unit values instead of staying stale/empty.
+            this.timeSeriesData = this.getFilteredTimeSeriesData();
         }
     }
 

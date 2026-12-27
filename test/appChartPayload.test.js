@@ -1591,3 +1591,190 @@ test('unit toggle on the worker path re-sends metadata and preserves the filtere
         }
     }
 });
+
+/* ------------------------------------------------------------------ */
+/* 7d) Unit toggle on the workerless path: recreateChartsWithNewUnits() */
+/*     must rebuild point VALUES and the painted chart datasets in the */
+/*     new unit while the filtered window survives (closes             */
+/*     fallback_unit_toggle_stale_points).                             */
+/* ------------------------------------------------------------------ */
+
+/** Find a dataset on a stub chart config by its label. */
+function findDatasetByLabel(chart, label) {
+    const datasets = (chart && chart.config && chart.config.data &&
+        Array.isArray(chart.config.data.datasets)) ? chart.config.data.datasets : [];
+    return datasets.find(ds => ds && ds.label === label) || null;
+}
+
+test('workerless unit toggle regenerates point values and chart datasets in the new unit', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // No Worker stub is installed, so viewer.dataWorker stays falsy and the
+    // synchronous fallback path runs.
+    assert.ok(!viewer.dataWorker, 'the fallback viewer must not carry a data worker');
+
+    // Records spanning two days with distinct indoor/outdoor temperatures.
+    const specs = [
+        ['2025-01-01T00:00:00Z', 21, 12],
+        ['2025-01-01T06:00:00Z', 22.5, 10],
+        ['2025-01-01T12:00:00Z', 23, 14],
+        ['2025-01-02T00:00:00Z', 19, 8],
+        ['2025-01-02T06:00:00Z', 20, 9],
+        ['2025-01-02T12:00:00Z', 24, 15],
+    ];
+    viewer.data = specs.map(([intervalStart, indoorTemp, outdoorTemp]) => makeRecord({
+        interval_start: intervalStart,
+        indoor_temp: indoorTemp,
+        outdoor_temp: outdoorTemp,
+    }));
+    viewer.filteredData = [...viewer.data];
+
+    viewer.prepareChartDataFallback();
+    await settle();
+
+    assert.equal(viewer.timeSeriesData.length, viewer.data.length,
+        'the fallback path should prepare every record');
+
+    // --- Pre-toggle Celsius baseline: points and painted datasets. ---
+    const filteredBaseline = viewer.getFilteredTimeSeriesData();
+    assert.equal(filteredBaseline[0].indoorTemp, 21,
+        'the filtered series should carry Celsius values before the toggle');
+    assert.equal(filteredBaseline[0].outdoorTemp, 12);
+
+    const tempChart = viewer.charts.temperature;
+    assert.ok(tempChart, 'the temperature chart should exist after preparation');
+    const indoorDataset = findDatasetByLabel(tempChart, 'Indoor Temperature');
+    const outdoorDataset = findDatasetByLabel(tempChart, 'Outdoor Temperature');
+    assert.ok(indoorDataset && Array.isArray(indoorDataset.data),
+        'the temperature chart should carry an Indoor Temperature dataset');
+    assert.ok(outdoorDataset && Array.isArray(outdoorDataset.data),
+        'the temperature chart should carry an Outdoor Temperature dataset');
+    assert.equal(indoorDataset.data[0].y, 21,
+        'the painted Indoor Temperature series should carry Celsius values before the toggle');
+    assert.equal(outdoorDataset.data[0].y, 12,
+        'the painted Outdoor Temperature series should carry Celsius values before the toggle');
+
+    // --- Switch to Fahrenheit: workerless rebuild. ---
+    viewer.temperatureUnit = 'F';
+    viewer.recreateChartsWithNewUnits();
+
+    // Point VALUES (not just field presence) are now Fahrenheit, computed
+    // with the viewer's own converter so float formatting matches.
+    const toF = (celsius) => viewer.celsiusToFahrenheit(celsius);
+    const expectedByTime = new Map(viewer.data.map(record => [
+        record.timestamp.getTime(), record,
+    ]));
+
+    assert.ok(viewer.timeSeriesData.length > 0,
+        'timeSeriesData should be repopulated in the new unit, not left empty');
+    assert.equal(viewer.timeSeriesData.length, viewer.data.length,
+        'the workerless toggle should keep every record');
+    for (const point of viewer.timeSeriesData) {
+        const record = expectedByTime.get(point.x.getTime());
+        assert.ok(record, `point at ${point.x.toISOString()} should match a seeded record`);
+        assert.equal(point.indoorTemp, toF(record.indoor_temp),
+            `indoorTemp should be Fahrenheit after the toggle (got ${point.indoorTemp}, want ${toF(record.indoor_temp)})`);
+        assert.equal(point.outdoorTemp, toF(record.outdoor_temp),
+            `outdoorTemp should be Fahrenheit after the toggle (got ${point.outdoorTemp}, want ${toF(record.outdoor_temp)})`);
+        assert.equal(point.heatingTarget, toF(record.heating_target),
+            'heatingTarget should be Fahrenheit after the toggle');
+        assert.equal(point.coolingTarget, toF(record.cooling_target),
+            'coolingTarget should be Fahrenheit after the toggle');
+        assert.equal(point.schedHeatingTarget, toF(record.sched_heating_target),
+            'schedHeatingTarget should be Fahrenheit after the toggle');
+        assert.equal(point.schedCoolingTarget, toF(record.sched_cooling_target),
+            'schedCoolingTarget should be Fahrenheit after the toggle');
+        assert.equal(point.awayHeatingTemp, toF(record.away_heating_temp),
+            'awayHeatingTemp should be Fahrenheit after the toggle');
+        assert.equal(point.awayCoolingTemp, toF(record.away_cooling_temp),
+            'awayCoolingTemp should be Fahrenheit after the toggle');
+    }
+
+    const filteredAfterToggle = viewer.getFilteredTimeSeriesData();
+    assert.equal(filteredAfterToggle.length, viewer.data.length);
+    for (const point of filteredAfterToggle) {
+        const record = expectedByTime.get(point.x.getTime());
+        assert.equal(point.indoorTemp, toF(record.indoor_temp),
+            'getFilteredTimeSeriesData() should serve Fahrenheit values after the toggle');
+        assert.equal(point.outdoorTemp, toF(record.outdoor_temp),
+            'getFilteredTimeSeriesData() should serve Fahrenheit outdoor values after the toggle');
+    }
+
+    // The painted datasets reflect the new unit (charts are not stale).
+    const tempChartAfterToggle = viewer.charts.temperature;
+    assert.ok(tempChartAfterToggle, 'the temperature chart should exist after the toggle');
+    const indoorAfterToggle = findDatasetByLabel(tempChartAfterToggle, 'Indoor Temperature');
+    const outdoorAfterToggle = findDatasetByLabel(tempChartAfterToggle, 'Outdoor Temperature');
+    assert.ok(indoorAfterToggle && Array.isArray(indoorAfterToggle.data),
+        'the rebuilt temperature chart should carry an Indoor Temperature dataset');
+    assert.ok(outdoorAfterToggle && Array.isArray(outdoorAfterToggle.data),
+        'the rebuilt temperature chart should carry an Outdoor Temperature dataset');
+    assert.equal(indoorAfterToggle.data[0].y, toF(21),
+        'the painted Indoor Temperature series should carry Fahrenheit values after the toggle');
+    assert.equal(outdoorAfterToggle.data[0].y, toF(12),
+        'the painted Outdoor Temperature series should carry Fahrenheit values after the toggle');
+    assert.notEqual(indoorAfterToggle.data[0].y, 21,
+        'the painted series must not keep the stale Celsius value');
+
+    // --- Toggle back to Celsius: values return to the originals. ---
+    viewer.temperatureUnit = 'C';
+    viewer.recreateChartsWithNewUnits();
+
+    assert.equal(viewer.timeSeriesData.length, viewer.data.length,
+        'toggling back should keep the same point count');
+    for (const point of viewer.timeSeriesData) {
+        const record = expectedByTime.get(point.x.getTime());
+        assert.equal(point.indoorTemp, record.indoor_temp,
+            'indoorTemp should return to Celsius after toggling back');
+        assert.equal(point.outdoorTemp, record.outdoor_temp,
+            'outdoorTemp should return to Celsius after toggling back');
+        assert.equal(point.heatingTarget, record.heating_target);
+        assert.equal(point.coolingTarget, record.cooling_target);
+        assert.equal(point.schedHeatingTarget, record.sched_heating_target);
+        assert.equal(point.schedCoolingTarget, record.sched_cooling_target);
+        assert.equal(point.awayHeatingTemp, record.away_heating_temp);
+        assert.equal(point.awayCoolingTemp, record.away_cooling_temp);
+    }
+    const tempChartBackToC = viewer.charts.temperature;
+    const indoorBackToC = findDatasetByLabel(tempChartBackToC, 'Indoor Temperature');
+    assert.equal(indoorBackToC.data[0].y, 21,
+        'the painted Indoor Temperature series should return to Celsius values');
+
+    // --- The narrowed filtered window survives a workerless toggle. ---
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    const rangeBefore = viewer.activeDateRange && {
+        startMs: viewer.activeDateRange.startMs,
+        endMs: viewer.activeDateRange.endMs,
+    };
+    const countBefore = viewer.getFilteredTimeSeriesData().length;
+    assert.ok(countBefore > 0 && countBefore < viewer.data.length,
+        'the narrowed window should keep a strict subset of the records');
+
+    viewer.temperatureUnit = 'F';
+    viewer.recreateChartsWithNewUnits();
+
+    // The regenerated window matches the preserved range exactly.
+    assert.ok(viewer.activeDateRange, 'the active range should survive the workerless toggle');
+    assert.equal(viewer.activeDateRange.startMs, rangeBefore.startMs,
+        'the preserved range start should survive the workerless toggle');
+    assert.equal(viewer.activeDateRange.endMs, rangeBefore.endMs,
+        'the preserved range end should survive the workerless toggle');
+
+    const filteredAfterWindowToggle = viewer.getFilteredTimeSeriesData();
+    assert.equal(filteredAfterWindowToggle.length, countBefore,
+        'the regenerated point count should equal the pre-toggle filtered count');
+    for (const point of filteredAfterWindowToggle) {
+        const x = point.x.getTime();
+        assert.ok(x >= rangeBefore.startMs && x <= rangeBefore.endMs,
+            `point at ${new Date(x).toISOString()} escaped the preserved range`);
+        const record = expectedByTime.get(x);
+        assert.equal(point.indoorTemp, toF(record.indoor_temp),
+            'points inside the preserved window should carry Fahrenheit values');
+        assert.equal(point.outdoorTemp, toF(record.outdoor_temp),
+            'points inside the preserved window should carry Fahrenheit outdoor values');
+    }
+});
