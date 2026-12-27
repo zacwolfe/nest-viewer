@@ -1585,6 +1585,30 @@
                 <p class="chart-note" id="presenceCoverageNote">Presence transitions come from homeaway_history, which covers only the last ~30 days of this export. Home / auto-away / manual-away time is derived from the HVAC runtime away counters.</p>
             </div>
 
+            <section id="setpointEventSection" class="chart-container">
+                <div class="chart-controls" style="display: flex; align-items: center; gap: 12px;">
+                    <h3 class="chart-title" style="margin: 0;">🎛️ Setpoint events</h3>
+                    <button id="toggleSetpointEventTable" class="filter-btn reset-btn" type="button">Setpoint events</button>
+                </div>
+                <div id="setpointEventTableWrapper">
+                    <table id="setpointEventTable" style="width: 100%; border-collapse: collapse;">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Field</th>
+                                <th>From → To</th>
+                                <th>Delta</th>
+                                <th>Source</th>
+                                <th>Indoor temp</th>
+                                <th>Presence</th>
+                                <th>Actor</th>
+                            </tr>
+                        </thead>
+                        <tbody id="setpointEventTableBody"></tbody>
+                    </table>
+                </div>
+            </section>
+
             <div id="aiSection" class="chart-container" style="margin-top: 30px;">
                 <h3 class="chart-title">🤖 AI Analysis</h3>
                 <p style="color: #555; margin-bottom: 14px;">Your API key is stored only in your browser and is sent directly to Google's Gemini API.</p>

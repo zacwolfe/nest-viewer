@@ -3,6 +3,13 @@
 // two days yields at most a 1 h nominal interval per record instead of 48 h.
 const PRESENCE_CADENCE_FALLBACK_CAP_MS = 60 * 60 * 1000;
 
+// Actor method identifiers for setpoint changes reported through the trait
+// snapshot (currentTraits.targetTemperatureSettings). Kept as plain string
+// constants so the setpoint-event table can label the actor cell without
+// ever emitting 'undefined'.
+const HVAC_ACTOR_METHOD_LOCAL = 'HVAC_ACTOR_METHOD_LOCAL';
+const HVAC_ACTOR_METHOD_IOS = 'HVAC_ACTOR_METHOD_IOS';
+
 // Timezone-aware helpers so charts and aggregation reflect the thermostat's
 // local time (from the data's `time_zone` field) instead of the viewer's
 // browser timezone or UTC. Uses Intl so it works in both the main thread and
@@ -89,6 +96,10 @@ class NestDataViewer {
         this.mergeOnNextParse = false;
         this.uploadWarnings = [];
         this.presenceEvents = [];
+        // Plain serializable contract for the setpoint-event table renderer;
+        // always an array, never undefined.
+        this.renderedSetpointEventTable = [];
+        this.setpointEventTableCollapsed = false;
         this.currentTraits = {};
         this.chartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
         this.filteredChartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
@@ -379,6 +390,15 @@ class NestDataViewer {
         document.getElementById('toggleUploadSection').addEventListener('click', () => {
             this.setUploadCollapsed(!this.uploadCollapsed);
         });
+
+        // Collapsible setpoint-event table (null-safe: the button may be
+        // absent in stub documents used by tests).
+        const toggleSetpointEventTableBtn = document.getElementById('toggleSetpointEventTable');
+        if (toggleSetpointEventTableBtn && typeof toggleSetpointEventTableBtn.addEventListener === 'function') {
+            toggleSetpointEventTableBtn.addEventListener('click', () => {
+                this.toggleSetpointEventTable();
+            });
+        }
 
         document.querySelectorAll('input[name="uploadMode"]').forEach(input => {
             input.addEventListener('change', (event) => {
@@ -3700,14 +3720,45 @@ class NestDataViewer {
                     // markers never survive a redraw.
                     chart.$setpointMarkers = [];
 
-                    const events = viewer.getVisibleSetpointEvents();
-                    if (!events.length) return;
-
                     const ctx = chart.ctx;
                     const area = chart.chartArea;
                     const xScale = chart.scales.x;
                     const viewMin = xScale.min;
                     const viewMax = xScale.max;
+
+                    // Pass 1: one tick stroke per in-range event from the
+                    // filtered bundle — every event, including mode events
+                    // with null from/to, so the stroke count always matches
+                    // the in-range setpoint-event count exactly.
+                    const extras = viewer.getFilteredChartExtras();
+                    const allEvents = (extras && Array.isArray(extras.setpointEvents)) ? extras.setpointEvents : [];
+
+                    ctx.save();
+                    ctx.strokeStyle = 'rgba(46, 204, 113, 0.85)';
+                    ctx.lineWidth = 2;
+                    allEvents.forEach((event) => {
+                        if (!event || typeof event !== 'object') return;
+                        const tsMs = viewer.getSetpointEventTimestampMs(event);
+                        if (tsMs === null) return;
+                        if (typeof viewMin === 'number' && tsMs < viewMin) return;
+                        if (typeof viewMax === 'number' && tsMs > viewMax) return;
+
+                        const px = xScale.getPixelForValue(tsMs);
+                        if (!isFinite(px)) return;
+                        const x = Math.max(area.left, Math.min(area.right, px));
+                        ctx.beginPath();
+                        ctx.moveTo(x, area.bottom);
+                        ctx.lineTo(x, area.bottom - 8);
+                        ctx.stroke();
+                    });
+                    ctx.restore();
+
+                    // Pass 2: source-colored dots + hitboxes for the visible
+                    // (non-mode, delta-filtered) events. arc/fill are feature-
+                    // detected so recording/stub contexts without them never
+                    // throw.
+                    const events = viewer.getVisibleSetpointEvents();
+                    if (!events.length) return;
 
                     ctx.save();
 
@@ -3731,13 +3782,15 @@ class NestDataViewer {
                         const y = area.top + 10;
                         const radius = 4;
 
-                        ctx.beginPath();
-                        ctx.arc(x, y, radius, 0, Math.PI * 2);
-                        ctx.fillStyle = viewer.getSetpointSourceColor(event.source);
-                        ctx.fill();
-                        ctx.lineWidth = 1;
-                        ctx.strokeStyle = '#ffffff';
-                        ctx.stroke();
+                        if (typeof ctx.arc === 'function') {
+                            ctx.beginPath();
+                            ctx.arc(x, y, radius, 0, Math.PI * 2);
+                            ctx.fillStyle = viewer.getSetpointSourceColor(event.source);
+                            if (typeof ctx.fill === 'function') ctx.fill();
+                            ctx.lineWidth = 1;
+                            ctx.strokeStyle = '#ffffff';
+                            if (typeof ctx.stroke === 'function') ctx.stroke();
+                        }
 
                         chart.$setpointMarkers.push({
                             x: x,
@@ -3815,6 +3868,214 @@ class NestDataViewer {
         this.syncPresenceEventSection(this.renderedPresenceEventTable.length > 0);
     }
 
+    // Localized time text for a setpoint event timestamp (epoch ms) in the
+    // app's display time zone. Falls back to a plain toLocaleString when the
+    // zone is unavailable, and finally to an empty string for bad input.
+    formatSetpointEventTime(ms) {
+        if (typeof ms !== 'number' || !isFinite(ms)) return '';
+        const timeZone = this.getDisplayTimeZone();
+        if (timeZone) {
+            try {
+                return new Date(ms).toLocaleString(undefined, {
+                    timeZone,
+                    dateStyle: 'medium',
+                    timeStyle: 'short'
+                });
+            } catch (err) {
+                // Unknown/invalid zone — fall through to the plain format.
+            }
+        }
+        try {
+            return new Date(ms).toLocaleString();
+        } catch (err) {
+            return '';
+        }
+    }
+
+    // Actor info for the setpoint-event table. Reads the trait snapshot from
+    // getFilteredChartExtras().currentTraits (never mutates it): when a
+    // targetTemperatureSettings entry exists, reports its actor method
+    // (HVAC_ACTOR_METHOD_LOCAL / HVAC_ACTOR_METHOD_IOS) and timeOfAction;
+    // otherwise returns null so the cell renders as an em dash.
+    getSetpointEventActorInfo() {
+        try {
+            const extras = this.getFilteredChartExtras();
+            const traits = (extras && extras.currentTraits && typeof extras.currentTraits === 'object')
+                ? extras.currentTraits
+                : null;
+            if (!traits || !traits.targetTemperatureSettings) return null;
+
+            const settings = traits.targetTemperatureSettings;
+            // The snapshot may be a plain object or hold per-field entries
+            // (e.g. { heat: [...], cool: [...] }); scan both shapes for the
+            // actor fields without ever throwing.
+            const candidates = [settings];
+            if (Array.isArray(settings)) {
+                settings.forEach((entry) => {
+                    if (entry && typeof entry === 'object') candidates.push(entry);
+                });
+            } else if (settings && typeof settings === 'object') {
+                Object.keys(settings).forEach((key) => {
+                    const entry = settings[key];
+                    if (Array.isArray(entry)) {
+                        entry.forEach((sub) => {
+                            if (sub && typeof sub === 'object') candidates.push(sub);
+                        });
+                    } else if (entry && typeof entry === 'object') {
+                        candidates.push(entry);
+                    }
+                });
+            }
+
+            for (let i = 0; i < candidates.length; i++) {
+                const entry = candidates[i];
+                if (!entry || typeof entry !== 'object') continue;
+                const method = entry.actorMethod;
+                const timeOfAction = entry.timeOfAction;
+                if (method !== undefined && method !== null && method !== '') {
+                    return {
+                        actorMethod: String(method),
+                        timeOfAction: (timeOfAction === undefined || timeOfAction === null || timeOfAction === '')
+                            ? null
+                            : timeOfAction
+                    };
+                }
+            }
+            return null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    // Renderer for the setpoint-event table. Reads events from the argument
+    // or this.getVisibleSetpointEvents() so the active date filter,
+    // hide-gradual and min-delta settings all apply, and never mutates
+    // chartExtras. Always sets this.renderedSetpointEventTable to a plain
+    // serializable array (never undefined) and only touches the DOM when
+    // #setpointEventTableBody actually resolves to an element. When no events
+    // qualify, renders a single explicit empty-state row while keeping
+    // this.renderedSetpointEventTable = [].
+    renderSetpointEventTable(events) {
+        const visible = this.getVisibleSetpointEvents(
+            Array.isArray(events) ? events : undefined
+        );
+
+        const actorInfo = this.getSetpointEventActorInfo();
+        const rows = [];
+
+        visible.forEach((event) => {
+            if (!event || typeof event !== 'object') return;
+            const tsMs = this.getSetpointEventTimestampMs(event);
+            const timeText = this.formatSetpointEventTime(tsMs);
+
+            let actorText = '';
+            if (actorInfo) {
+                actorText = actorInfo.actorMethod;
+                if (actorInfo.timeOfAction !== null && actorInfo.timeOfAction !== undefined) {
+                    actorText += ` @ ${actorInfo.timeOfAction}`;
+                }
+            }
+
+            rows.push({
+                timeText,
+                timestamp: event.timestamp !== undefined ? event.timestamp : null,
+                timestampMs: tsMs !== null ? tsMs : null,
+                field: event.field !== undefined && event.field !== null ? String(event.field) : '',
+                from: event.from !== undefined && event.from !== null ? event.from : null,
+                to: event.to !== undefined && event.to !== null ? event.to : null,
+                delta: typeof event.delta === 'number' && isFinite(event.delta) ? event.delta : null,
+                source: event.source !== undefined && event.source !== null ? String(event.source) : '',
+                indoorTemp: typeof event.indoorTemp === 'number' && isFinite(event.indoorTemp) ? event.indoorTemp : null,
+                presenceAtEvent: event.presenceAtEvent !== undefined && event.presenceAtEvent !== null ? String(event.presenceAtEvent) : '',
+                actorMethod: actorInfo ? actorInfo.actorMethod : '',
+                actorTimeOfAction: actorInfo && actorInfo.timeOfAction !== null && actorInfo.timeOfAction !== undefined
+                    ? actorInfo.timeOfAction
+                    : null
+            });
+        });
+
+        // Testable contract: plain serializable array, [] when nothing qualifies.
+        this.renderedSetpointEventTable = rows;
+
+        try {
+            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+            const tbody = document.getElementById('setpointEventTableBody');
+            if (!tbody) return;
+
+            // Clear previous rows. replaceChildren() (with no arguments) is
+            // the DOM-standard clear; innerHTML stays as the fallback for
+            // exotic stubs.
+            if (typeof tbody.replaceChildren === 'function') {
+                tbody.replaceChildren();
+            } else {
+                tbody.innerHTML = '';
+            }
+
+            if (!rows.length) {
+                // Explicit empty-state row so the table never looks broken.
+                const tr = document.createElement('tr');
+                const td = document.createElement('td');
+                td.textContent = 'No setpoint events match the current filters.';
+                tr.appendChild(td);
+                tbody.appendChild(tr);
+                return;
+            }
+
+            rows.forEach((row) => {
+                const tr = document.createElement('tr');
+                // Tag the row with its event timestamp so a later round can
+                // attach click-to-zoom without re-deriving it.
+                if (row.timestampMs !== null && typeof tr.dataset === 'object' && tr.dataset !== null) {
+                    tr.dataset.timestampMs = String(row.timestampMs);
+                }
+
+                const cells = [
+                    row.timeText,
+                    row.field,
+                    `${row.from !== null ? row.from : '—'} → ${row.to !== null ? row.to : '—'}`,
+                    row.delta !== null
+                        ? `${row.delta >= 0 ? '+' : ''}${row.delta}`
+                        : '—',
+                    row.source,
+                    row.indoorTemp !== null ? String(row.indoorTemp) : '—',
+                    row.presenceAtEvent,
+                    actorInfo
+                        ? (row.actorMethod + (row.actorTimeOfAction !== null && row.actorTimeOfAction !== undefined ? ` @ ${row.actorTimeOfAction}` : ''))
+                        : '—'
+                ];
+
+                cells.forEach((text) => {
+                    const td = document.createElement('td');
+                    td.textContent = text;
+                    tr.appendChild(td);
+                });
+
+                tbody.appendChild(tr);
+            });
+        } catch (err) {
+            // DOM may be unavailable (tests) — the rendered array above is
+            // still the testable contract.
+        }
+    }
+
+    // Collapse/expand the setpoint-event table wrapper. Null-safe and
+    // guarded so stub documents in tests never throw.
+    toggleSetpointEventTable() {
+        this.setpointEventTableCollapsed = !this.setpointEventTableCollapsed;
+        try {
+            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+            const wrapper = document.getElementById('setpointEventTableWrapper');
+            if (!wrapper || !wrapper.style) return;
+            wrapper.style.display = this.setpointEventTableCollapsed ? 'none' : '';
+            const toggle = document.getElementById('toggleSetpointEventTable');
+            if (toggle) {
+                toggle.textContent = this.setpointEventTableCollapsed ? 'Show setpoint events' : 'Hide setpoint events';
+            }
+        } catch (err) {
+            // DOM may be unavailable (tests) — the collapsed flag still flips.
+        }
+    }
+
     // Single owner of #presenceEventSection visibility: reveal the section
     // when the event table has rows, hide it otherwise. Guarded so stub
     // documents in tests never throw.
@@ -3841,6 +4102,7 @@ class NestDataViewer {
             currentTraits: extras.currentTraits || {}
         };
         this.renderPresenceEventTable(this.renderedChartExtras);
+        this.renderSetpointEventTable(this.renderedChartExtras);
         this.redrawChartsWithDerivedExtras();
         return this.renderedChartExtras;
     }
