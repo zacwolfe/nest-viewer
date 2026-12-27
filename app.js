@@ -2776,7 +2776,7 @@ class NestDataViewer {
         
         // Presence metrics + away setpoints (null-safe DOM writes; the
         // snapshot is always exposed on this.presenceStats for tests).
-        this.renderPresenceStats(dataToUse);
+        this["renderPresenceStats"](dataToUse);
         
         // Update temperature unit labels
         this.updateTemperatureUnits();
@@ -3087,7 +3087,8 @@ class NestDataViewer {
         if (!latest) return null;
         return {
             structureMode: (latest.structureMode !== undefined && latest.structureMode !== null) ? latest.structureMode : null,
-            changeReason: (latest.changeReason !== undefined && latest.changeReason !== null) ? latest.changeReason : null
+            changeReason: (latest.changeReason !== undefined && latest.changeReason !== null) ? latest.changeReason : null,
+            timestampMs: latestMs
         };
     }
 
@@ -3213,8 +3214,17 @@ class NestDataViewer {
         // placeholder when no presenceEvents exist (never inferred).
         if (lastChange && lastChange.structureMode !== null) {
             const reason = lastChange.changeReason;
+            let timeText = null;
+            if (typeof lastChange.timestampMs === 'number' && isFinite(lastChange.timestampMs)) {
+                try {
+                    timeText = new Date(lastChange.timestampMs).toLocaleString();
+                } catch (err) {
+                    timeText = null;
+                }
+            }
+            const stateText = reason ? `${lastChange.structureMode} (${reason})` : String(lastChange.structureMode);
             this.setPresenceStatText('presenceLastChange',
-                reason ? `${lastChange.structureMode} (${reason})` : String(lastChange.structureMode));
+                timeText ? `${stateText} at ${timeText}` : stateText);
         } else {
             this.setPresenceStatText('presenceLastChange', '—');
         }
