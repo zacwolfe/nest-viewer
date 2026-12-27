@@ -49,17 +49,94 @@ function makeRecord(overrides = {}) {
 /** Minimal Chart.js constructor stub so the async chart pipeline can run headless. */
 function installChartStub(ctx) {
     ctx.sandbox.Chart = class ChartStub {
-        constructor() {
+        constructor(canvas, config) {
+            this.canvas = canvas;
+            this.config = config || {};
             this.ctx = {};
             this.chartArea = { top: 0, bottom: 0, left: 0, right: 0 };
             this.scales = {
                 x: { getPixelForValue: () => 0 },
                 y: { getPixelForValue: () => 0 },
             };
+            this.updateCalls = 0;
         }
         destroy() {}
-        update() {}
+        update() { this.updateCalls += 1; }
     };
+}
+
+/**
+ * Recording 2D canvas context for exercising plugin draw hooks headlessly.
+ * No-op path methods record their calls; fillRect() pushes { x, w } into
+ * fills and stroke() pushes the current path's x into strokes.
+ */
+function makeRecordingCtx() {
+    const state = { fills: [], strokes: [], calls: [], currentX: null };
+    const record = (name) => (...args) => {
+        state.calls.push({ name, args });
+    };
+    return {
+        fills: state.fills,
+        strokes: state.strokes,
+        calls: state.calls,
+        save: record('save'),
+        restore: record('restore'),
+        beginPath() {
+            state.calls.push({ name: 'beginPath' });
+            state.currentX = null;
+        },
+        rect: record('rect'),
+        clip: record('clip'),
+        moveTo(x) {
+            state.calls.push({ name: 'moveTo', args: [x] });
+            state.currentX = x;
+        },
+        lineTo(x) {
+            state.calls.push({ name: 'lineTo', args: [x] });
+            state.currentX = x;
+        },
+        stroke() {
+            state.calls.push({ name: 'stroke' });
+            if (state.currentX !== null) state.strokes.push(state.currentX);
+        },
+        fillRect(x, y, w, h) {
+            state.calls.push({ name: 'fillRect', args: [x, y, w, h] });
+            state.fills.push({ x, w });
+        },
+    };
+}
+
+/**
+ * Stub chart carrying a recording context and a linear x scale over
+ * [min, max] mapped onto a 400x200 chart area, for driving plugin hooks.
+ */
+function makePluginChart({ min, max }) {
+    return {
+        ctx: makeRecordingCtx(),
+        chartArea: { left: 0, right: 400, top: 0, bottom: 200 },
+        scales: {
+            x: {
+                min,
+                max,
+                getPixelForValue: (ms) => ((ms - min) / (max - min)) * 400,
+            },
+        },
+    };
+}
+
+/** Count extras entries that overlap [startMs, endMs] (inclusive bounds). */
+function countOverlappingSpans(spans, startMs, endMs) {
+    return spans.filter(span => span.endMs >= startMs && span.startMs <= endMs).length;
+}
+
+/** Count setpoint events whose timestamp falls inside [startMs, endMs]. */
+function countInRangeSetpoints(events, startMs, endMs) {
+    return events.filter(event => {
+        const ms = typeof event.timestampMs === 'number'
+            ? event.timestampMs
+            : Date.parse(event.timestamp);
+        return ms >= startMs && ms <= endMs;
+    }).length;
 }
 
 function makeViewer(options = {}) {
@@ -1255,4 +1332,134 @@ test('showSections() reveals the presence event section once rows are rendered',
     assert.equal(viewer.renderedPresenceEventTable.length, 0);
     assert.equal(section.style.display, 'none',
         'the section should hide again once no rows are rendered');
+});
+
+/* ------------------------------------------------------------------ */
+/* 9) Rendering layer: retained plugin instances issue zoom-restricted */
+/*    draw calls, and existing charts receive update() after range     */
+/*    changes (closes filtered_extras_not_consumed at the draw level). */
+/* ------------------------------------------------------------------ */
+
+test('retained presence/setpoint plugins render the zoomed window and charts redraw on range change', async () => {
+    const { ctx, viewer } = await makeRangeViewer();
+
+    // The constructed temperature chart carries the derived extras plugins.
+    const tempChart = viewer.charts.temperature;
+    assert.ok(tempChart, 'the temperature chart should exist after preparation');
+    const chartPlugins = Array.isArray(tempChart.config && tempChart.config.plugins)
+        ? tempChart.config.plugins
+        : [];
+    const presenceShading = chartPlugins.find(plugin => plugin && plugin.id === 'presenceShading');
+    const setpointMarkers = chartPlugins.find(plugin => plugin && plugin.id === 'setpointMarkers');
+    assert.ok(presenceShading, 'the constructed chart should carry the presenceShading plugin');
+    assert.ok(setpointMarkers, 'the constructed chart should carry the setpointMarkers plugin');
+
+    const firstRecordMs = Date.parse('2025-01-01T00:00:00Z');
+    const lastRecordMs = Date.parse('2025-01-03T18:00:00Z');
+
+    // --- Before any zoom: the retained plugins draw the full record window. ---
+    const fakeFull = makePluginChart({ min: firstRecordMs, max: lastRecordMs });
+    presenceShading.beforeDraw(fakeFull);
+    setpointMarkers.afterDatasetsDraw(fakeFull);
+
+    const fullExtras = viewer.getFilteredChartExtras();
+    const expectedFullFills = countOverlappingSpans(
+        fullExtras.presenceSpans, firstRecordMs, lastRecordMs);
+    const expectedFullStrokes = countInRangeSetpoints(
+        fullExtras.setpointEvents, firstRecordMs, lastRecordMs);
+    assert.ok(expectedFullFills > 0, 'the full window should overlap at least one presence span');
+    assert.ok(expectedFullStrokes > 0, 'the full window should contain setpoint events');
+    assert.equal(fakeFull.ctx.fills.length, expectedFullFills,
+        'pre-zoom shading fills should match the spans overlapping the full scale');
+    assert.equal(fakeFull.ctx.strokes.length, expectedFullStrokes,
+        'pre-zoom marker strokes should match the in-range setpoint events');
+    const fullFillCount = fakeFull.ctx.fills.length;
+    for (const fill of fakeFull.ctx.fills) {
+        assert.ok(fill.x >= 0 && fill.x + fill.w <= 400,
+            `pre-zoom fill at x=${fill.x} w=${fill.w} escaped the chart area`);
+    }
+
+    // --- Narrow via applyDateFilter(): existing charts repaint, retained
+    //     plugins now draw only the zoom window. ---
+    const tempChartBeforeZoom = viewer.charts.temperature;
+    ctx.document.getElementById('startDate').value = '2025-01-02T00:00:00Z';
+    ctx.document.getElementById('endDate').value = '2025-01-03T00:00:00Z';
+    viewer.applyDateFilter();
+
+    assert.ok(viewer.activeDateRange, 'applyDateFilter should set an active range');
+    assert.ok(tempChartBeforeZoom.updateCalls > 0,
+        'the pre-existing temperature chart should have been repainted via update()');
+    assert.ok(viewer.charts.temperature.updateCalls >= 0,
+        'the re-created temperature chart should expose an update() counter');
+
+    const middleStartMs = MS_0102;
+    const middleEndMs = MS_0103;
+    const fakeZoom = makePluginChart({ min: middleStartMs, max: middleEndMs });
+    presenceShading.beforeDraw(fakeZoom);
+    setpointMarkers.afterDatasetsDraw(fakeZoom);
+
+    const zoomExtras = viewer.getFilteredChartExtras();
+    assertExtrasRestrictedToWindow(zoomExtras, middleStartMs, middleEndMs);
+    const expectedZoomFills = countOverlappingSpans(
+        zoomExtras.presenceSpans, middleStartMs, middleEndMs);
+    const expectedZoomStrokes = countInRangeSetpoints(
+        zoomExtras.setpointEvents, middleStartMs, middleEndMs);
+    assert.equal(fakeZoom.ctx.fills.length, expectedZoomFills,
+        'zoomed shading fills should match the spans overlapping the zoom window');
+    assert.ok(fakeZoom.ctx.fills.length < fullFillCount,
+        'the zoom window should draw strictly fewer spans than the full window');
+    assert.equal(fakeZoom.ctx.strokes.length, expectedZoomStrokes,
+        'zoomed marker strokes should match the in-range setpoint events');
+    for (const fill of fakeZoom.ctx.fills) {
+        assert.ok(fill.x >= 0 && fill.x + fill.w <= 400,
+            `zoomed fill at x=${fill.x} w=${fill.w} escaped the chart area`);
+    }
+
+    // --- Zoom-range change through the chart path: reset, then re-zoom. ---
+    viewer.resetAllChartsZoom();
+    assert.equal(viewer.activeDateRange, null, 'resetAllChartsZoom clears the active range');
+    const tempChartAfterReset = viewer.charts.temperature;
+    const updateCallsAfterReset = tempChartAfterReset.updateCalls;
+
+    viewer.applyDateFilterFromChart(new Date(middleStartMs), new Date(middleEndMs));
+    assert.ok(viewer.activeDateRange, 'applyDateFilterFromChart should set an active range');
+    assert.equal(viewer.activeDateRange.startMs, middleStartMs);
+    assert.equal(viewer.activeDateRange.endMs, middleEndMs);
+    assert.ok(viewer.charts.temperature.updateCalls > updateCallsAfterReset,
+        'the existing charts should receive update() after a zoom-range change');
+
+    const fakeZoomAgain = makePluginChart({ min: middleStartMs, max: middleEndMs });
+    presenceShading.beforeDraw(fakeZoomAgain);
+    setpointMarkers.afterDatasetsDraw(fakeZoomAgain);
+    const reZoomExtras = viewer.getFilteredChartExtras();
+    assert.equal(fakeZoomAgain.ctx.fills.length,
+        countOverlappingSpans(reZoomExtras.presenceSpans, middleStartMs, middleEndMs),
+        'retained plugins should draw only the zoom window after a zoom-range change');
+    assert.equal(fakeZoomAgain.ctx.strokes.length,
+        countInRangeSetpoints(reZoomExtras.setpointEvents, middleStartMs, middleEndMs),
+        'retained markers should draw only the zoom-window setpoint events after a zoom-range change');
+    for (const fill of fakeZoomAgain.ctx.fills) {
+        assert.ok(fill.x >= 0 && fill.x + fill.w <= 400,
+            `re-zoom fill at x=${fill.x} w=${fill.w} escaped the chart area`);
+    }
+
+    // --- onChartInteraction(): debounced handler keeps the delivery aligned. ---
+    viewer.onChartInteraction({ scales: { x: { min: middleStartMs, max: middleEndMs } } });
+    await settle();
+
+    assertExtrasRestrictedToWindow(viewer.renderedChartExtras, middleStartMs, middleEndMs);
+    const interactionExtras = viewer.getFilteredChartExtras();
+    const fakeInteraction = makePluginChart({ min: middleStartMs, max: middleEndMs });
+    presenceShading.beforeDraw(fakeInteraction);
+    setpointMarkers.afterDatasetsDraw(fakeInteraction);
+    assert.equal(fakeInteraction.ctx.fills.length,
+        countOverlappingSpans(interactionExtras.presenceSpans, middleStartMs, middleEndMs),
+        'retained plugins should stay restricted to the interaction window');
+    assert.equal(fakeInteraction.ctx.strokes.length,
+        countInRangeSetpoints(interactionExtras.setpointEvents, middleStartMs, middleEndMs),
+        'retained markers should stay restricted to the interaction window');
+    for (const fill of fakeInteraction.ctx.fills) {
+        assert.ok(fill.x >= 0 && fill.x + fill.w <= 400,
+            `interaction fill at x=${fill.x} w=${fill.w} escaped the chart area`);
+    }
 });
