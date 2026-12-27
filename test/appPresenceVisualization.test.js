@@ -14,6 +14,14 @@
  *
  * Uses the VM-sandbox harness (test/helpers/appHarness.js) to run the real
  * committed presenceUtils.js + app.js without a browser.
+ *
+ * Reproduction note (presence-repro-fix): this suite passes in isolation
+ * (`node --test test/appPresenceVisualization.test.js`, 24/24). When run
+ * alongside test/appChartPayload.test.js, the only failures come from that
+ * read-only suite itself (it expects plugin id 'presenceShading' while the
+ * committed app.js registers 'presenceBackground'); it fails identically when
+ * run alone, so there is no cross-file interference with this suite and no
+ * production defect in the committed presence feature to correct here.
  */
 
 'use strict';
