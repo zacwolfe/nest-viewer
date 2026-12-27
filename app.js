@@ -400,6 +400,24 @@ class NestDataViewer {
             });
         }
 
+        // Row-click zoom for the setpoint-event table: delegated listener so
+        // dynamically rendered rows work. Guarded so stub documents/elements
+        // in tests never throw.
+        const setpointEventBody = document.getElementById('setpointEventTableBody');
+        if (setpointEventBody && typeof setpointEventBody.addEventListener === 'function') {
+            setpointEventBody.addEventListener('click', (evt) => {
+                const target = evt && evt.target ? evt.target : null;
+                let row = (target && typeof target.closest === 'function') ? target.closest('tr') : null;
+                let tsMs = row && row.dataset ? row.dataset.timestampMs : (target && target.dataset ? target.dataset.timestampMs : null);
+                if (!tsMs && evt && evt.currentTarget && evt.currentTarget.dataset) {
+                    tsMs = evt.currentTarget.dataset.timestampMs;
+                }
+                const parsed = Number(tsMs);
+                if (!isFinite(parsed)) return;
+                this.zoomToSetpointEvent(parsed);
+            });
+        }
+
         document.querySelectorAll('input[name="uploadMode"]').forEach(input => {
             input.addEventListener('change', (event) => {
                 this.uploadMode = event.target.value === 'merge' ? 'merge' : 'replace';
@@ -4073,6 +4091,78 @@ class NestDataViewer {
             }
         } catch (err) {
             // DOM may be unavailable (tests) — the collapsed flag still flips.
+        }
+    }
+
+    // Compute a zoom window around a setpoint event timestamp: a default
+    // half-width of 15 minutes, widened to always include the nearest
+    // neighbouring records in this.data (if any).
+    getSetpointEventZoomWindow(timestampMs) {
+        const half = 15 * 60 * 1000;
+        let startMs = timestampMs - half;
+        let endMs = timestampMs + half;
+        let beforeTs = null;
+        let afterTs = null;
+        if (Array.isArray(this.data) && this.data.length > 0) {
+            for (const record of this.data) {
+                if (!record) continue;
+                let recordMs = null;
+                if (record.timestamp instanceof Date) {
+                    recordMs = record.timestamp.getTime();
+                } else if (typeof record.timestamp === 'number') {
+                    recordMs = record.timestamp;
+                } else if (record.timestamp != null) {
+                    recordMs = Date.parse(record.timestamp);
+                }
+                if (!isFinite(recordMs)) continue;
+                if (recordMs <= timestampMs && (beforeTs === null || recordMs > beforeTs)) {
+                    beforeTs = recordMs;
+                }
+                if (recordMs >= timestampMs && (afterTs === null || recordMs < afterTs)) {
+                    afterTs = recordMs;
+                }
+            }
+        }
+        if (beforeTs !== null) startMs = Math.min(startMs, beforeTs);
+        if (afterTs !== null) endMs = Math.max(endMs, afterTs);
+        return { startMs, endMs };
+    }
+
+    // Zoom all charts and the date filter to a window around a setpoint
+    // event. Routes the range through applyDateFilterFromChart (the single
+    // owner of range state) and calls chart.zoomScale where available.
+    zoomToSetpointEvent(timestampMs) {
+        if (typeof timestampMs !== 'number' || !isFinite(timestampMs)) return;
+        const { startMs, endMs } = this.getSetpointEventZoomWindow(timestampMs);
+        this.lastSetpointEventZoomWindow = { startMs, endMs };
+        try {
+            if (typeof document !== 'undefined' && document && typeof document.getElementById === 'function') {
+                const startInput = document.getElementById('startDate');
+                const endInput = document.getElementById('endDate');
+                if (startInput) startInput.value = this.formatDateForInput(new Date(startMs));
+                if (endInput) endInput.value = this.formatDateForInput(new Date(endMs));
+            }
+        } catch (err) {
+            // DOM may be unavailable (tests) — the zoom window is still stored.
+        }
+        try {
+            this.applyDateFilterFromChart(new Date(startMs), new Date(endMs));
+        } catch (err) {
+            // Filtering may be unavailable in stub environments.
+        }
+        try {
+            const charts = Object.values(this.charts || {});
+            for (const chart of charts) {
+                if (chart && typeof chart.zoomScale === 'function') {
+                    try {
+                        chart.zoomScale('x', { min: startMs, max: endMs }, 'none');
+                    } catch (err) {
+                        // Ignore individual chart zoom failures.
+                    }
+                }
+            }
+        } catch (err) {
+            // Charts may be unavailable (tests).
         }
     }
 
