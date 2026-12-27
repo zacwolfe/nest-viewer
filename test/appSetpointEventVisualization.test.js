@@ -1258,3 +1258,59 @@ test('scheduled-overlay handlers still rebuild the Target chart (contrast)', () 
     assert.notEqual(viewer.charts.target, liveChart,
         'the sched handlers replace the chart instance (unlike the event filters)');
 });
+
+/* ------------------------------------------------------------------ */
+/* Structural regression: shared target-toggle control group           */
+/* ------------------------------------------------------------------ */
+
+test('index.html groups all four target toggles in one shared .chart-controls block', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+
+    // (1) Each toggle id appears exactly once in the whole file.
+    const ids = ['showCoolingTarget', 'showHeatingTarget',
+        'showSchedCoolingTarget', 'showSchedHeatingTarget'];
+    for (const id of ids) {
+        const occurrences = html.match(new RegExp('id="' + id + '"', 'g')) || [];
+        assert.equal(occurrences.length, 1,
+            'id "' + id + '" should appear exactly once in index.html');
+    }
+
+    // (2) The .chart-controls block containing showCoolingTarget spans through
+    // its closing </div> and includes all four toggles.
+    const controlsStart = html.indexOf('showCoolingTarget');
+    assert.ok(controlsStart !== -1, 'showCoolingTarget must exist in index.html');
+    const blockOpen = html.lastIndexOf('<div class="chart-controls"', controlsStart);
+    assert.ok(blockOpen !== -1,
+        'showCoolingTarget must live inside a .chart-controls block');
+    const blockClose = html.indexOf('</div>', controlsStart);
+    assert.ok(blockClose !== -1, 'the .chart-controls block must be closed');
+    const block = html.slice(blockOpen, blockClose);
+    for (const id of ids) {
+        assert.ok(block.includes(id),
+            'the shared .chart-controls block must contain "' + id + '"');
+    }
+    // The scheduled labels keep their visible text.
+    assert.ok(block.includes('Scheduled cooling target'),
+        'the shared block keeps the "Scheduled cooling target" label text');
+    assert.ok(block.includes('Scheduled heating target'),
+        'the shared block keeps the "Scheduled heating target" label text');
+
+    // (3) hideGradualAdjustments and minSetpointDelta remain inside the Target
+    // chart container (the block preceding #targetChart).
+    const targetChartIndex = html.indexOf('id="targetChart"');
+    assert.ok(targetChartIndex !== -1, '#targetChart must exist in index.html');
+    const containerStart = html.lastIndexOf('<div class="chart-container"', targetChartIndex);
+    assert.ok(containerStart !== -1, '#targetChart must live in a .chart-container');
+    const targetContainer = html.slice(containerStart, targetChartIndex);
+    assert.ok(targetContainer.includes('id="hideGradualAdjustments"'),
+        'hideGradualAdjustments stays in the Target chart container above #targetChart');
+    assert.ok(targetContainer.includes('id="minSetpointDelta"'),
+        'minSetpointDelta stays in the Target chart container above #targetChart');
+    // ...and the sched toggles are no longer in that container.
+    assert.ok(!targetContainer.includes('showSchedCoolingTarget'),
+        'showSchedCoolingTarget moved out of the Target chart container');
+    assert.ok(!targetContainer.includes('showSchedHeatingTarget'),
+        'showSchedHeatingTarget moved out of the Target chart container');
+});
