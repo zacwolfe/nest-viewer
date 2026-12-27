@@ -3602,6 +3602,87 @@ class NestDataViewer {
         return this.activeChartExtras;
     }
 
+    // Resolved minimum |delta| threshold for hiding tiny setpoint changes.
+    // Uses this.minSetpointDelta when it is a finite number >= 0, otherwise
+    // falls back to 0.5.
+    getEffectiveMinSetpointDelta() {
+        const value = this.minSetpointDelta;
+        if (typeof value === 'number' && isFinite(value) && value >= 0) return value;
+        return 0.5;
+    }
+
+    // Parses an event timestamp into epoch ms. Prefers numeric timestampMs,
+    // then numeric timestamp, then Date.parse(timestamp); null when the event
+    // is malformed or its timestamp is unparseable.
+    getSetpointEventTimestampMs(event) {
+        if (!event || typeof event !== 'object') return null;
+        if (typeof event.timestampMs === 'number' && isFinite(event.timestampMs)) return event.timestampMs;
+        if (typeof event.timestamp === 'number' && isFinite(event.timestamp)) return event.timestamp;
+        if (typeof event.timestamp === 'string' && event.timestamp) {
+            const parsed = Date.parse(event.timestamp);
+            return isNaN(parsed) ? null : parsed;
+        }
+        return null;
+    }
+
+    // Read-only visibility filter over setpoint events. Never mutates the
+    // source array and never re-derives events from raw records: it derives a
+    // NEW array from the passed events (or getFilteredChartExtras().setpointEvents).
+    // Rules:
+    //  - drops 'mode' events and events with null from/to or an unparseable
+    //    timestamp;
+    //  - drops 'gradual' events when this.hideGradualAdjustments is truthy;
+    //  - drops events whose delta is a finite number with
+    //    Math.abs(delta) < getEffectiveMinSetpointDelta() (events with
+    //    null/non-finite delta are kept unless dropped by the earlier rules);
+    //  - returns survivors sorted by timestamp ascending.
+    getVisibleSetpointEvents(events) {
+        let source = events;
+        if (!Array.isArray(source)) {
+            const extras = this.getFilteredChartExtras();
+            source = (extras && Array.isArray(extras.setpointEvents)) ? extras.setpointEvents : [];
+        }
+
+        const minDelta = this.getEffectiveMinSetpointDelta();
+        const hideGradual = !!this.hideGradualAdjustments;
+
+        const visible = [];
+        source.forEach((event) => {
+            if (!event || typeof event !== 'object') return;
+            if (event.source === 'mode') return;
+            if (event.from === null || event.from === undefined) return;
+            if (event.to === null || event.to === undefined) return;
+            const tsMs = this.getSetpointEventTimestampMs(event);
+            if (tsMs === null) return;
+            if (hideGradual && event.source === 'gradual') return;
+            const delta = event.delta;
+            if (typeof delta === 'number' && isFinite(delta) && Math.abs(delta) < minDelta) return;
+            visible.push(event);
+        });
+
+        visible.sort((a, b) => {
+            const aMs = this.getSetpointEventTimestampMs(a);
+            const bMs = this.getSetpointEventTimestampMs(b);
+            const aVal = aMs === null ? Infinity : aMs;
+            const bVal = bMs === null ? Infinity : bMs;
+            return aVal - bVal;
+        });
+
+        return visible;
+    }
+
+    // Distinct marker colors per setpoint event source. Unknown/missing
+    // sources fall back to a neutral gray-blue.
+    getSetpointSourceColor(source) {
+        const colors = {
+            scheduled: 'rgba(52, 152, 219, 0.9)',
+            manual: 'rgba(46, 204, 113, 0.9)',
+            away: 'rgba(155, 89, 182, 0.9)',
+            gradual: 'rgba(243, 156, 18, 0.9)'
+        };
+        return colors[source] || 'rgba(149, 165, 166, 0.9)';
+    }
+
     // Chart.js plugins that render the derived extras bundle (presence
     // shading + setpoint markers). Built fresh from getFilteredChartExtras()
     // so every chart construction and every re-delivery picks up the current
@@ -3614,8 +3695,12 @@ class NestDataViewer {
             afterDatasetsDraw: (chart) => {
                 try {
                     if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
-                    const extras = viewer.getFilteredChartExtras();
-                    const events = (extras && Array.isArray(extras.setpointEvents)) ? extras.setpointEvents : [];
+
+                    // Reset hitboxes at the start of every pass so stale
+                    // markers never survive a redraw.
+                    chart.$setpointMarkers = [];
+
+                    const events = viewer.getVisibleSetpointEvents();
                     if (!events.length) return;
 
                     const ctx = chart.ctx;
@@ -3625,20 +3710,17 @@ class NestDataViewer {
                     const viewMax = xScale.max;
 
                     ctx.save();
-                    ctx.strokeStyle = 'rgba(46, 204, 113, 0.85)';
-                    ctx.lineWidth = 2;
 
                     events.forEach((event) => {
                         if (!event || typeof event !== 'object') return;
-                        let tsMs = null;
-                        if (typeof event.timestampMs === 'number' && isFinite(event.timestampMs)) {
-                            tsMs = event.timestampMs;
-                        } else if (typeof event.timestamp === 'number' && isFinite(event.timestamp)) {
-                            tsMs = event.timestamp;
-                        } else if (typeof event.timestamp === 'string' && event.timestamp) {
-                            const parsed = Date.parse(event.timestamp);
-                            if (!isNaN(parsed)) tsMs = parsed;
-                        }
+                        // Never draw anything for null from/to or mode events
+                        // (getVisibleSetpointEvents already filters these, but
+                        // stay defensive for hand-built event lists).
+                        if (event.source === 'mode') return;
+                        if (event.from === null || event.from === undefined) return;
+                        if (event.to === null || event.to === undefined) return;
+
+                        const tsMs = viewer.getSetpointEventTimestampMs(event);
                         if (tsMs === null) return;
                         if (typeof viewMin === 'number' && tsMs < viewMin) return;
                         if (typeof viewMax === 'number' && tsMs > viewMax) return;
@@ -3646,10 +3728,23 @@ class NestDataViewer {
                         const px = xScale.getPixelForValue(tsMs);
                         if (!isFinite(px)) return;
                         const x = Math.max(area.left, Math.min(area.right, px));
+                        const y = area.top + 10;
+                        const radius = 4;
+
                         ctx.beginPath();
-                        ctx.moveTo(x, area.bottom);
-                        ctx.lineTo(x, area.bottom - 8);
+                        ctx.arc(x, y, radius, 0, Math.PI * 2);
+                        ctx.fillStyle = viewer.getSetpointSourceColor(event.source);
+                        ctx.fill();
+                        ctx.lineWidth = 1;
+                        ctx.strokeStyle = '#ffffff';
                         ctx.stroke();
+
+                        chart.$setpointMarkers.push({
+                            x: x,
+                            y: y,
+                            radius: radius + 3,
+                            event: event
+                        });
                     });
 
                     ctx.restore();
