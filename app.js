@@ -2772,12 +2772,12 @@ class NestDataViewer {
         this.updateTemperatureUnits();
     }
 
-    // Compute presence metrics from raw records: each record covers the
-    // interval implied by consecutive timestamps (falling back to the
-    // record's own interval when present). States resolve through
-    // PresenceUtils.presenceStateFromRecord so records missing the presence
-    // fields (demo/single-file data) still work. Every division is guarded
-    // against zero records / zero duration; never returns NaN/Infinity.
+    // Compute presence metrics from raw records via the shared coverage
+    // model: normalizePresenceRecords() + computePresenceCoverage(). Data
+    // gaps are never credited, away counters are capped at observed
+    // coverage, and away episodes break at gaps and home segments. Every
+    // division is guarded against zero records / zero duration; never
+    // returns NaN/Infinity.
     // ---- Shared presence coverage model ----
     // Canonical helpers used anywhere presence coverage is computed. All
     // methods are null-safe (non-array input, null entries) and never touch
@@ -2968,71 +2968,9 @@ class NestDataViewer {
             avgAwayDurationMs: 0,
             longestAwayDurationMs: 0
         };
-        const list = Array.isArray(records) ? records : [];
-        if (list.length === 0) return stats;
-
-        const utils = this.getPresenceUtils();
-        const stateOf = (rec) => {
-            if (utils && typeof utils.presenceStateFromRecord === 'function') {
-                try {
-                    return utils.presenceStateFromRecord(rec);
-                } catch (err) {
-                    // Fall through to the inline precedence below.
-                }
-            }
-            const manual = (typeof rec.manual_away_time === 'number' && isFinite(rec.manual_away_time)) ? rec.manual_away_time : 0;
-            const auto = (typeof rec.auto_away_time === 'number' && isFinite(rec.auto_away_time)) ? rec.auto_away_time : 0;
-            if (manual !== 0) return 'manual-away';
-            if (auto !== 0) return 'auto-away';
-            return 'home';
-        };
-
-        // Interval duration for each record: gap to the next record's
-        // timestamp, else the record's own interval (ms or minutes), else 0.
-        const toMs = (value) => {
-            if (value instanceof Date) {
-                const t = value.getTime();
-                return isNaN(t) ? null : t;
-            }
-            if (typeof value === 'number') return isFinite(value) ? value : null;
-            if (typeof value === 'string' && value) {
-                const parsed = Date.parse(value);
-                return isNaN(parsed) ? null : parsed;
-            }
-            return null;
-        };
-        const ownIntervalMs = (rec) => {
-            if (typeof rec.interval === 'number' && isFinite(rec.interval) && rec.interval > 0) {
-                return rec.interval;
-            }
-            if (typeof rec.interval_minutes === 'number' && isFinite(rec.interval_minutes) && rec.interval_minutes > 0) {
-                return rec.interval_minutes * 60000;
-            }
-            return 0;
-        };
-
-        const durations = [];
-        const states = [];
-        for (let i = 0; i < list.length; i++) {
-            const rec = list[i];
-            if (!rec || typeof rec !== 'object') {
-                durations.push(0);
-                states.push('home');
-                continue;
-            }
-            let duration = 0;
-            const curMs = toMs(rec.timestamp !== undefined ? rec.timestamp : rec.interval_start);
-            if (i < list.length - 1) {
-                const nextRec = list[i + 1];
-                const nextMs = toMs(nextRec && nextRec.timestamp !== undefined ? nextRec.timestamp : (nextRec ? nextRec.interval_start : undefined));
-                if (curMs !== null && nextMs !== null && nextMs > curMs) {
-                    duration = nextMs - curMs;
-                }
-            }
-            if (duration === 0) duration = ownIntervalMs(rec);
-            durations.push(duration);
-            states.push(stateOf(rec));
-        }
+        const items = this.normalizePresenceRecords(records);
+        if (items.length === 0) return stats;
+        const segments = this.computePresenceCoverage(items);
 
         let totalMs = 0;
         let homeMs = 0;
@@ -3044,32 +2982,43 @@ class NestDataViewer {
         let inAwayRun = false;
         let currentAwayRunMs = 0;
 
-        for (let i = 0; i < list.length; i++) {
-            const duration = durations[i] || 0;
-            const state = states[i];
-            totalMs += duration;
-            if (state === 'home') {
-                homeMs += duration;
+        for (let i = 0; i < segments.length; i++) {
+            const seg = segments[i];
+            const coverageMs = (typeof seg.coverageMs === 'number' && isFinite(seg.coverageMs) && seg.coverageMs > 0)
+                ? seg.coverageMs : 0;
+            const segAuto = (typeof seg.autoAwayMs === 'number' && isFinite(seg.autoAwayMs) && seg.autoAwayMs > 0)
+                ? seg.autoAwayMs : 0;
+            const segManual = (typeof seg.manualAwayMs === 'number' && isFinite(seg.manualAwayMs) && seg.manualAwayMs > 0)
+                ? seg.manualAwayMs : 0;
+            const segHome = Math.max(0, coverageMs - segAuto - segManual);
+            const segAwayMs = segAuto + segManual;
+
+            totalMs += coverageMs;
+            homeMs += segHome;
+            autoAwayMs += segAuto;
+            manualAwayMs += segManual;
+            awayMs += segAwayMs;
+
+            // A segment belongs to an away run only when it is non-home AND
+            // carries recorded away time. A run is broken by a home segment,
+            // a zero-coverage segment, or a data gap after the previous
+            // segment (the previous segment keeps its own coverage, but the
+            // next segment starts a fresh run).
+            const away = seg.state !== 'home' && segAwayMs > 0;
+            const prevGap = i > 0 && segments[i - 1].gapAfter === true;
+            if (prevGap || coverageMs === 0 || !away) {
                 inAwayRun = false;
-            } else if (state === 'auto-away') {
-                autoAwayMs += duration;
-                awayMs += duration;
-            } else {
-                manualAwayMs += duration;
-                awayMs += duration;
-            }
-            const away = state !== 'home';
-            if (away && !inAwayRun) {
-                // Start of a contiguous non-home run: counted once per run.
-                episodes++;
-                inAwayRun = true;
-            }
-            // Track the longest single away run (sum of its durations).
-            if (away) {
-                currentAwayRunMs += duration;
-                if (currentAwayRunMs > longestAwayMs) longestAwayMs = currentAwayRunMs;
-            } else {
                 currentAwayRunMs = 0;
+            }
+            if (away) {
+                if (!inAwayRun) {
+                    episodes++;
+                    inAwayRun = true;
+                }
+                // Each segment contributes only its own away duration, so a
+                // partial-away interval never overstates the run.
+                currentAwayRunMs += segAwayMs;
+                if (currentAwayRunMs > longestAwayMs) longestAwayMs = currentAwayRunMs;
             }
         }
 
