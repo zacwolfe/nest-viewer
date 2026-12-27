@@ -195,7 +195,7 @@ class NestDataViewer {
             });
         });
 
-        // Runtime aggregation listeners with debouncing
+        // runtimeAggregation listeners with debouncing
         const runtimeAggInputs = document.querySelectorAll('input[name="runtimeAggregation"]');
         runtimeAggInputs.forEach(input => {
             input.addEventListener('change', (event) => {
@@ -1197,10 +1197,11 @@ class NestDataViewer {
                 
             case 'runtimeAggregated':
                 this.updateRuntimeChartWithData(data, aggregationType);
-                // When the presence chart already exists, run the same combined
-                // refresh so both charts reflect the aggregated runtime data.
-                if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('presenceChart')) {
-                    this.refreshRuntimeAggregationCharts();
+                // Rebuild ONLY the presence chart from the current filtered time
+                // series. updatePresenceChart() never posts aggregateRuntime, so this
+                // cannot re-enter the worker and loop.
+                if (typeof this.updatePresenceChart === 'function') {
+                    this.updatePresenceChart();
                 }
                 break;
                 
