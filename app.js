@@ -2765,8 +2765,343 @@ class NestDataViewer {
             document.getElementById('dateRange').textContent = dateRange;
         }
         
+        // Presence metrics + away setpoints (null-safe DOM writes; the
+        // snapshot is always exposed on this.presenceStats for tests).
+        this.renderPresenceStats(dataToUse);
+        
         // Update temperature unit labels
         this.updateTemperatureUnits();
+    }
+
+    // Compute presence metrics from raw records: each record covers the
+    // interval implied by consecutive timestamps (falling back to the
+    // record's own interval when present). States resolve through
+    // PresenceUtils.presenceStateFromRecord so records missing the presence
+    // fields (demo/single-file data) still work. Every division is guarded
+    // against zero records / zero duration; never returns NaN/Infinity.
+    computePresenceStats(records) {
+        const stats = {
+            percentHome: 0,
+            autoAwayHours: 0,
+            manualAwayHours: 0,
+            awayEpisodes: 0,
+            avgAwayDurationMs: 0,
+            longestAwayDurationMs: 0
+        };
+        const list = Array.isArray(records) ? records : [];
+        if (list.length === 0) return stats;
+
+        const utils = this.getPresenceUtils();
+        const stateOf = (rec) => {
+            if (utils && typeof utils.presenceStateFromRecord === 'function') {
+                try {
+                    return utils.presenceStateFromRecord(rec);
+                } catch (err) {
+                    // Fall through to the inline precedence below.
+                }
+            }
+            const manual = (typeof rec.manual_away_time === 'number' && isFinite(rec.manual_away_time)) ? rec.manual_away_time : 0;
+            const auto = (typeof rec.auto_away_time === 'number' && isFinite(rec.auto_away_time)) ? rec.auto_away_time : 0;
+            if (manual !== 0) return 'manual-away';
+            if (auto !== 0) return 'auto-away';
+            return 'home';
+        };
+
+        // Interval duration for each record: gap to the next record's
+        // timestamp, else the record's own interval (ms or minutes), else 0.
+        const toMs = (value) => {
+            if (value instanceof Date) {
+                const t = value.getTime();
+                return isNaN(t) ? null : t;
+            }
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value) {
+                const parsed = Date.parse(value);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        const ownIntervalMs = (rec) => {
+            if (typeof rec.interval === 'number' && isFinite(rec.interval) && rec.interval > 0) {
+                return rec.interval;
+            }
+            if (typeof rec.interval_minutes === 'number' && isFinite(rec.interval_minutes) && rec.interval_minutes > 0) {
+                return rec.interval_minutes * 60000;
+            }
+            return 0;
+        };
+
+        const durations = [];
+        const states = [];
+        for (let i = 0; i < list.length; i++) {
+            const rec = list[i];
+            if (!rec || typeof rec !== 'object') {
+                durations.push(0);
+                states.push('home');
+                continue;
+            }
+            let duration = 0;
+            const curMs = toMs(rec.timestamp !== undefined ? rec.timestamp : rec.interval_start);
+            if (i < list.length - 1) {
+                const nextRec = list[i + 1];
+                const nextMs = toMs(nextRec && nextRec.timestamp !== undefined ? nextRec.timestamp : (nextRec ? nextRec.interval_start : undefined));
+                if (curMs !== null && nextMs !== null && nextMs > curMs) {
+                    duration = nextMs - curMs;
+                }
+            }
+            if (duration === 0) duration = ownIntervalMs(rec);
+            durations.push(duration);
+            states.push(stateOf(rec));
+        }
+
+        let totalMs = 0;
+        let homeMs = 0;
+        let autoAwayMs = 0;
+        let manualAwayMs = 0;
+        let awayMs = 0;
+        let episodes = 0;
+        let longestAwayMs = 0;
+        let inAwayRun = false;
+        let currentAwayRunMs = 0;
+
+        for (let i = 0; i < list.length; i++) {
+            const duration = durations[i] || 0;
+            const state = states[i];
+            totalMs += duration;
+            if (state === 'home') {
+                homeMs += duration;
+                inAwayRun = false;
+            } else if (state === 'auto-away') {
+                autoAwayMs += duration;
+                awayMs += duration;
+            } else {
+                manualAwayMs += duration;
+                awayMs += duration;
+            }
+            const away = state !== 'home';
+            if (away && !inAwayRun) {
+                // Start of a contiguous non-home run: counted once per run.
+                episodes++;
+                inAwayRun = true;
+            }
+            // Track the longest single away run (sum of its durations).
+            if (away) {
+                currentAwayRunMs += duration;
+                if (currentAwayRunMs > longestAwayMs) longestAwayMs = currentAwayRunMs;
+            } else {
+                currentAwayRunMs = 0;
+            }
+        }
+
+        stats.percentHome = totalMs > 0 ? (homeMs / totalMs) * 100 : 0;
+        stats.autoAwayHours = autoAwayMs / 3600000;
+        stats.manualAwayHours = manualAwayMs / 3600000;
+        stats.awayEpisodes = episodes;
+        stats.avgAwayDurationMs = episodes > 0 ? awayMs / episodes : 0;
+        stats.longestAwayDurationMs = longestAwayMs;
+        return stats;
+    }
+
+    // Latest structuremode presence change, read ONLY from the exact
+    // structuremode log (the presenceEvents array of
+    // this.getFilteredChartExtras(), falling back to this.presenceEvents).
+    // Returns { structureMode, changeReason } or null when no events exist —
+    // never inferred from HVAC records.
+    getLatestPresenceChange() {
+        let events = [];
+        try {
+            const extras = this.getFilteredChartExtras();
+            if (extras && Array.isArray(extras.presenceEvents)) {
+                events = extras.presenceEvents;
+            } else if (Array.isArray(this.presenceEvents)) {
+                events = this.presenceEvents;
+            }
+        } catch (err) {
+            events = [];
+        }
+        if (!Array.isArray(events) || events.length === 0) return null;
+
+        const eventMs = (ev) => {
+            if (!ev || typeof ev !== 'object') return null;
+            if (typeof ev.timestampMs === 'number' && isFinite(ev.timestampMs)) return ev.timestampMs;
+            if (ev.timestamp !== undefined && ev.timestamp !== null) {
+                const parsed = (ev.timestamp instanceof Date)
+                    ? ev.timestamp.getTime()
+                    : Date.parse(String(ev.timestamp));
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+
+        let latest = null;
+        let latestMs = null;
+        for (let i = 0; i < events.length; i++) {
+            const ev = events[i];
+            if (!ev || typeof ev !== 'object') continue;
+            const ms = eventMs(ev);
+            if (ms === null) continue;
+            if (latestMs === null || ms >= latestMs) {
+                latestMs = ms;
+                latest = ev;
+            }
+        }
+        if (!latest) return null;
+        return {
+            structureMode: (latest.structureMode !== undefined && latest.structureMode !== null) ? latest.structureMode : null,
+            changeReason: (latest.changeReason !== undefined && latest.changeReason !== null) ? latest.changeReason : null
+        };
+    }
+
+    // Away heating/cooling setpoints from the current records (falling back
+    // to the latest prepared point / filtered extras). Raw values are
+    // converted with getTemperatureForDisplay() into the active display unit.
+    // Returns { heatingTemp, coolingTemp } with null for missing sides.
+    getAwaySetpointsForStats(records) {
+        let heating = null;
+        let cooling = null;
+        const list = Array.isArray(records) ? records : [];
+
+        // Preferred: the latest record carrying either away setpoint.
+        for (let i = list.length - 1; i >= 0; i--) {
+            const rec = list[i];
+            if (!rec || typeof rec !== 'object') continue;
+            if (heating === null && typeof rec.away_heating_temp === 'number' && isFinite(rec.away_heating_temp)) {
+                heating = rec.away_heating_temp;
+            }
+            if (cooling === null && typeof rec.away_cooling_temp === 'number' && isFinite(rec.away_cooling_temp)) {
+                cooling = rec.away_cooling_temp;
+            }
+            if (heating !== null && cooling !== null) break;
+        }
+
+        // Fallback: the latest prepared point (already display-converted).
+        if ((heating === null || cooling === null) && Array.isArray(this.timeSeriesData) && this.timeSeriesData.length > 0) {
+            for (let i = this.timeSeriesData.length - 1; i >= 0; i--) {
+                const point = this.timeSeriesData[i];
+                if (!point || typeof point !== 'object') continue;
+                if (heating === null && typeof point.awayHeatingTemp === 'number' && isFinite(point.awayHeatingTemp)) {
+                    heating = point.awayHeatingTemp;
+                }
+                if (cooling === null && typeof point.awayCoolingTemp === 'number' && isFinite(point.awayCoolingTemp)) {
+                    cooling = point.awayCoolingTemp;
+                }
+                if (heating !== null && cooling !== null) break;
+            }
+        }
+
+        // Fallback: the filtered extras bundle (if it carries setpoints).
+        if (heating === null || cooling === null) {
+            try {
+                const extras = this.getFilteredChartExtras();
+                const source = extras && Array.isArray(extras.awaySetpoints) ? extras.awaySetpoints : null;
+                if (source && source.length > 0) {
+                    const last = source[source.length - 1];
+                    if (last && typeof last === 'object') {
+                        if (heating === null && typeof last.awayHeatingTemp === 'number' && isFinite(last.awayHeatingTemp)) {
+                            heating = last.awayHeatingTemp;
+                        }
+                        if (cooling === null && typeof last.awayCoolingTemp === 'number' && isFinite(last.awayCoolingTemp)) {
+                            cooling = last.awayCoolingTemp;
+                        }
+                    }
+                }
+            } catch (err) {
+                // Extras unavailable; leave as-is.
+            }
+        }
+
+        return {
+            heatingTemp: (heating !== null) ? this.getTemperatureForDisplay(heating) : null,
+            coolingTemp: (cooling !== null) ? this.getTemperatureForDisplay(cooling) : null
+        };
+    }
+
+    // Null-safe DOM write helper: a missing element never throws.
+    setPresenceStatText(id, text) {
+        try {
+            const el = document.getElementById(id);
+            if (el) el.textContent = text;
+        } catch (err) {
+            // Stub documents without getElementById must not break stats.
+        }
+    }
+
+    // Compute the presence snapshot, expose it on this.presenceStats and
+    // render it into the presence stats elements. Never throws.
+    renderPresenceStats(dataToUse) {
+        const records = Array.isArray(dataToUse) ? dataToUse : [];
+        const presence = this.computePresenceStats(records);
+        const lastChange = this.getLatestPresenceChange();
+        const awaySetpoints = this.getAwaySetpointsForStats(records);
+
+        // Plain-object snapshot for tests (no DOM required).
+        this.presenceStats = {
+            percentHome: presence.percentHome,
+            autoAwayHours: presence.autoAwayHours,
+            manualAwayHours: presence.manualAwayHours,
+            awayEpisodes: presence.awayEpisodes,
+            avgAwayDurationMs: presence.avgAwayDurationMs,
+            longestAwayDurationMs: presence.longestAwayDurationMs,
+            lastChange: lastChange,
+            awayHeatingTemp: awaySetpoints.heatingTemp,
+            awayCoolingTemp: awaySetpoints.coolingTemp
+        };
+
+        const formatDuration = (ms) => {
+            if (!isFinite(ms) || ms <= 0) return '0h 0m';
+            const totalMinutes = Math.floor(ms / 60000);
+            const hours = Math.floor(totalMinutes / 60);
+            const minutes = totalMinutes % 60;
+            return `${hours}h ${minutes}m`;
+        };
+
+        // Show the stats card whenever there is data to describe.
+        try {
+            const card = document.getElementById('presenceStatsCard');
+            if (card) card.style.display = records.length > 0 ? '' : 'none';
+        } catch (err) {
+            // Ignore stub documents.
+        }
+
+        this.setPresenceStatText('presenceTimeHome', `${presence.percentHome.toFixed(1)}%`);
+        this.setPresenceStatText('presenceAutoAwayHours', presence.autoAwayHours.toFixed(1));
+        this.setPresenceStatText('presenceManualAwayHours', presence.manualAwayHours.toFixed(1));
+        this.setPresenceStatText('presenceAwayEpisodes', String(presence.awayEpisodes));
+        this.setPresenceStatText('presenceAvgAwayDuration', formatDuration(presence.avgAwayDurationMs));
+        this.setPresenceStatText('presenceLongestAwayDuration', formatDuration(presence.longestAwayDurationMs));
+
+        // Last presence change: only from the structuremode log; neutral
+        // placeholder when no presenceEvents exist (never inferred).
+        if (lastChange && lastChange.structureMode !== null) {
+            const reason = lastChange.changeReason;
+            this.setPresenceStatText('presenceLastChange',
+                reason ? `${lastChange.structureMode} (${reason})` : String(lastChange.structureMode));
+        } else {
+            this.setPresenceStatText('presenceLastChange', '—');
+        }
+
+        // Away setpoints: shown when at least one side is present, hidden
+        // (no error) when both are absent.
+        const heating = awaySetpoints.heatingTemp;
+        const cooling = awaySetpoints.coolingTemp;
+        // Short unit symbol matching the active display unit (the long label
+        // from getTemperatureUnitLabel() is for prose, not stat values).
+        const unit = this.temperatureUnit === 'F' ? '°F' : '°C';
+        try {
+            const row = document.getElementById('presenceAwaySetpointsRow');
+            if (heating === null && cooling === null) {
+                this.setPresenceStatText('presenceAwaySetpoints', '');
+                if (row) row.style.display = 'none';
+            } else {
+                const parts = [];
+                if (heating !== null) parts.push(`Away heating ${heating.toFixed(1)}${unit}`);
+                if (cooling !== null) parts.push(`Away cooling ${cooling.toFixed(1)}${unit}`);
+                this.setPresenceStatText('presenceAwaySetpoints', parts.join(' / '));
+                if (row) row.style.display = '';
+            }
+        } catch (err) {
+            // Row missing in stub documents: nothing to hide, no error.
+        }
     }
 
     createCharts() {
