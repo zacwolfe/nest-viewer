@@ -1069,6 +1069,12 @@ class NestDataViewer {
             case 'chartDataReady':
                 this.updateProgressStep('stats');
                 this.timeSeriesData = data;
+                // Capture the range that is active *before* the extras install
+                // clears it, so a range survives every reply — not just the
+                // first one carrying a pendingRangeRestore payload.
+                const activeBefore = (this.activeDateRange && (typeof this.activeDateRange.startMs === 'number' || typeof this.activeDateRange.endMs === 'number'))
+                    ? { startMs: this.activeDateRange.startMs, endMs: this.activeDateRange.endMs }
+                    : null;
                 this.installInitialChartExtras({
                     setpointEvents: message.setpointEvents || [],
                     presenceSpans: message.presenceSpans || [],
@@ -1076,21 +1082,24 @@ class NestDataViewer {
                     currentTraits: message.currentTraits || this.currentTraits || {}
                 });
 
-                // Restore a pending range from a unit-toggle rebuild, if any,
-                // so the session's active date range and derived extras view
-                // survive the chartDataReady reset. Always clear the field so
-                // it can never leak into a later load.
-                if (this.pendingRangeRestore) {
-                    const { startMs, endMs } = this.pendingRangeRestore;
+                // Re-apply the pending range from a unit-toggle rebuild (which
+                // takes precedence) or the range that was active before this
+                // reply, so the session's active date range and derived extras
+                // view survive the chartDataReady reset. Always clear the
+                // pending field so it can never leak into a later load.
+                const rangeToRestore = this.pendingRangeRestore || activeBefore;
+                const { startMs, endMs } = rangeToRestore || {};
+                if (rangeToRestore && (Number.isFinite(startMs) || Number.isFinite(endMs))) {
                     this.activeDateRange = { startMs, endMs };
                     const rangeFiltered = this.data.filter(record =>
-                        record.timestamp >= new Date(startMs) && record.timestamp <= new Date(endMs)
+                        (!Number.isFinite(startMs) || record.timestamp >= new Date(startMs)) &&
+                        (!Number.isFinite(endMs) || record.timestamp <= new Date(endMs))
                     );
                     this.filteredData = rangeFiltered.length > 0 ? rangeFiltered : [...this.data];
                     this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
                     this.derivedExtrasFiltered = true;
-                    this.pendingRangeRestore = null;
                 }
+                this.pendingRangeRestore = null;
 
                 // Break up the work into smaller chunks
                 setTimeout(() => {
