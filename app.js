@@ -3902,6 +3902,8 @@ class NestDataViewer {
         const indoorTempData = [];
         const coolingTargetData = [];
         const heatingTargetData = [];
+        const schedCoolingTargetData = [];
+        const schedHeatingTargetData = [];
         
         for (let i = 0; i < timeSeriesData.length; i++) {
             const d = timeSeriesData[i];
@@ -3909,48 +3911,84 @@ class NestDataViewer {
             indoorTempData.push({ x: d.x, y: d.indoorTemp, presenceState });
             coolingTargetData.push({ x: d.x, y: d.coolingTarget, presenceState });
             heatingTargetData.push({ x: d.x, y: d.heatingTarget, presenceState });
+            schedCoolingTargetData.push({ x: d.x, y: d.schedCoolingTarget ?? null, presenceState });
+            schedHeatingTargetData.push({ x: d.x, y: d.schedHeatingTarget ?? null, presenceState });
+        }
+        
+        const datasets = [
+            {
+                label: 'Indoor Temperature',
+                data: indoorTempData,
+                borderColor: '#ff6b6b',
+                backgroundColor: 'rgba(255, 107, 107, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                tension: 0.3,
+                pointRadius: 0,
+                pointHoverRadius: 4
+            },
+            {
+                label: 'Cooling Target',
+                data: coolingTargetData,
+                borderColor: '#45b7d1',
+                backgroundColor: 'rgba(69, 183, 209, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                pointRadius: 0,
+                pointHoverRadius: 4
+            },
+            {
+                label: 'Heating Target',
+                data: heatingTargetData,
+                borderColor: '#f39c12',
+                backgroundColor: 'rgba(243, 156, 18, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                pointRadius: 0,
+                pointHoverRadius: 4
+            }
+        ];
+        
+        if (this.showSchedCoolingTarget) {
+            datasets.push({
+                label: 'Scheduled Cooling Target',
+                data: schedCoolingTargetData,
+                borderColor: '#9fd7e8',
+                backgroundColor: 'rgba(159, 215, 232, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                borderDash: [5, 5],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false
+            });
+        }
+        
+        if (this.showSchedHeatingTarget) {
+            datasets.push({
+                label: 'Scheduled Heating Target',
+                data: schedHeatingTargetData,
+                borderColor: '#f8c97b',
+                backgroundColor: 'rgba(248, 201, 123, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                borderDash: [5, 5],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false
+            });
         }
         
         this.charts.target = new Chart(document.getElementById('targetChart'), {
             type: 'line',
             data: {
-                datasets: [
-                    {
-                        label: 'Indoor Temperature',
-                        data: indoorTempData,
-                        borderColor: '#ff6b6b',
-                        backgroundColor: 'rgba(255, 107, 107, 0.1)',
-                        borderWidth: 2,
-                        fill: false,
-                        tension: 0.3,
-                        pointRadius: 0,
-                        pointHoverRadius: 4
-                    },
-                    {
-                        label: 'Cooling Target',
-                        data: coolingTargetData,
-                        borderColor: '#45b7d1',
-                        backgroundColor: 'rgba(69, 183, 209, 0.1)',
-                        borderWidth: 2,
-                        fill: false,
-                        tension: 0.3,
-                        borderDash: [5, 5],
-                        pointRadius: 0,
-                        pointHoverRadius: 4
-                    },
-                    {
-                        label: 'Heating Target',
-                        data: heatingTargetData,
-                        borderColor: '#f39c12',
-                        backgroundColor: 'rgba(243, 156, 18, 0.1)',
-                        borderWidth: 2,
-                        fill: false,
-                        tension: 0.3,
-                        borderDash: [5, 5],
-                        pointRadius: 0,
-                        pointHoverRadius: 4
-                    }
-                ]
+                datasets
             },
             options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
             plugins: this.getDerivedExtrasPlugins()
