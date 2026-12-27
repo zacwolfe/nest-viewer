@@ -250,9 +250,9 @@ class NestDataViewer {
             hideGradualEl.addEventListener('change', (event) => {
                 this.hideGradualAdjustments = event.target.checked;
                 this.saveSetting('hideGradualAdjustments', event.target.checked);
-                if (this.charts && this.charts.target && typeof this.updateTargetChart === 'function') {
-                    this.updateTargetChart();
-                }
+                // No chart rebuild here: the existing Target chart stays live
+                // (legend-hidden series survive); the redraw below repaints it
+                // and the setpointMarkers plugin re-reads the current filters.
                 try {
                     if (typeof this.renderSetpointEventTable === 'function') {
                         this.renderSetpointEventTable();
@@ -280,9 +280,9 @@ class NestDataViewer {
                 }
                 this.minSetpointDelta = value;
                 this.saveSetting('minSetpointDelta', value);
-                if (this.charts && this.charts.target && typeof this.updateTargetChart === 'function') {
-                    this.updateTargetChart();
-                }
+                // No chart rebuild here: the existing Target chart stays live
+                // (legend-hidden series survive); the redraw below repaints it
+                // and the setpointMarkers plugin re-reads the current filters.
                 try {
                     if (typeof this.renderSetpointEventTable === 'function') {
                         this.renderSetpointEventTable();

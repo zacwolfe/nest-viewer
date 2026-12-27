@@ -1082,3 +1082,179 @@ test('getSetpointEventActorInfo() reads a nested-only currentActorInfo shape wit
             `no cell may contain 'undefined' (got '${text}')`);
     });
 });
+
+/* ------------------------------------------------------------------ */
+/* 11) Event-filter handlers preserve the live Target chart instance  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Viewer with a hand-written setpoint-event bundle and a live stub chart
+ * installed as viewer.charts.target. The stub records destroy()/update()
+ * calls and carries a sentinel id so identity assertions are unambiguous.
+ */
+function makeLiveChartViewer() {
+    const { ctx, viewer } = makeViewer();
+
+    const events = [
+        // Survives the default rules (|delta| >= 0.5, not gradual).
+        makeEvent({ source: 'scheduled', from: 20, to: 21, delta: 1, timestamp: '2025-01-01T06:00:00Z' }),
+        makeEvent({ source: 'manual', from: 21, to: 19, delta: -2, timestamp: '2025-01-01T07:00:00Z' }),
+        // Gradual event above the delta threshold: only hideGradualAdjustments
+        // can drop it.
+        makeEvent({ source: 'gradual', from: 22, to: 24, delta: 2, timestamp: '2025-01-01T08:00:00Z' }),
+        // Small delta above the 0.5 default but below 1: only a raised
+        // minSetpointDelta can drop it.
+        makeEvent({ source: 'away', from: 19, to: 19.6, delta: 0.6, timestamp: '2025-01-01T09:00:00Z' }),
+    ];
+    viewer.chartExtras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: {},
+    };
+    viewer.filteredChartExtras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: {},
+    };
+    viewer.derivedExtrasFiltered = true;
+    viewer.activeDateRange = null;
+
+    const liveChart = {
+        id: 'sentinel-target-chart',
+        destroyCalls: 0,
+        updateCalls: 0,
+        destroy() { this.destroyCalls += 1; },
+        update() { this.updateCalls += 1; },
+    };
+    viewer.charts = { target: liveChart };
+
+    return { ctx, viewer, liveChart, events };
+}
+
+/** Fire every change listener of an element with the given target props. */
+function fireChange(ctx, id, targetProps) {
+    const el = ctx.document.getElementById(id);
+    const handlers = el._handlers.get('change') || [];
+    assert.ok(handlers.length > 0, `${id} should have a change listener`);
+    for (const fn of handlers) {
+        fn.call(el, {
+            target: Object.assign({ value: el.value, checked: el.checked }, targetProps),
+        });
+    }
+    return el;
+}
+
+test('hideGradualAdjustments handler preserves the live Target chart instance', () => {
+    const { ctx, viewer, liveChart } = makeLiveChartViewer();
+
+    // Baseline: all four events are visible with default settings.
+    assert.equal(viewer.getVisibleSetpointEvents().length, 4);
+    assert.equal(liveChart.updateCalls, 0, 'no redraw has happened yet');
+
+    fireChange(ctx, 'hideGradualAdjustments', { checked: true });
+
+    // (1) The chart reference is the SAME object; nothing was destroyed.
+    assert.equal(viewer.charts.target, liveChart,
+        'viewer.charts.target is still the exact same chart object');
+    assert.equal(liveChart.destroyCalls, 0,
+        'the handler must not destroy the existing Target chart');
+    assert.equal(liveChart.updateCalls > 0, true,
+        'the handler repaints the existing chart via redrawChartsWithDerivedExtras()');
+
+    // (2) State was updated.
+    assert.equal(viewer.hideGradualAdjustments, true);
+
+    // (3) The table re-render path ran and reflects the new filter: the
+    // gradual event is gone, the other three remain. No exception was thrown
+    // (fireChange would have propagated any).
+    const rows = viewer.renderedSetpointEventTable;
+    assert.ok(Array.isArray(rows), 'renderedSetpointEventTable is an array');
+    assert.equal(rows.length, 3, 'the gradual event is dropped, three remain');
+    assert.ok(!rows.some((r) => r.source === 'gradual'),
+        'no gradual row survives hideGradualAdjustments');
+    assert.deepEqual(plain(rows.map((r) => r.source).sort()), ['away', 'manual', 'scheduled']);
+
+    // (4) The setpointMarkers plugin, driven with the existing chart, paints
+    // only the visible events after the filter change.
+    const plugin = getMarkersPlugin(viewer);
+    const min = Date.parse('2025-01-01T00:00:00Z');
+    const max = Date.parse('2025-01-02T00:00:00Z');
+    const chart = makePluginChart({ min, max });
+    plugin.afterDatasetsDraw(chart);
+    const markers = chart.$setpointMarkers;
+    assert.equal(markers.length, 3, 'one hitbox per visible event');
+    assert.ok(!markers.some((m) => m.event.source === 'gradual'),
+        'no marker is painted for the hidden gradual event');
+    assert.deepEqual(
+        plain(markers.map((m) => m.event.source).sort()),
+        ['away', 'manual', 'scheduled'],
+        'markers match getVisibleSetpointEvents() exactly'
+    );
+});
+
+test('minSetpointDelta handler preserves the live Target chart instance', () => {
+    const { ctx, viewer, liveChart } = makeLiveChartViewer();
+
+    fireChange(ctx, 'minSetpointDelta', { value: '1' });
+
+    // (1) Same chart object, no destroy.
+    assert.equal(viewer.charts.target, liveChart,
+        'viewer.charts.target is still the exact same chart object');
+    assert.equal(liveChart.destroyCalls, 0,
+        'the handler must not destroy the existing Target chart');
+    assert.equal(liveChart.updateCalls > 0, true,
+        'the handler repaints the existing chart via redrawChartsWithDerivedExtras()');
+
+    // (2) State was updated (parsed to a number).
+    assert.equal(viewer.minSetpointDelta, 1);
+
+    // (3) The table re-render path ran: the 0.4-delta away event is dropped,
+    // the |delta| >= 1 events remain. No exception was thrown.
+    const rows = viewer.renderedSetpointEventTable;
+    assert.ok(Array.isArray(rows), 'renderedSetpointEventTable is an array');
+    assert.equal(rows.length, 3, 'the sub-threshold event is dropped, three remain');
+    assert.ok(!rows.some((r) => r.source === 'away'),
+        'the 0.6-delta event is gone under minSetpointDelta = 1');
+    assert.deepEqual(plain(rows.map((r) => r.source).sort()), ['gradual', 'manual', 'scheduled']);
+
+    // (4) The plugin paints only the visible events after the filter change.
+    const plugin = getMarkersPlugin(viewer);
+    const min = Date.parse('2025-01-01T00:00:00Z');
+    const max = Date.parse('2025-01-02T00:00:00Z');
+    const chart = makePluginChart({ min, max });
+    plugin.afterDatasetsDraw(chart);
+    const markers = chart.$setpointMarkers;
+    assert.equal(markers.length, 3, 'one hitbox per visible event');
+    assert.ok(!markers.some((m) => m.event.source === 'away'),
+        'no marker is painted for the sub-threshold event');
+    assert.deepEqual(
+        plain(markers.map((m) => m.event.source).sort()),
+        ['gradual', 'manual', 'scheduled'],
+        'markers match getVisibleSetpointEvents() exactly'
+    );
+});
+
+test('scheduled-overlay handlers still rebuild the Target chart (contrast)', () => {
+    const { ctx, viewer, liveChart } = makeLiveChartViewer();
+
+    // These handlers must keep calling updateTargetChart(): with a live chart
+    // installed, updateTargetChart() destroys it and installs a replacement.
+    const rebuilds = [];
+    const originalUpdate = viewer.updateTargetChart.bind(viewer);
+    viewer.updateTargetChart = function () {
+        rebuilds.push(this.charts.target);
+        return originalUpdate();
+    };
+
+    fireChange(ctx, 'showSchedCoolingTarget', { checked: true });
+    fireChange(ctx, 'showSchedHeatingTarget', { checked: true });
+
+    assert.equal(rebuilds.length, 2,
+        'each sched-overlay handler still rebuilds the Target chart');
+    assert.ok(liveChart.destroyCalls > 0,
+        'the rebuild path destroys the previously installed chart');
+    assert.notEqual(viewer.charts.target, liveChart,
+        'the sched handlers replace the chart instance (unlike the event filters)');
+});
