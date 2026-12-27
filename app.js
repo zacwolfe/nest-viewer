@@ -3956,10 +3956,17 @@ class NestDataViewer {
     }
 
     // Actor info for the setpoint-event table. Reads the trait snapshot from
-    // getFilteredChartExtras().currentTraits (never mutates it): when a
-    // targetTemperatureSettings entry exists, reports its actor method
-    // (HVAC_ACTOR_METHOD_LOCAL / HVAC_ACTOR_METHOD_IOS) and timeOfAction;
-    // otherwise returns null so the cell renders as an em dash.
+    // getFilteredChartExtras().currentTraits (never mutates it): scans the
+    // targetTemperatureSettings payload — the settings object itself, its
+    // entries/values, objects nested inside arrays under object keys, and any
+    // nested actor payload (currentActorInfo / actorInfo / currentActor) —
+    // for actor method + action time. Flat `actorMethod` wins over `method`,
+    // and among all candidates the one with the latest parseable action time
+    // wins (a candidate without a parseable time never beats one that has a
+    // time; when no candidate has a parseable time the first candidate with a
+    // method wins). Returns { actorMethod, timeOfAction } (timeOfAction is the
+    // raw value, or null when absent/empty) or null so the cell renders as an
+    // em dash; never throws.
     getSetpointEventActorInfo() {
         try {
             const extras = this.getFilteredChartExtras();
@@ -3969,42 +3976,130 @@ class NestDataViewer {
             if (!traits || !traits.targetTemperatureSettings) return null;
 
             const settings = traits.targetTemperatureSettings;
-            // The snapshot may be a plain object or hold per-field entries
-            // (e.g. { heat: [...], cool: [...] }); scan both shapes for the
-            // actor fields without ever throwing.
-            const candidates = [settings];
+            // Nested actor payload fields, in preference order.
+            const NESTED_PAYLOAD_KEYS = ['currentActorInfo', 'actorInfo', 'currentActor'];
+
+            // Collect every object candidate: the settings object itself, all
+            // array entries, all object values, all objects found inside
+            // arrays stored under object keys, and every nested actor payload
+            // of those objects. Never mutates the snapshot.
+            const candidates = [];
+            const seen = new Set();
+            const addCandidate = (obj) => {
+                if (!obj || typeof obj !== 'object') return;
+                if (seen.has(obj)) return;
+                seen.add(obj);
+                candidates.push(obj);
+            };
+            const addNestedPayloads = (obj) => {
+                NESTED_PAYLOAD_KEYS.forEach((key) => {
+                    const nested = obj[key];
+                    if (nested && typeof nested === 'object') addCandidate(nested);
+                });
+            };
+
+            addCandidate(settings);
             if (Array.isArray(settings)) {
                 settings.forEach((entry) => {
-                    if (entry && typeof entry === 'object') candidates.push(entry);
+                    if (entry && typeof entry === 'object') {
+                        addCandidate(entry);
+                        addNestedPayloads(entry);
+                    }
                 });
             } else if (settings && typeof settings === 'object') {
                 Object.keys(settings).forEach((key) => {
                     const entry = settings[key];
                     if (Array.isArray(entry)) {
                         entry.forEach((sub) => {
-                            if (sub && typeof sub === 'object') candidates.push(sub);
+                            if (sub && typeof sub === 'object') {
+                                addCandidate(sub);
+                                addNestedPayloads(sub);
+                            }
                         });
                     } else if (entry && typeof entry === 'object') {
-                        candidates.push(entry);
+                        addCandidate(entry);
+                        addNestedPayloads(entry);
                     }
                 });
             }
 
+            // For each candidate extract a method (actorMethod first, then
+            // method, then the nested payload's method/actorMethod) and an
+            // action time (timeOfAction, then actionTime, then the nested
+            // payload's timeOfAction/actionTime/timestamp).
+            const isNonEmpty = (value) => value !== undefined && value !== null && value !== '';
+            const candidatesWithMethod = [];
             for (let i = 0; i < candidates.length; i++) {
                 const entry = candidates[i];
                 if (!entry || typeof entry !== 'object') continue;
-                const method = entry.actorMethod;
-                const timeOfAction = entry.timeOfAction;
-                if (method !== undefined && method !== null && method !== '') {
-                    return {
+
+                // Method: actorMethod first, then method, then the nested
+                // payload's method/actorMethod. Time: timeOfAction, then
+                // actionTime, then the nested payload's timeOfAction/
+                // actionTime/timestamp.
+                let method = entry.actorMethod;
+                if (!isNonEmpty(method)) method = entry.method;
+                let timeOfAction = entry.timeOfAction;
+                if (!isNonEmpty(timeOfAction)) timeOfAction = entry.actionTime;
+                if (!isNonEmpty(method) || !isNonEmpty(timeOfAction)) {
+                    for (let k = 0; k < NESTED_PAYLOAD_KEYS.length; k++) {
+                        const nested = entry[NESTED_PAYLOAD_KEYS[k]];
+                        if (!nested || typeof nested !== 'object') continue;
+                        if (!isNonEmpty(method)) {
+                            method = isNonEmpty(nested.method) ? nested.method : nested.actorMethod;
+                        }
+                        if (!isNonEmpty(timeOfAction)) {
+                            timeOfAction = isNonEmpty(nested.timeOfAction)
+                                ? nested.timeOfAction
+                                : (isNonEmpty(nested.actionTime) ? nested.actionTime : nested.timestamp);
+                        }
+                        if (isNonEmpty(method) && isNonEmpty(timeOfAction)) break;
+                    }
+                }
+
+                if (isNonEmpty(method)) {
+                    candidatesWithMethod.push({
                         actorMethod: String(method),
-                        timeOfAction: (timeOfAction === undefined || timeOfAction === null || timeOfAction === '')
-                            ? null
-                            : timeOfAction
-                    };
+                        timeOfAction: isNonEmpty(timeOfAction) ? timeOfAction : null
+                    });
                 }
             }
-            return null;
+            if (!candidatesWithMethod.length) return null;
+
+            // Latest parseable action time wins; no parseable time anywhere
+            // falls back to the first candidate with a method.
+            const parseTime = (value) => {
+                if (value === null || value === undefined || value === '') return null;
+                try {
+                    if (typeof value === 'number') {
+                        return isFinite(value) ? value : null;
+                    }
+                    if (typeof value.getTime === 'function') {
+                        const ms = value.getTime();
+                        return isFinite(ms) ? ms : null;
+                    }
+                    if (typeof value === 'string') {
+                        const ms = Date.parse(value);
+                        return isFinite(ms) ? ms : null;
+                    }
+                } catch (err) {
+                    return null;
+                }
+                return null;
+            };
+
+            let best = null;
+            let bestMs = null;
+            for (let i = 0; i < candidatesWithMethod.length; i++) {
+                const candidate = candidatesWithMethod[i];
+                const ms = parseTime(candidate.timeOfAction);
+                if (ms === null) continue;
+                if (bestMs === null || ms > bestMs) {
+                    best = candidate;
+                    bestMs = ms;
+                }
+            }
+            return best || candidatesWithMethod[0];
         } catch (err) {
             return null;
         }

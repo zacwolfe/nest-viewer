@@ -949,3 +949,136 @@ test('clicking a table row zooms charts, date inputs and the table to the event 
     assert.ok(!afterRows.some((r) => r.timestampMs === farMs),
         'the out-of-window event is gone after the zoom');
 });
+
+/* ------------------------------------------------------------------ */
+/* 10) Nested currentActorInfo payloads + newest-wins actor selection  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Trait snapshot whose entries carry nested currentActorInfo payloads (and
+ * one older flat actorMethod). The 'auto' entry holds the newest action
+ * time, so it must win the selection.
+ */
+const NESTED_ACTOR_TRAIT_SETTINGS = {
+    targetTemperatureSettings: {
+        heat: [{
+            time_zone: 'America/Los_Angeles',
+            days_of_week: [1, 2, 3, 4, 5],
+            setpoint_celsius: 20,
+            currentActorInfo: {
+                method: 'HVAC_ACTOR_METHOD_IOS',
+                timeOfAction: '2025-06-15T18:30:00Z'
+            }
+        }],
+        cool: [{
+            time_zone: 'America/Los_Angeles',
+            days_of_week: [6, 7],
+            setpoint_celsius: 25,
+            actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+            timeOfAction: '2025-06-15T17:00:00Z'
+        }],
+        auto: [{
+            time_zone: 'America/Los_Angeles',
+            days_of_week: [1, 2, 3, 4, 5, 6, 7],
+            setpoint_celsius: 22,
+            currentActorInfo: {
+                method: 'HVAC_ACTOR_METHOD_IOS',
+                timeOfAction: '2025-06-15T19:45:00Z'
+            }
+        }]
+    }
+};
+
+test('getSetpointEventActorInfo() picks the latest nested currentActorInfo candidate over older flat actorMethod', () => {
+    const events = [makeEvent({
+        timestamp: '2025-06-15T18:00:00Z',
+        timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+        source: 'scheduled', field: 'cooling_target',
+        from: 24, to: 25, delta: 1, indoorTemp: 22.5, presenceAtEvent: 'home'
+    })];
+    const { ctx, viewer } = makeTableViewer(events, NESTED_ACTOR_TRAIT_SETTINGS);
+
+    const info = viewer.getSetpointEventActorInfo();
+    assert.ok(info && typeof info === 'object', 'actor info resolves from nested payloads');
+    assert.equal(info.actorMethod, 'HVAC_ACTOR_METHOD_IOS',
+        'the newest candidate (auto @ 19:45) wins over the older flat actorMethod');
+    assert.equal(info.timeOfAction, '2025-06-15T19:45:00Z',
+        'timeOfAction is the raw value of the winning candidate');
+
+    // The snapshot was only read, never mutated.
+    assert.deepEqual(
+        viewer.filteredChartExtras.currentTraits,
+        NESTED_ACTOR_TRAIT_SETTINGS,
+        'currentTraits is not mutated by the lookup'
+    );
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].actorMethod, 'HVAC_ACTOR_METHOD_IOS',
+        'rendered rows report the newest method');
+    assert.equal(rows[0].actorTimeOfAction, '2025-06-15T19:45:00Z',
+        'rendered rows report the newest timeOfAction');
+
+    // The DOM actor cell shows method + time, no em dash, no 'undefined'.
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, 1);
+    const cells = rowTexts[0];
+    assert.ok(cells[7].includes('HVAC_ACTOR_METHOD_IOS'),
+        `actor cell carries the method (got '${cells[7]}')`);
+    assert.ok(cells[7].includes('2025-06-15T19:45:00Z'),
+        `actor cell carries the timeOfAction (got '${cells[7]}')`);
+    assert.ok(!cells[7].includes('—'), 'actor cell is not the em dash placeholder');
+    cells.forEach((text) => {
+        assert.ok(!String(text).includes('undefined'),
+            `no cell may contain 'undefined' (got '${text}')`);
+    });
+});
+
+test('getSetpointEventActorInfo() reads a nested-only currentActorInfo shape with no flat actorMethod anywhere', () => {
+    const events = [makeEvent({
+        timestamp: '2025-06-15T18:00:00Z',
+        timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+        source: 'manual', field: 'heating_target',
+        from: 20, to: 18, delta: -2, indoorTemp: 19.5, presenceAtEvent: 'away'
+    })];
+    // No flat actorMethod / method / timeOfAction on any entry — only the
+    // nested currentActorInfo payload carries the actor data.
+    const nestedOnlyTraits = {
+        targetTemperatureSettings: {
+            heat: [{
+                setpoint_celsius: 20,
+                currentActorInfo: {
+                    method: 'HVAC_ACTOR_METHOD_LOCAL',
+                    timeOfAction: '2025-06-15T16:20:00Z'
+                }
+            }]
+        }
+    };
+    const { ctx, viewer } = makeTableViewer(events, nestedOnlyTraits);
+
+    const info = viewer.getSetpointEventActorInfo();
+    assert.ok(info, 'nested-only payload resolves without any flat actor fields');
+    assert.equal(info.actorMethod, 'HVAC_ACTOR_METHOD_LOCAL');
+    assert.equal(info.timeOfAction, '2025-06-15T16:20:00Z');
+
+    viewer.renderSetpointEventTable();
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].actorMethod, 'HVAC_ACTOR_METHOD_LOCAL');
+    assert.equal(rows[0].actorTimeOfAction, '2025-06-15T16:20:00Z');
+
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const cells = tbodyCellTexts(tbody)[0];
+    assert.ok(cells[7].includes('HVAC_ACTOR_METHOD_LOCAL'),
+        `actor cell carries the nested method (got '${cells[7]}')`);
+    assert.ok(cells[7].includes('2025-06-15T16:20:00Z'),
+        `actor cell carries the nested timeOfAction (got '${cells[7]}')`);
+    assert.ok(!cells[7].includes('—'), 'actor cell is not the em dash placeholder');
+    cells.forEach((text) => {
+        assert.ok(!String(text).includes('undefined'),
+            `no cell may contain 'undefined' (got '${text}')`);
+    });
+});
