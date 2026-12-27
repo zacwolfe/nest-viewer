@@ -2651,6 +2651,7 @@ class NestDataViewer {
         this.createTargetChart(dataToUse);
         this.createHumidityChart(dataToUse);
         this.createRuntimeChart(dataToUse);
+        this.createPresenceChart(dataToUse);
         this.createCorrelationChart(dataToUse);
 
         // Deliver the derived extras bundle to shading/markers/table.
@@ -2669,6 +2670,7 @@ class NestDataViewer {
             { name: 'Target Chart', method: () => this.createTargetChart(dataToUse) },
             { name: 'Humidity Chart', method: () => this.createHumidityChart(dataToUse) },
             { name: 'Runtime Chart', method: () => this.createRuntimeChart(dataToUse) },
+            { name: 'Presence Chart', method: () => this.createPresenceChart(dataToUse) },
             { name: 'Correlation Chart', method: () => this.createCorrelationChart(dataToUse) }
         ];
         
@@ -3218,6 +3220,211 @@ class NestDataViewer {
     updateRuntimeChart() {
         const timeSeriesData = this.getFilteredTimeSeriesData();
         this.createRuntimeChart(timeSeriesData);
+    }
+
+    // Away counters on prepared points are seconds (Nest convention, see
+    // test/appChartPayload.test.js: manual 900 / auto 600 for 15-minute
+    // intervals). Missing/absent/non-finite counters count as 0.
+    awaySecondsToMinutes(value) {
+        if (typeof value !== 'number' || !isFinite(value) || value <= 0) return 0;
+        return value / 60;
+    }
+
+    // Bucket width in minutes for the current runtime aggregation control
+    // (same reader createRuntimeChart uses: this.runtimeAggregation).
+    getPresenceBucketMinutes() {
+        switch (this.runtimeAggregation) {
+            case 'hourly':
+                return 60;
+            case 'daily':
+                return 60 * 24;
+            case 'weekly':
+                return 60 * 24 * 7;
+            case '15min':
+            default:
+                return 15;
+        }
+    }
+
+    // Zoned bucket unit for computeZonedBucket(); '15min' has no zoned
+    // bucketing (matches aggregateRuntimeData behavior).
+    getPresenceBucketUnit() {
+        switch (this.runtimeAggregation) {
+            case 'hourly':
+                return 'hourly';
+            case 'daily':
+                return 'daily';
+            case 'weekly':
+                return 'weekly';
+            default:
+                return null;
+        }
+    }
+
+    // Keep the ~30-day coverage note in sync. Null-safe under stub
+    // documents; never throws. When no structuremode presenceEvents exist
+    // the note makes explicit that no exact transition log is available.
+    syncPresenceCoverageNote() {
+        try {
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const note = document.getElementById('presenceCoverageNote');
+            if (!note) return;
+            const extras = this.getFilteredChartExtras();
+            const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
+            const base = 'Presence transitions come from homeaway_history, which covers only the last ~30 days of this export. Home / auto-away / manual-away time is derived from the HVAC runtime away counters.';
+            if (events.length === 0) {
+                note.textContent = base + ' No exact transition log is available for this export.';
+            } else {
+                note.textContent = base;
+            }
+            note.style.display = '';
+        } catch (err) {
+            // DOM may be unavailable (tests) — visibility is best-effort.
+        }
+    }
+
+    createPresenceChart(timeSeriesData) {
+        // Defensive: stub documents / missing canvas must not throw.
+        if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+        const canvas = document.getElementById('presenceChart');
+        if (!canvas) return;
+
+        this.syncPresenceCoverageNote();
+
+        const points = Array.isArray(timeSeriesData) ? timeSeriesData : [];
+        const bucketMinutes = this.getPresenceBucketMinutes();
+        const bucketUnit = this.getPresenceBucketUnit();
+        const timeZone = this.getDisplayTimeZone();
+
+        // Bucket points with the same zoned bucketing the runtime chart uses
+        // so '15min'/'hour'/'day' buckets line up. Multi-point buckets sum
+        // away minutes; home absorbs the remainder of the bucket width.
+        const buckets = new Map();
+        for (let i = 0; i < points.length; i++) {
+            const p = points[i];
+            if (!p) continue;
+            const ms = (p.x instanceof Date) ? p.x.getTime() : new Date(p.x).getTime();
+            if (!isFinite(ms)) continue;
+            const bucket = bucketUnit
+                ? computeZonedBucket(ms, bucketUnit, timeZone)
+                : { key: ms, start: ms };
+            let entry = buckets.get(bucket.key);
+            if (!entry) {
+                entry = { x: new Date(bucket.start), autoAway: 0, manualAway: 0 };
+                buckets.set(bucket.key, entry);
+            }
+            entry.autoAway += this.awaySecondsToMinutes(p.autoAwayTime);
+            entry.manualAway += this.awaySecondsToMinutes(p.manualAwayTime);
+        }
+
+        const sorted = Array.from(buckets.values()).sort((a, b) => a.x - b.x);
+        const homeData = [];
+        const autoAwayData = [];
+        const manualAwayData = [];
+        for (const entry of sorted) {
+            const away = entry.autoAway + entry.manualAway;
+            homeData.push({ x: entry.x, y: Math.max(0, bucketMinutes - away) });
+            autoAwayData.push({ x: entry.x, y: entry.autoAway });
+            manualAwayData.push({ x: entry.x, y: entry.manualAway });
+        }
+
+        // Chart-local plugin: vertical markers at exact presence transitions
+        // from the filtered derived extras. Draws nothing when the array is
+        // empty or an event falls outside the visible x-scale range.
+        const viewer = this;
+        const presenceTransitionMarkers = {
+            id: 'presenceTransitionMarkers',
+            afterDatasetsDraw: (chart) => {
+                try {
+                    const extras = viewer.getFilteredChartExtras();
+                    const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
+                    if (events.length === 0) return;
+                    const xScale = chart.scales && chart.scales.x;
+                    const chartArea = chart.chartArea;
+                    if (!xScale || !chartArea) return;
+                    const min = xScale.min;
+                    const max = xScale.max;
+                    const ctx = chart.ctx;
+                    ctx.save();
+                    ctx.strokeStyle = 'rgba(120, 80, 200, 0.85)';
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([4, 3]);
+                    for (const ev of events) {
+                        if (!ev) continue;
+                        let ms = ev.timestampMs;
+                        if (typeof ms !== 'number' || !isFinite(ms)) {
+                            const parsed = new Date(ev.timestamp).getTime();
+                            ms = isFinite(parsed) ? parsed : NaN;
+                        }
+                        if (!isFinite(ms)) continue;
+                        // Skip events outside the chart's x-scale range so
+                        // markers clear when a filter excludes them.
+                        if (ms < min || ms > max) continue;
+                        const px = xScale.getPixelForValue(ms);
+                        if (px < chartArea.left || px > chartArea.right) continue;
+                        ctx.beginPath();
+                        ctx.moveTo(px, chartArea.top);
+                        ctx.lineTo(px, chartArea.bottom);
+                        ctx.stroke();
+                    }
+                    ctx.restore();
+                } catch (err) {
+                    // Never let marker drawing break the chart.
+                }
+            }
+        };
+
+        if (this.charts.presence && typeof this.charts.presence.destroy === 'function') {
+            try { this.charts.presence.destroy(); } catch (err) { /* stub chart */ }
+        }
+
+        this.charts.presence = new Chart(canvas, {
+            type: 'bar',
+            data: {
+                datasets: [
+                    {
+                        label: 'Home (minutes)',
+                        data: homeData,
+                        backgroundColor: 'rgba(76, 175, 124, 0.7)',
+                        borderColor: '#4caf7c',
+                        borderWidth: 1,
+                        stack: 'presence'
+                    },
+                    {
+                        label: 'Auto-Away (minutes)',
+                        data: autoAwayData,
+                        backgroundColor: 'rgba(255, 152, 0, 0.7)',
+                        borderColor: '#ff9800',
+                        borderWidth: 1,
+                        stack: 'presence'
+                    },
+                    {
+                        label: 'Manual-Away (minutes)',
+                        data: manualAwayData,
+                        backgroundColor: 'rgba(244, 67, 54, 0.7)',
+                        borderColor: '#f44336',
+                        borderWidth: 1,
+                        stack: 'presence'
+                    }
+                ]
+            },
+            options: {
+                ...this.getCommonChartOptions('Minutes'),
+                scales: {
+                    ...this.getCommonChartOptions('Minutes').scales,
+                    x: {
+                        ...this.getCommonChartOptions('Minutes').scales.x,
+                        stacked: true
+                    },
+                    y: {
+                        ...this.getCommonChartOptions('Minutes').scales.y,
+                        stacked: true,
+                        beginAtZero: true
+                    }
+                }
+            },
+            plugins: [presenceTransitionMarkers]
+        });
     }
 
     updateRuntimeChartWithData(aggregatedData, aggregationType) {
