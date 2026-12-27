@@ -2683,7 +2683,15 @@ class NestDataViewer {
 
     getFilteredTimeSeriesData() {
         const dataToUse = this.filteredData.length > 0 ? this.filteredData : this.data;
-        if (this.timeSeriesData.length === 0 || this.timeSeriesData.length !== dataToUse.length) {
+        // Cache reuse is validated against the source records, not length
+        // alone: the cached series must cover every source record (matching
+        // length AND matching first/last timestamps), otherwise regenerate.
+        const toMs = (value) => (value instanceof Date ? value.getTime() : new Date(value).getTime());
+        const cacheCoversSource = this.timeSeriesData.length > 0 && dataToUse.length > 0 &&
+            this.timeSeriesData.length === dataToUse.length &&
+            toMs(this.timeSeriesData[0]?.x) === toMs(dataToUse[0]?.timestamp) &&
+            toMs(this.timeSeriesData[this.timeSeriesData.length - 1]?.x) === toMs(dataToUse[dataToUse.length - 1]?.timestamp);
+        if (!cacheCoversSource) {
             // Regenerate time series data if needed
             return dataToUse.map(d => this.buildPreparedPoint(d));
         }
@@ -3480,18 +3488,16 @@ class NestDataViewer {
             }
             this.prepareChartData();
         } else {
-            // Fallback: regenerate synchronously. Clearing the cache forces
-            // getFilteredTimeSeriesData() onto its regenerate branch
-            // (buildPreparedPoint), so every point is rebuilt in the newly
-            // selected unit while filteredData/activeDateRange and the derived
-            // extras bundle keep the filtered window.
+            // Fallback: regenerate synchronously. Rebuild the FULL cache from
+            // every record in this.data via buildPreparedPoint so all points
+            // carry the newly selected unit. Invariant: timeSeriesData always
+            // covers all of this.data in the current unit, so
+            // getFilteredTimeSeriesData() can never serve a stale filtered
+            // subset; filteredData/activeDateRange and the derived extras
+            // bundle keep the filtered window.
             this.pendingRangeRestore = null;
-            this.timeSeriesData = [];
+            this.timeSeriesData = this.data.map(d => this.buildPreparedPoint(d));
             this.createCharts();
-            // createCharts() consumed the regenerated window but left the
-            // cache empty; re-cache the rebuilt points so timeSeriesData
-            // carries the new-unit values instead of staying stale/empty.
-            this.timeSeriesData = this.getFilteredTimeSeriesData();
         }
     }
 
