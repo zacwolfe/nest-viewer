@@ -3099,6 +3099,12 @@ class NestDataViewer {
     getAwaySetpointsForStats(records) {
         let heating = null;
         let cooling = null;
+        // Per-side unit tracking: true while the collected value is still in
+        // the raw record unit and needs a display conversion; false when it
+        // came from an already display-converted source (prepared points or
+        // the filtered extras bundle) and must not be converted again.
+        let heatingIsRaw = false;
+        let coolingIsRaw = false;
         const list = Array.isArray(records) ? records : [];
 
         // Preferred: the latest record carrying either away setpoint.
@@ -3107,9 +3113,11 @@ class NestDataViewer {
             if (!rec || typeof rec !== 'object') continue;
             if (heating === null && typeof rec.away_heating_temp === 'number' && isFinite(rec.away_heating_temp)) {
                 heating = rec.away_heating_temp;
+                heatingIsRaw = true;
             }
             if (cooling === null && typeof rec.away_cooling_temp === 'number' && isFinite(rec.away_cooling_temp)) {
                 cooling = rec.away_cooling_temp;
+                coolingIsRaw = true;
             }
             if (heating !== null && cooling !== null) break;
         }
@@ -3121,15 +3129,19 @@ class NestDataViewer {
                 if (!point || typeof point !== 'object') continue;
                 if (heating === null && typeof point.awayHeatingTemp === 'number' && isFinite(point.awayHeatingTemp)) {
                     heating = point.awayHeatingTemp;
+                    heatingIsRaw = false;
                 }
                 if (cooling === null && typeof point.awayCoolingTemp === 'number' && isFinite(point.awayCoolingTemp)) {
                     cooling = point.awayCoolingTemp;
+                    coolingIsRaw = false;
                 }
                 if (heating !== null && cooling !== null) break;
             }
         }
 
         // Fallback: the filtered extras bundle (if it carries setpoints).
+        // Extras are produced from the same prepared conversion, so treat
+        // them as already display-unit and do not convert again.
         if (heating === null || cooling === null) {
             try {
                 const extras = this.getFilteredChartExtras();
@@ -3139,9 +3151,11 @@ class NestDataViewer {
                     if (last && typeof last === 'object') {
                         if (heating === null && typeof last.awayHeatingTemp === 'number' && isFinite(last.awayHeatingTemp)) {
                             heating = last.awayHeatingTemp;
+                            heatingIsRaw = false;
                         }
                         if (cooling === null && typeof last.awayCoolingTemp === 'number' && isFinite(last.awayCoolingTemp)) {
                             cooling = last.awayCoolingTemp;
+                            coolingIsRaw = false;
                         }
                     }
                 }
@@ -3150,9 +3164,12 @@ class NestDataViewer {
             }
         }
 
+        // Convert only sides that came from the raw-record source; never
+        // convert null or an already display-converted value.
+        const toDisplay = (value) => this.getTemperatureForDisplay(value);
         return {
-            heatingTemp: (heating !== null) ? this.getTemperatureForDisplay(heating) : null,
-            coolingTemp: (cooling !== null) ? this.getTemperatureForDisplay(cooling) : null
+            heatingTemp: (heating !== null && heatingIsRaw) ? toDisplay(heating) : heating,
+            coolingTemp: (cooling !== null && coolingIsRaw) ? toDisplay(cooling) : cooling
         };
     }
 
