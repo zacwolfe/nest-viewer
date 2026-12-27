@@ -2227,6 +2227,9 @@ class NestDataViewer {
         const optionalTemp = (value) => (value === null || value === undefined) ? null : this.getTemperatureForDisplay(value);
         return {
             x: d.timestamp,
+            // Preserve the raw record's own interval so prepared points keep
+            // interval / interval_minutes / interval_end-derived coverage.
+            ownIntervalMs: this.getRecordOwnIntervalMs(d, this.presenceToMs(d.timestamp !== undefined ? d.timestamp : d.interval_start)),
             // Unit the temperature fields below were converted to, so
             // consumers can verify a cached point matches the active unit.
             tempUnit: this.temperatureUnit,
@@ -2820,6 +2823,26 @@ class NestDataViewer {
         return null;
     }
 
+    // Own interval (ms) for a raw record or point: rec.interval when a
+    // positive finite number; else rec.interval_minutes * 60000; else
+    // interval_end - ms when both parse and the difference is > 0; else null.
+    getRecordOwnIntervalMs(rec, ms) {
+        const r = (rec && typeof rec === 'object') ? rec : {};
+        if (typeof r.interval === 'number' && isFinite(r.interval) && r.interval > 0) {
+            return r.interval;
+        }
+        if (typeof r.interval_minutes === 'number' && isFinite(r.interval_minutes) && r.interval_minutes > 0) {
+            return r.interval_minutes * 60000;
+        }
+        // Every real Nest HvacRuntime row carries interval_end, so the
+        // export itself owns the interval: interval_end - interval_start.
+        const endMs = this.presenceToMs(r.interval_end);
+        if (endMs !== null && ms !== null && ms !== undefined && isFinite(endMs - ms) && (endMs - ms) > 0) {
+            return endMs - ms;
+        }
+        return null;
+    }
+
     // Normalize raw Nest export records into the shared coverage shape:
     // { ms, ownIntervalMs, autoAwayMs, manualAwayMs, state }.
     // auto_away_time / manual_away_time are SECONDS in the export.
@@ -2845,19 +2868,7 @@ class NestDataViewer {
                 return { ms: null, ownIntervalMs: null, autoAwayMs: 0, manualAwayMs: 0, state: 'home' };
             }
             const ms = this.presenceToMs(rec.timestamp !== undefined ? rec.timestamp : rec.interval_start);
-            let ownIntervalMs = null;
-            if (typeof rec.interval === 'number' && isFinite(rec.interval) && rec.interval > 0) {
-                ownIntervalMs = rec.interval;
-            } else if (typeof rec.interval_minutes === 'number' && isFinite(rec.interval_minutes) && rec.interval_minutes > 0) {
-                ownIntervalMs = rec.interval_minutes * 60000;
-            } else {
-                // Every real Nest HvacRuntime row carries interval_end, so the
-                // export itself owns the interval: interval_end - interval_start.
-                const endMs = this.presenceToMs(rec.interval_end);
-                if (endMs !== null && ms !== null && (endMs - ms) > 0) {
-                    ownIntervalMs = endMs - ms;
-                }
-            }
+            const ownIntervalMs = this.getRecordOwnIntervalMs(rec, ms);
             const autoAwayMs = (typeof rec.auto_away_time === 'number' && isFinite(rec.auto_away_time) && rec.auto_away_time > 0)
                 ? rec.auto_away_time * 1000 : 0;
             const manualAwayMs = (typeof rec.manual_away_time === 'number' && isFinite(rec.manual_away_time) && rec.manual_away_time > 0)
@@ -2889,7 +2900,12 @@ class NestDataViewer {
             } else {
                 state = 'home';
             }
-            return { ms, ownIntervalMs: null, autoAwayMs, manualAwayMs, state };
+            // Preserve the prepared point's own interval when present; fall
+            // back to interval / interval_minutes / interval_end - ms so the
+            // point path never loses the export-owned interval.
+            let ownIntervalMs = (typeof p.ownIntervalMs === 'number' && isFinite(p.ownIntervalMs) && p.ownIntervalMs > 0)
+                ? p.ownIntervalMs : this.getRecordOwnIntervalMs(p, ms);
+            return { ms, ownIntervalMs, autoAwayMs, manualAwayMs, state };
         });
     }
 
@@ -2900,6 +2916,28 @@ class NestDataViewer {
         const startMs = (range && typeof range.startMs === 'number' && isFinite(range.startMs)) ? range.startMs : null;
         const endMs = (range && typeof range.endMs === 'number' && isFinite(range.endMs)) ? range.endMs : null;
         return { startMs, endMs };
+    }
+
+    // SINGLE canonical coverage build: chart buckets and stats both read these
+    // identical window-clipped segments. Coverage is built from the FULL raw
+    // series (this.data) BEFORE any date filtering; computePresenceCoverage()
+    // applies the shared activeDateRange window clip so nothing beyond the
+    // filter end and no unobserved gap is credited. Falls back to explicit
+    // records, then prepared points, then the current timeSeriesData.
+    getPresenceCoverageSegments(options) {
+        const opts = (options && typeof options === 'object') ? options : {};
+        const raw = Array.isArray(this.data) ? this.data : [];
+        if (raw.length > 0) {
+            return this.computePresenceCoverage(this.normalizePresenceRecords(raw));
+        }
+        if (Array.isArray(opts.records) && opts.records.length > 0) {
+            return this.computePresenceCoverage(this.normalizePresenceRecords(opts.records));
+        }
+        const points = (Array.isArray(opts.points) && opts.points.length > 0)
+            ? opts.points
+            : (Array.isArray(this.timeSeriesData) ? this.timeSeriesData : []);
+        if (points.length === 0) return [];
+        return this.computePresenceCoverage(this.normalizePresencePoints(points));
     }
 
     // Compute per-item observed coverage for normalized presence items:
@@ -3041,9 +3079,10 @@ class NestDataViewer {
             avgAwayDurationMs: 0,
             longestAwayDurationMs: 0
         };
-        const items = this.normalizePresenceRecords(records);
-        if (items.length === 0) return stats;
-        const segments = this.computePresenceCoverage(items);
+        // Read the shared coverage build (full raw series when loaded) so
+        // stats and chart buckets agree on observed coverage.
+        const segments = this.getPresenceCoverageSegments({ records });
+        if (segments.length === 0) return stats;
 
         let totalMs = 0;
         let homeMs = 0;
@@ -3925,8 +3964,8 @@ class NestDataViewer {
         const canvas = document.getElementById('presenceChart');
         if (!canvas) return;
         if (typeof this.createPresenceChart !== 'function') return;
-        const timeSeriesData = this.getFilteredTimeSeriesData();
-        this.createPresenceChart(timeSeriesData);
+        const filtered = this.getFilteredTimeSeriesData();
+        this.createPresenceChart(filtered);
     }
 
     // Combined refresh used when the runtime aggregation selector changes:
@@ -3934,13 +3973,13 @@ class NestDataViewer {
     // and (when its canvas exists) the Presence / Away chart from that same
     // array. Documents without #presenceChart rebuild only the runtime chart.
     refreshRuntimeAggregationCharts() {
-        const timeSeriesData = this.getFilteredTimeSeriesData();
+        const filtered = this.getFilteredTimeSeriesData();
         if (typeof this.createRuntimeChart === 'function') {
-            this.createRuntimeChart(timeSeriesData);
+            this.createRuntimeChart(filtered);
         }
         if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('presenceChart')) {
             if (typeof this.createPresenceChart === 'function') {
-                this.createPresenceChart(timeSeriesData);
+                this.createPresenceChart(filtered);
             }
         }
     }
@@ -4025,7 +4064,7 @@ class NestDataViewer {
         // window-clipped and proportionally scaled from the shared coverage
         // model (computePresenceCoverage applies the activeDateRange window),
         // so stats and chart read one shared coverage computation.
-        const segments = this.computePresenceCoverage(this.normalizePresencePoints(points));
+        const segments = this.getPresenceCoverageSegments({ points });
 
         const bucketed = new Map();
         for (const seg of segments) {
