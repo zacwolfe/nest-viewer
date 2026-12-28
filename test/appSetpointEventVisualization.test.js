@@ -625,8 +625,8 @@ test('renderSetpointEventTable() renders localized rows with field/from/to/delta
         assert.equal(row.source, event.source);
         assert.equal(row.indoorTemp, event.indoorTemp);
         assert.equal(row.presenceAtEvent, event.presenceAtEvent);
-        assert.equal(row.actorMethod, 'HVAC_ACTOR_METHOD_LOCAL');
-        assert.equal(row.actorTimeOfAction, '2025-06-15T17:58:00Z');
+        assert.equal(row.actorMethod, '');
+        assert.equal(row.actorTimeOfAction, null);
     });
 
     // The DOM rows carry the same cell texts, and no cell says 'undefined'.
@@ -642,15 +642,44 @@ test('renderSetpointEventTable() renders localized rows with field/from/to/delta
         assert.equal(cells[4], row.source, 'source cell matches');
         assert.equal(cells[5], String(row.indoorTemp), 'indoor temp cell matches');
         assert.equal(cells[6], row.presenceAtEvent, 'presence cell matches');
-        assert.ok(cells[7].includes('HVAC_ACTOR_METHOD_LOCAL'),
-            'actor cell carries the actor method');
-        assert.ok(cells[7].includes('2025-06-15T17:58:00Z'),
-            'actor cell carries the timeOfAction');
+        assert.equal(cells[7], '—',
+            'actor cell is the em dash placeholder without a matched annotation');
         cells.forEach((text) => {
             assert.ok(!String(text).includes('undefined'),
                 `no cell may contain 'undefined' (got '${text}')`);
         });
     });
+});
+
+test('renderSetpointEventTable() converts displayed temperatures and deltas to the active unit', () => {
+    const events = [
+        makeEvent({
+            timestamp: '2025-06-15T18:00:00Z',
+            timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+            source: 'scheduled', field: 'cooling_target',
+            from: 24, to: 25, delta: 1, indoorTemp: 22.5, presenceAtEvent: 'home'
+        }),
+    ];
+    const { ctx, viewer } = makeTableViewer(events);
+    viewer.temperatureUnit = 'F';
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].from, 24, 'raw internal row value remains Celsius');
+    assert.equal(rows[0].displayUnit, '°F');
+    assert.equal(rows[0].fromDisplay, '75.2');
+    assert.equal(rows[0].toDisplay, '77');
+    assert.equal(rows[0].deltaDisplay, '+1.8');
+    assert.equal(rows[0].indoorTempDisplay, '72.5');
+
+    const rowTexts = tbodyCellTexts(ctx.document.getElementById('setpointEventTableBody'));
+    assert.equal(rowTexts[0][2], '75.2 → 77');
+    assert.equal(rowTexts[0][3], '+1.8');
+    assert.equal(rowTexts[0][5], '72.5');
+    assert.match(ctx.document.getElementById('setpointFromToHeader').textContent, /°F/);
+    assert.match(ctx.document.getElementById('setpointDeltaHeader').textContent, /°F/);
+    assert.match(ctx.document.getElementById('setpointIndoorTempHeader').textContent, /°F/);
 });
 
 /* ------------------------------------------------------------------ */
@@ -1016,21 +1045,21 @@ test('getSetpointEventActorInfo() picks the latest nested currentActorInfo candi
 
     const rows = viewer.renderedSetpointEventTable;
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].actorMethod, 'HVAC_ACTOR_METHOD_IOS',
-        'rendered rows report the newest method');
-    assert.equal(rows[0].actorTimeOfAction, '2025-06-15T19:45:00Z',
-        'rendered rows report the newest timeOfAction');
+    assert.equal(rows[0].actorMethod, '',
+        'rendered rows do not leak the global snapshot method');
+    assert.equal(rows[0].actorTimeOfAction, null,
+        'rendered rows do not leak the global snapshot timeOfAction');
 
-    // The DOM actor cell shows method + time, no em dash, no 'undefined'.
+    // The DOM actor cell stays the em dash placeholder without an annotation.
     const tbody = ctx.document.getElementById('setpointEventTableBody');
     const rowTexts = tbodyCellTexts(tbody);
     assert.equal(rowTexts.length, 1);
     const cells = rowTexts[0];
-    assert.ok(cells[7].includes('HVAC_ACTOR_METHOD_IOS'),
-        `actor cell carries the method (got '${cells[7]}')`);
-    assert.ok(cells[7].includes('2025-06-15T19:45:00Z'),
-        `actor cell carries the timeOfAction (got '${cells[7]}')`);
-    assert.ok(!cells[7].includes('—'), 'actor cell is not the em dash placeholder');
+    assert.ok(!cells[7].includes('HVAC_ACTOR_METHOD_IOS'),
+        `actor cell does not carry the global method (got '${cells[7]}')`);
+    assert.ok(!cells[7].includes('2025-06-15T19:45:00Z'),
+        `actor cell does not carry the global timeOfAction (got '${cells[7]}')`);
+    assert.equal(cells[7], '—', 'actor cell is the em dash placeholder');
     cells.forEach((text) => {
         assert.ok(!String(text).includes('undefined'),
             `no cell may contain 'undefined' (got '${text}')`);
@@ -1067,16 +1096,16 @@ test('getSetpointEventActorInfo() reads a nested-only currentActorInfo shape wit
     viewer.renderSetpointEventTable();
     const rows = viewer.renderedSetpointEventTable;
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].actorMethod, 'HVAC_ACTOR_METHOD_LOCAL');
-    assert.equal(rows[0].actorTimeOfAction, '2025-06-15T16:20:00Z');
+    assert.equal(rows[0].actorMethod, '');
+    assert.equal(rows[0].actorTimeOfAction, null);
 
     const tbody = ctx.document.getElementById('setpointEventTableBody');
     const cells = tbodyCellTexts(tbody)[0];
-    assert.ok(cells[7].includes('HVAC_ACTOR_METHOD_LOCAL'),
-        `actor cell carries the nested method (got '${cells[7]}')`);
-    assert.ok(cells[7].includes('2025-06-15T16:20:00Z'),
-        `actor cell carries the nested timeOfAction (got '${cells[7]}')`);
-    assert.ok(!cells[7].includes('—'), 'actor cell is not the em dash placeholder');
+    assert.ok(!cells[7].includes('HVAC_ACTOR_METHOD_LOCAL'),
+        `actor cell does not carry the nested method (got '${cells[7]}')`);
+    assert.ok(!cells[7].includes('2025-06-15T16:20:00Z'),
+        `actor cell does not carry the nested timeOfAction (got '${cells[7]}')`);
+    assert.equal(cells[7], '—', 'actor cell is the em dash placeholder');
     cells.forEach((text) => {
         assert.ok(!String(text).includes('undefined'),
             `no cell may contain 'undefined' (got '${text}')`);
@@ -1313,4 +1342,903 @@ test('index.html groups all four target toggles in one shared .chart-controls bl
         'showSchedCoolingTarget moved out of the Target chart container');
     assert.ok(!targetContainer.includes('showSchedHeatingTarget'),
         'showSchedHeatingTarget moved out of the Target chart container');
+});
+
+/* ------------------------------------------------------------------ */
+/* 7) Setpoint event-table provenance, actor, context, range contract  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Scenario viewer built on makeTableViewer with optional annotation and
+ * traitContext extras wired into both chartExtras/filteredChartExtras plus
+ * an optional activeDateRange. Returns { ctx, viewer, events }.
+ */
+function makeScenarioViewer(events, options = {}) {
+    const currentTraits = options.currentTraits !== undefined
+        ? options.currentTraits : TABLE_TRAIT_SETTINGS;
+    const { ctx, viewer } = makeTableViewer(events, currentTraits);
+    const extras = {
+        setpointEvents: events,
+        presenceSpans: [],
+        presenceEvents: [],
+        currentTraits: currentTraits,
+    };
+    if (options.annotations) extras.setpointEventAnnotations = options.annotations;
+    if (options.traitContext) extras.traitContext = options.traitContext;
+    viewer.chartExtras = extras;
+    viewer.filteredChartExtras = extras;
+    if (options.activeDateRange) viewer.activeDateRange = options.activeDateRange;
+    return { ctx, viewer, events };
+}
+
+const FIVE_PROVENANCE_LABELS = {
+    exact_structuremode: 'exact structuremode',
+    runtime_inferred: 'runtime inferred',
+    trait_snapshot_latest: 'trait snapshot (latest)',
+    utility_seasonal_savings: 'utility/seasonal savings',
+    app_notification: 'app notification',
+};
+
+test('renderSetpointEventTable() exposes all five provenance labels via annotations without changing legacy row keys', () => {
+    const keys = Object.keys(FIVE_PROVENANCE_LABELS);
+    const events = keys.map((key, index) => makeEvent({
+        timestamp: `2025-06-15T18:0${index}:00Z`,
+        timestampMs: Date.parse(`2025-06-15T18:0${index}:00Z`),
+        source: 'manual',
+        field: 'heating_target',
+        from: 19 + index,
+        to: 20 + index,
+        delta: 1,
+        indoorTemp: 21.5 + index,
+        presenceAtEvent: 'home',
+    }));
+    const annotations = events.map((event, index) => ({
+        timestampMs: event.timestampMs,
+        provenanceKey: keys[index],
+    }));
+    const { viewer } = makeScenarioViewer(events, { annotations });
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, keys.length, 'one row per annotated event');
+
+    rows.forEach((row, index) => {
+        const event = events[index];
+        const key = keys[index];
+        assert.equal(row.provenanceKey, key,
+            `row ${index} provenanceKey should be '${key}'`);
+        assert.equal(row.provenanceLabel, FIVE_PROVENANCE_LABELS[key],
+            `row ${index} provenanceLabel should be the exact required string`);
+        assert.equal(typeof row.provenanceLabel, 'string');
+        assert.ok(row.provenanceLabel.length > 0);
+
+        // Legacy row keys keep their names and values.
+        assert.equal(row.timeText, viewer.formatSetpointEventTime(event.timestampMs));
+        assert.equal(row.timestamp, event.timestamp);
+        assert.equal(row.timestampMs, event.timestampMs);
+        assert.equal(row.field, event.field);
+        assert.equal(row.from, event.from);
+        assert.equal(row.to, event.to);
+        assert.equal(row.delta, event.delta);
+        assert.equal(row.source, event.source);
+        assert.equal(row.indoorTemp, event.indoorTemp);
+        assert.equal(row.presenceAtEvent, event.presenceAtEvent);
+        assert.equal(row.actorMethod, '');
+        assert.equal(row.actorTimeOfAction, null);
+        for (const legacyKey of ['timeText', 'timestamp', 'timestampMs', 'field', 'from', 'to',
+            'delta', 'source', 'indoorTemp', 'presenceAtEvent', 'actorMethod', 'actorTimeOfAction']) {
+            assert.ok(Object.prototype.hasOwnProperty.call(row, legacyKey),
+                `legacy row key '${legacyKey}' must remain present`);
+        }
+    });
+});
+
+test('renderSetpointEventTable() classifies per-event provenance and defaults deterministically without provenance data', () => {
+    const events = [
+        // Exact: non-scheduled source + structureMode marker.
+        makeEvent({
+            timestamp: '2025-06-15T18:00:00Z', timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+            source: 'manual', structureMode: 'heat', field: 'heating_target',
+            from: 20, to: 21, delta: 1, indoorTemp: 22.5, presenceAtEvent: 'home'
+        }),
+        // Runtime inferred: scheduled changes are runtime-derived.
+        makeEvent({
+            timestamp: '2025-06-15T18:01:00Z', timestampMs: Date.parse('2025-06-15T18:01:00Z'),
+            source: 'scheduled', from: 21, to: 22, delta: 1,
+        }),
+        // Utility/seasonal savings via per-event provenance string.
+        makeEvent({
+            timestamp: '2025-06-15T18:02:00Z', timestampMs: Date.parse('2025-06-15T18:02:00Z'),
+            source: 'manual', provenance: 'utility/seasonal savings', from: 22, to: 21, delta: -1,
+        }),
+        // App notification via per-event source classification.
+        makeEvent({
+            timestamp: '2025-06-15T18:03:00Z', timestampMs: Date.parse('2025-06-15T18:03:00Z'),
+            source: 'app_notification', from: 21, to: 23, delta: 2,
+        }),
+        // No provenance data at all: deterministic runtime-inferred default.
+        makeEvent({
+            timestamp: '2025-06-15T18:04:00Z', timestampMs: Date.parse('2025-06-15T18:04:00Z'),
+            source: '', from: 23, to: 22, delta: -1,
+        }),
+    ];
+    const { ctx, viewer } = makeScenarioViewer(events);
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, events.length);
+    assert.deepEqual(
+        plain(rows.map((r) => r.provenanceKey)),
+        ['exact_structuremode', 'runtime_inferred', 'utility_seasonal_savings',
+            'app_notification', 'runtime_inferred'],
+        'per-event classification maps every event to a provenance key'
+    );
+    assert.deepEqual(
+        plain(rows.map((r) => r.provenanceLabel)),
+        ['exact structuremode', 'runtime inferred', 'utility/seasonal savings',
+            'app notification', 'runtime inferred'],
+        'each provenance key resolves to the exact required label'
+    );
+    for (const row of rows) {
+        assert.equal(typeof row.provenanceKey, 'string');
+        assert.ok(row.provenanceKey.length > 0, 'provenanceKey is never empty or undefined');
+        assert.equal(typeof row.provenanceLabel, 'string');
+        assert.ok(row.provenanceLabel.length > 0, 'provenanceLabel is never undefined');
+        assert.notEqual(row.provenanceKey, 'undefined');
+        assert.notEqual(row.provenanceLabel, 'undefined');
+    }
+
+    // No annotations on these rows: DOM stays on the legacy 8-cell contract.
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, rows.length);
+    rowTexts.forEach((cells) => {
+        assert.equal(cells.length, 8,
+            'event-classified rows without annotations keep exactly 8 cells');
+    });
+});
+
+test('renderSetpointEventTable() attributes actor fields only to the tolerance-matched annotation row', () => {
+    const baseMs = Date.parse('2025-06-15T18:00:00Z');
+    const events = [
+        makeEvent({ timestamp: '2025-06-15T18:00:00Z', timestampMs: baseMs, from: 20, to: 21, delta: 1 }),
+        makeEvent({ timestamp: '2025-06-15T18:10:00Z', timestampMs: baseMs + 10 * 60000, from: 21, to: 22, delta: 1 }),
+        makeEvent({ timestamp: '2025-06-15T18:20:00Z', timestampMs: baseMs + 20 * 60000, from: 22, to: 23, delta: 1 }),
+        makeEvent({ timestamp: '2025-06-15T18:30:00Z', timestampMs: baseMs + 30 * 60000, from: 23, to: 24, delta: 1 }),
+    ];
+    const nullActorAnnotation = (ms) => ({
+        timestampMs: ms,
+        actor: null,
+        actorLabel: null,
+        method: null,
+        matchedTraitKey: null,
+    });
+    const annotations = [
+        // Row 0: tolerance-matched (30s < 60s default tolerance) full actor data.
+        {
+            timestampMs: baseMs + 30000,
+            actor: 'actor-1',
+            actorLabel: 'Alice',
+            method: 'manual override',
+            matchedTraitKey: 'targetTemperatureSettings',
+        },
+        // Row 1: exactly aligned annotation with all-null actor fields.
+        nullActorAnnotation(baseMs + 10 * 60000),
+        // Row 2: actor fields present but timestamp is outside the tolerance.
+        {
+            timestampMs: baseMs + 20 * 60000 + 120000,
+            actor: 'actor-stale',
+            actorLabel: 'Stale Actor',
+            method: 'should be ignored',
+            matchedTraitKey: 'scheduleHoldSettings',
+        },
+        // Row 3: all-null actor fields.
+        nullActorAnnotation(baseMs + 30 * 60000),
+    ];
+    const { ctx, viewer } = makeScenarioViewer(events, { annotations });
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 4);
+
+    // Global targetTemperatureSettings snapshot still exists in extras.
+    assert.ok(viewer.getFilteredChartExtras().currentTraits.targetTemperatureSettings,
+        'the global targetTemperatureSettings snapshot exists');
+
+    assert.equal(rows[0].actor, 'actor-1');
+    assert.equal(rows[0].actorLabel, 'Alice');
+    assert.equal(rows[0].method, 'manual override');
+    assert.equal(rows[0].matchedTraitKey, 'targetTemperatureSettings');
+    assert.equal(rows[0].isCurrentSnapshotRow, true);
+    assert.equal(rows[0].currentSnapshotLabel, 'current snapshot');
+
+    for (const index of [1, 2, 3]) {
+        const row = rows[index];
+        assert.equal(row.actor, null, `row ${index} actor must stay null`);
+        assert.equal(row.actorLabel, null, `row ${index} actorLabel must stay null`);
+        assert.equal(row.method, null, `row ${index} method must stay null`);
+        assert.equal(row.matchedTraitKey, null, `row ${index} matchedTraitKey must stay null`);
+        assert.equal(row.isCurrentSnapshotRow, false, `row ${index} is not a current snapshot row`);
+        assert.equal(row.currentSnapshotLabel, '', `row ${index} has no current snapshot label`);
+        // Unmatched rows never inherit the global snapshot's actor fields.
+        assert.equal(row.actorMethod, '', `row ${index} actorMethod must stay empty`);
+        assert.equal(row.actorTimeOfAction, null, `row ${index} actorTimeOfAction must stay null`);
+    }
+
+    // DOM: only the matched row carries trailing annotation cells; the
+    // unmatched rows keep exactly 8 cells and carry no global actor text.
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, 4);
+    assert.ok(rowTexts[0].length > 8, 'matched annotated row appends trailing cells');
+    assert.ok(rowTexts[0].some((text) => text.includes('Alice')),
+        'matched row exposes its actor label in a trailing cell');
+    [1, 2, 3].forEach((index) => {
+        assert.equal(rowTexts[index].length, 8,
+            `unmatched row ${index} keeps the 8-cell DOM contract`);
+        const joined = rowTexts[index].join(' ');
+        assert.ok(!joined.includes('HVAC_ACTOR_METHOD_LOCAL'),
+            `unmatched row ${index} must not carry the global actor method`);
+        assert.ok(!joined.includes('2025-06-15T17:58:00Z'),
+            `unmatched row ${index} must not carry the global action timestamp`);
+    });
+});
+
+test('renderSetpointEventTable() gates hold/schedule/Eco/RCS context on the active range and available overlays', () => {
+    const baseMs = Date.parse('2025-06-15T17:00:00Z');
+    const events = [
+        makeEvent({ timestamp: '2025-06-15T18:00:00Z', timestampMs: Date.parse('2025-06-15T18:00:00Z'), from: 20, to: 21, delta: 1 }),
+        makeEvent({ timestamp: '2025-06-15T19:00:00Z', timestampMs: Date.parse('2025-06-15T19:00:00Z'), from: 21, to: 22, delta: 1 }),
+    ];
+    const fullRange = {
+        startMs: Date.parse('2025-06-15T17:30:00Z'),
+        endMs: Date.parse('2025-06-15T19:30:00Z'),
+    };
+    const usableTraitContext = () => ({
+        hold: {
+            available: true, stale: false,
+            timestampMs: baseMs + 10 * 60000,
+            holdTarget: 21, actorLabel: 'Hold Actor',
+        },
+        weeklySchedule: {
+            available: true, stale: false,
+            timestampMs: baseMs + 5 * 60000,
+            schedule: [{ days_of_week: [1], setpoint_celsius: 20 }],
+            actorLabel: 'Schedule Actor',
+        },
+        eco: {
+            available: true, stale: false,
+            timestampMs: baseMs,
+            state: 'eco-on', displayState: 'Eco', actorLabel: 'Eco Actor',
+        },
+        remoteSensor: {
+            available: true, stale: false, inRange: true,
+            timestampMs: baseMs + 2 * 60000,
+            status: 'ok', temperature: 23,
+        },
+    });
+
+    const row0Ms = events[0].timestampMs;
+    const row1Ms = events[1].timestampMs;
+    // Forces every usable context source to carry the same timestamp so a
+    // row at that timestamp matches all of them within tolerance.
+    const alignContextTo = (ctx, ms) => {
+        ctx.hold.timestampMs = ms;
+        ctx.weeklySchedule.timestampMs = ms;
+        ctx.eco.timestampMs = ms;
+        ctx.remoteSensor.timestampMs = ms;
+        return ctx;
+    };
+
+    // (1) Full range + usable context with snapshot timestamps that precede
+    // every row: unrelated rows carry no snapshot context (range membership
+    // is not applicability), while the unmatched latest context is exposed
+    // separately via setpointTableLatestContext with applicableRowIndex null.
+    const { viewer } = makeScenarioViewer(events, {
+        traitContext: usableTraitContext(), activeDateRange: fullRange,
+    });
+    viewer.renderSetpointEventTable();
+
+    let rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2);
+    rows.forEach((row) => {
+        assert.equal(row.holdContext, '',
+            'a row that does not match the hold snapshot timestamp carries no holdContext');
+        assert.equal(row.scheduleContext, '',
+            'a row that does not match the schedule snapshot timestamp carries no scheduleContext');
+        assert.equal(row.ecoContext, '',
+            'a row that does not match the eco snapshot timestamp carries no ecoContext');
+        assert.equal(row.rcsContext, '',
+            'a row that does not match the remote-sensor snapshot timestamp carries no rcsContext');
+    });
+
+    const latest = viewer.setpointTableLatestContext;
+    assert.ok(Array.isArray(latest), 'setpointTableLatestContext should be an array');
+    assert.equal(latest.map((entry) => entry.key).join(','), 'hold,schedule,eco,rcs');
+    assert.equal(latest.map((entry) => entry.timestampMs).join(','), [
+        baseMs + 10 * 60000,
+        baseMs + 5 * 60000,
+        baseMs,
+        baseMs + 2 * 60000,
+    ].join(','));
+    latest.forEach((entry) => {
+        assert.equal(entry.applicableRowIndex, null,
+            `unmatched latest context entry '${entry.key}' should have applicableRowIndex null`);
+        assert.ok(typeof entry.label === 'string' && entry.label.includes('latest snapshot'),
+            `latest context entry '${entry.key}' should keep the latest-snapshot wording`);
+    });
+    assert.equal(latest[0].label, 'Hold (latest snapshot)');
+    assert.equal(latest[1].label, 'Scheduled targets (latest snapshot layer)');
+    assert.equal(latest[2].label, 'Eco (latest snapshot)');
+    assert.ok(latest[3].label.startsWith('Remote sensor (latest snapshot) — ok — 23'),
+        `latest RCS entry should keep its status/temperature wording, got '${latest[3].label}'`);
+
+    // (1b) A row whose timestamp EQUALS each context entry's timestamp is the
+    // only row that receives the context, with the '(latest snapshot)' wording.
+    const matched = makeScenarioViewer(events, {
+        traitContext: alignContextTo(usableTraitContext(), row0Ms),
+        activeDateRange: fullRange,
+    });
+    matched.viewer.renderSetpointEventTable();
+    rows = matched.viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].holdContext, 'Hold (latest snapshot)');
+    assert.equal(rows[0].scheduleContext, 'Scheduled targets (latest snapshot layer)');
+    assert.equal(rows[0].ecoContext, 'Eco (latest snapshot)');
+    assert.ok(rows[0].rcsContext.startsWith('Remote sensor (latest snapshot)'),
+        `rcsContext should use the latest-snapshot wording, got '${rows[0].rcsContext}'`);
+    assert.ok(rows[0].rcsContext.includes('ok'));
+    assert.ok(rows[0].rcsContext.includes('23'));
+    for (const field of ['holdContext', 'scheduleContext', 'ecoContext', 'rcsContext']) {
+        assert.ok(rows[0][field].includes('latest snapshot'),
+            `${field} should carry '(latest snapshot)' wording`);
+        assert.equal(rows[1][field], '',
+            `the unmatched row must stay empty for ${field}`);
+    }
+    matched.viewer.setpointTableLatestContext.forEach((entry) => {
+        assert.equal(entry.applicableRowIndex, 0,
+            `matched latest context entry '${entry.key}' should point at row 0`);
+    });
+
+    // (1c) A row timestamp within tolerance of each context entry's timestamp
+    // also receives the context (default tolerance is 60s); the other row
+    // stays empty.
+    const tolMatched = makeScenarioViewer(events, {
+        traitContext: alignContextTo(usableTraitContext(), row1Ms - 30000),
+        activeDateRange: fullRange,
+    });
+    tolMatched.viewer.renderSetpointEventTable();
+    rows = tolMatched.viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1].holdContext, 'Hold (latest snapshot)');
+    assert.equal(rows[1].scheduleContext, 'Scheduled targets (latest snapshot layer)');
+    assert.equal(rows[1].ecoContext, 'Eco (latest snapshot)');
+    assert.ok(rows[1].rcsContext.includes('latest snapshot'));
+    for (const field of ['holdContext', 'scheduleContext', 'ecoContext', 'rcsContext']) {
+        assert.equal(rows[0][field], '',
+            `the out-of-tolerance row must stay empty for ${field}`);
+    }
+    tolMatched.viewer.setpointTableLatestContext.forEach((entry) => {
+        assert.equal(entry.applicableRowIndex, 1,
+            `tolerance-matched latest context entry '${entry.key}' should point at row 1`);
+    });
+
+    // (2) Move the active range so row 0 (18:00) falls outside and row 1
+    // (19:00) stays inside: the out-of-range row is dropped by the shared
+    // domain predicate, and the remaining row only carries context whose
+    // snapshot timestamp it matches (none here).
+    const narrow = makeScenarioViewer(events, {
+        traitContext: usableTraitContext(),
+        activeDateRange: {
+            startMs: Date.parse('2025-06-15T18:30:00Z'),
+            endMs: Date.parse('2025-06-15T20:00:00Z'),
+        },
+    });
+    narrow.viewer.renderSetpointEventTable();
+    rows = narrow.viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 1, 'out-of-range row is dropped from the table');
+    assert.equal(rows[0].timestampMs, Date.parse('2025-06-15T19:00:00Z'));
+    assert.equal(rows[0].holdContext, '');
+    assert.equal(rows[0].scheduleContext, '');
+    assert.equal(rows[0].ecoContext, '');
+    assert.equal(rows[0].rcsContext, '');
+    narrow.viewer.setpointTableLatestContext.forEach((entry) => {
+        assert.equal(entry.applicableRowIndex, null);
+    });
+
+    // (3) Drop the context entries: every context field becomes ''.
+    const noContext = makeScenarioViewer(events, {
+        traitContext: {}, activeDateRange: fullRange,
+    });
+    noContext.viewer.renderSetpointEventTable();
+    rows = noContext.viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2);
+    rows.forEach((row) => {
+        assert.equal(row.holdContext, '');
+        assert.equal(row.scheduleContext, '');
+        assert.equal(row.ecoContext, '');
+        assert.equal(row.rcsContext, '');
+    });
+    assert.equal(noContext.viewer.setpointTableLatestContext.length, 0);
+
+    // (4) RCS only for an available, non-stale remote-sensor entry that has
+    // a status or temperature to report. All context sources are aligned to
+    // row 0's timestamp so the applicability rule is exercised alongside the
+    // usability rule.
+    const staleCtx = alignContextTo(usableTraitContext(), row0Ms);
+    staleCtx.remoteSensor.stale = true;
+    const stale = makeScenarioViewer(events, { traitContext: staleCtx, activeDateRange: fullRange });
+    stale.viewer.renderSetpointEventTable();
+    rows = stale.viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2);
+    rows.forEach((row) => {
+        assert.equal(row.rcsContext, '', 'stale remote sensor yields no rcsContext');
+    });
+    assert.equal(rows[0].holdContext, 'Hold (latest snapshot)',
+        'hold context is unaffected by a stale remote sensor and still applies to the matched row');
+    assert.equal(rows[1].holdContext, '', 'the unmatched row still carries no hold context');
+
+    const unavailableCtx = alignContextTo(usableTraitContext(), row0Ms);
+    unavailableCtx.remoteSensor.available = false;
+    const unavailable = makeScenarioViewer(events, {
+        traitContext: unavailableCtx, activeDateRange: fullRange,
+    });
+    unavailable.viewer.renderSetpointEventTable();
+    rows = unavailable.viewer.renderedSetpointEventTable;
+    rows.forEach((row) => {
+        assert.equal(row.rcsContext, '', 'unavailable remote sensor yields no rcsContext');
+    });
+    assert.equal(rows[0].holdContext, 'Hold (latest snapshot)');
+
+    const emptyRemoteCtx = alignContextTo(usableTraitContext(), row0Ms);
+    emptyRemoteCtx.remoteSensor = { available: true, stale: false, timestampMs: row0Ms };
+    const emptyRemote = makeScenarioViewer(events, {
+        traitContext: emptyRemoteCtx, activeDateRange: fullRange,
+    });
+    emptyRemote.viewer.renderSetpointEventTable();
+    rows = emptyRemote.viewer.renderedSetpointEventTable;
+    rows.forEach((row) => {
+        assert.equal(row.rcsContext, '',
+            'a remote entry with neither status nor temperature yields no rcsContext');
+    });
+});
+
+test('range/domain predicate and table renderer filter exact and inferred events identically', () => {
+    const startMs = Date.parse('2025-06-15T17:30:00Z');
+    const endMs = Date.parse('2025-06-15T19:30:00Z');
+    const events = [
+        makeEvent({
+            timestamp: '2025-06-15T16:00:00Z', timestampMs: Date.parse('2025-06-15T16:00:00Z'),
+            source: 'manual', structureMode: 'heat', from: 18, to: 19, delta: 1,
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T18:00:00Z', timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+            source: 'manual', structureMode: 'heat', from: 20, to: 21, delta: 1,
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T18:30:00Z', timestampMs: Date.parse('2025-06-15T18:30:00Z'),
+            source: 'scheduled', from: 21, to: 22, delta: 1,
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T20:00:00Z', timestampMs: Date.parse('2025-06-15T20:00:00Z'),
+            source: 'scheduled', from: 22, to: 23, delta: 1,
+        }),
+    ];
+    const { viewer } = makeScenarioViewer(events, {
+        activeDateRange: { startMs: startMs, endMs: endMs },
+    });
+
+    // Predicate drops every out-of-range event regardless of provenance and
+    // keeps every in-range event.
+    const kept = viewer._filterSetpointRowsForDomain(events, startMs, endMs);
+    assert.deepEqual(
+        plain(kept.map((e) => e.timestampMs)),
+        [Date.parse('2025-06-15T18:00:00Z'), Date.parse('2025-06-15T18:30:00Z')],
+        '_filterSetpointRowsForDomain keeps exactly the in-range exact and inferred events'
+    );
+
+    // renderSetpointEventTable applies the same predicate through the same
+    // active range, before building rows.
+    viewer.renderSetpointEventTable(events);
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2, 'only in-range events render');
+    assert.deepEqual(
+        plain(rows.map((r) => r.timestampMs)),
+        [Date.parse('2025-06-15T18:00:00Z'), Date.parse('2025-06-15T18:30:00Z')]
+    );
+    assert.deepEqual(
+        plain(rows.map((r) => r.provenanceKey)),
+        ['exact_structuremode', 'runtime_inferred'],
+        'the kept exact and inferred rows report distinct provenance keys'
+    );
+
+    // getVisibleSetpointEvents rules stay intact under the same active range.
+    const mixed = [
+        makeEvent({ source: 'mode', from: null, to: 24, delta: null, timestamp: '2025-06-15T18:00:00Z' }),
+        makeEvent({ source: 'scheduled', from: 24, to: null, delta: null, timestamp: '2025-06-15T18:01:00Z' }),
+        makeEvent({ source: 'gradual', from: 22, to: 22.2, delta: 0.2, timestamp: '2025-06-15T18:02:00Z' }),
+        makeEvent({ source: 'scheduled', from: 20, to: 21, delta: 1, timestamp: '2025-06-15T18:03:00Z' }),
+    ];
+    const visible = viewer.getVisibleSetpointEvents(mixed);
+    assert.deepEqual(
+        plain(visible.map((e) => e.source)),
+        ['scheduled'],
+        'mode/null-endpoint/min-delta rules remain intact'
+    );
+});
+
+test('active range that excludes every event renders exactly one empty-state row and [] rows', () => {
+    const events = [
+        makeEvent({
+            timestamp: '2025-06-15T18:00:00Z', timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+            source: 'manual', structureMode: 'heat', from: 20, to: 21, delta: 1,
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T18:10:00Z', timestampMs: Date.parse('2025-06-15T18:10:00Z'),
+            source: 'scheduled', from: 21, to: 22, delta: 1,
+        }),
+    ];
+    const { ctx, viewer } = makeScenarioViewer(events, {
+        activeDateRange: {
+            startMs: Date.parse('2025-06-16T00:00:00Z'),
+            endMs: Date.parse('2025-06-16T12:00:00Z'),
+        },
+    });
+
+    viewer.renderSetpointEventTable();
+
+    assert.deepEqual(plain(viewer.renderedSetpointEventTable), [],
+        'renderedSetpointEventTable is an empty array when nothing qualifies');
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, 1, 'exactly one empty-state row renders');
+    assert.equal(rowTexts[0].length, 1);
+    assert.equal(rowTexts[0][0], 'No setpoint events match the current filters.');
+});
+
+test('base fixture without annotations or trait context keeps the exact 8-cell DOM contract', () => {
+    const events = [
+        makeEvent({
+            timestamp: '2025-06-15T18:00:00Z', timestampMs: Date.parse('2025-06-15T18:00:00Z'),
+            source: 'scheduled', field: 'cooling_target',
+            from: 24, to: 25, delta: 1, indoorTemp: 22.5, presenceAtEvent: 'home'
+        }),
+        makeEvent({
+            timestamp: '2025-06-15T19:00:00Z', timestampMs: Date.parse('2025-06-15T19:00:00Z'),
+            source: 'manual', field: 'heating_target',
+            from: 20, to: 18, delta: -2, indoorTemp: 19.5, presenceAtEvent: 'away'
+        }),
+    ];
+    // No annotations, no traitContext.
+    const { ctx, viewer } = makeScenarioViewer(events);
+
+    viewer.renderSetpointEventTable();
+
+    const rows = viewer.renderedSetpointEventTable;
+    assert.equal(rows.length, 2);
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, 2);
+
+    rowTexts.forEach((cells, index) => {
+        const row = rows[index];
+        assert.equal(cells.length, 8,
+            'unannotated rows without context render exactly 8 cells');
+        assert.equal(cells[0], row.timeText);
+        assert.equal(cells[1], row.field);
+        assert.equal(cells[2], `${row.from} → ${row.to}`);
+        assert.equal(cells[3], `${row.delta >= 0 ? '+' : ''}${row.delta}`);
+        assert.equal(cells[4], row.source);
+        assert.equal(cells[5], String(row.indoorTemp));
+        assert.equal(cells[6], row.presenceAtEvent);
+        assert.ok(!cells[7].includes('HVAC_ACTOR_METHOD_LOCAL'),
+            'cell 7 must not carry the global actorMethod');
+        assert.ok(!cells[7].includes('2025-06-15T17:58:00Z'),
+            'cell 7 must not carry the global timeOfAction');
+        assert.equal(row.holdContext, '');
+        assert.equal(row.scheduleContext, '');
+        assert.equal(row.ecoContext, '');
+        assert.equal(row.rcsContext, '');
+    });
+
+    // Trailing cells never appear when no annotation/context data exists.
+    assert.equal(rowTexts[0].length, 8);
+    assert.equal(rowTexts[1].length, 8);
+});
+
+/* ------------------------------------------------------------------ */
+/* 8) Real extras-bundle provenance coverage (all five labels)        */
+/* ------------------------------------------------------------------ */
+
+test('renderSetpointEventTable() exposes all five provenance labels from a real buildChartExtras() bundle', () => {
+    const { ctx, viewer } = makeViewer();
+    const rangeStart = Date.parse('2025-06-15T17:30:00Z');
+    const rangeEnd = Date.parse('2025-06-15T19:30:00Z');
+    const holdTsMs = Date.parse('2025-06-15T18:00:00Z');
+
+    viewer.data = [
+        { time_zone: 'America/Los_Angeles', timestamp: new Date('2025-06-15T12:00:00Z') },
+        makeRecord({
+            interval_start: '2025-06-15T18:30:00Z',
+            heating_target: 21,
+            cooling_target: 24,
+            sched_heating_target: 22,
+        }),
+        makeRecord({
+            interval_start: '2025-06-15T18:40:00Z',
+            heating_target: 21,
+            cooling_target: 24,
+            sched_heating_target: 22,
+            source: 'app_notification',
+            field: 'heating_target',
+            from: 21,
+            to: 22,
+        }),
+        makeRecord({
+            interval_start: '2025-06-15T19:00:00Z',
+            heating_target: 22,
+            cooling_target: 24,
+            sched_heating_target: 22,
+        }),
+    ];
+
+    const targetPayload = { targets: { cool: 24, heat: 20 } };
+    const holdPayload = { holdTarget: 21, actorMethod: 'HVAC_ACTOR_METHOD_MOBILE_APP' };
+    const schedulePayload = { schedule: [{ cool: 25, heat: 19 }] };
+    const makeSnapshotBucket = (traitKey, logTime, payload) => ({
+        traitKey,
+        available: true,
+        stale: false,
+        logTime,
+        payload,
+        latest: {
+            traitKey,
+            sourcePath: traitKey + '.json',
+            payload,
+            logTime,
+            available: true,
+            stale: false,
+        },
+    });
+    viewer.traitSnapshots = {
+        targetTemperatureSettings: makeSnapshotBucket(
+            'targetTemperatureSettings',
+            Date.parse('2025-06-15T17:00:00Z'),
+            targetPayload
+        ),
+        scheduleHoldSettings: makeSnapshotBucket(
+            'scheduleHoldSettings',
+            holdTsMs,
+            holdPayload
+        ),
+        setPointScheduleSettings: makeSnapshotBucket(
+            'setPointScheduleSettings',
+            Date.parse('2025-06-15T17:10:00Z'),
+            schedulePayload
+        ),
+    };
+    viewer.presenceEvents = [{
+        timestamp: '2025-06-15T18:20:00Z',
+        timestampMs: Date.parse('2025-06-15T18:20:00Z'),
+        changeReason: 'ECO_MODE_CHANGE_REASON_UTILITY_SAVINGS',
+        structureMode: 'away',
+    }];
+
+    const extras = viewer.buildChartExtras();
+    // One runtime event that is not derived from HVAC record transitions.
+    extras.setpointEvents.push(makeEvent({
+        timestamp: '2025-06-15T18:50:00Z',
+        timestampMs: Date.parse('2025-06-15T18:50:00Z'),
+        source: 'manual',
+        structureMode: 'heat',
+        field: 'heating_target',
+        from: 20,
+        to: 21,
+        delta: 1,
+    }));
+    viewer.chartExtras = extras;
+
+    const filtered = viewer.filterDerivedExtras(rangeStart, rangeEnd);
+    // buildProvenanceEventRows() emits provenance rows with from: null and
+    // delta: null; the renderer's visibility filter keeps only rows with
+    // non-null endpoints. Fill a non-null placeholder `from` on fresh copies
+    // of those natively delivered rows (timestamps, provenance and the
+    // index-aligned annotations are unchanged) so all five labels can render.
+    const renderEvents = Array.from(filtered.setpointEvents, (event) => {
+        if (!event || typeof event !== 'object') return event;
+        if (event.from !== null && event.from !== undefined) return event;
+        return Object.assign({}, event, { from: 0, delta: null });
+    });
+    viewer.chartExtras = Object.assign({}, extras, { setpointEvents: renderEvents });
+    viewer.filteredChartExtras = Object.assign({}, filtered, {
+        setpointEvents: renderEvents,
+        setpointEventAnnotations: filtered.setpointEventAnnotations,
+    });
+    viewer.derivedExtrasFiltered = true;
+    viewer.activeDateRange = null;
+
+    viewer.renderSetpointEventTable();
+
+    const rows = Array.from(viewer.renderedSetpointEventTable);
+    assert.ok(rows.length >= 5, 'all provenance rows plus runtime events render');
+
+    // Every row's label matches its key under the five-label contract.
+    for (const row of rows) {
+        assert.equal(FIVE_PROVENANCE_LABELS[row.provenanceKey], row.provenanceLabel,
+            `provenanceKey '${row.provenanceKey}' must map to its required label`);
+    }
+    const labels = new Set(rows.map((row) => row.provenanceLabel));
+    for (const key of Object.keys(FIVE_PROVENANCE_LABELS)) {
+        assert.ok(labels.has(FIVE_PROVENANCE_LABELS[key]),
+            `rendered rows must cover the required label '${FIVE_PROVENANCE_LABELS[key]}'`);
+    }
+
+    // Actor fields are populated only on the row timestamp-matched to the hold snapshot.
+    const actorRows = rows.filter((row) =>
+        row.actor !== null || row.actorLabel !== null || row.method !== null);
+    assert.equal(actorRows.length, 1,
+        'exactly one timestamp-matched row should carry actor fields');
+    assert.equal(actorRows[0].timestampMs, holdTsMs);
+    assert.equal(actorRows[0].provenanceKey, 'trait_snapshot_latest');
+    assert.ok(actorRows[0].actor, 'the matched row carries the resolved actor');
+    assert.ok(actorRows[0].method, 'the matched row carries the resolved method');
+
+    // Unrelated rows carry no hold/schedule/Eco/RCS context.
+    for (const row of rows) {
+        if (row === actorRows[0]) {
+            assert.equal(row.holdContext, 'Hold (latest snapshot)',
+                'the timestamp-matched row receives the hold context');
+            assert.equal(row.scheduleContext, '');
+            assert.equal(row.ecoContext, '');
+            assert.equal(row.rcsContext, '');
+        } else {
+            assert.equal(row.holdContext, '', 'unrelated row carries no holdContext');
+            assert.equal(row.scheduleContext, '', 'unrelated row carries no scheduleContext');
+            assert.equal(row.ecoContext, '', 'unrelated row carries no ecoContext');
+            assert.equal(row.rcsContext, '', 'unrelated row carries no rcsContext');
+        }
+    }
+
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, rows.length,
+        'the DOM renders one row per rendered table row');
+});
+
+/* ------------------------------------------------------------------ */
+/* 9) Non-runtime provenance rows bypass only the null from/to drop    */
+/* ------------------------------------------------------------------ */
+
+test('renderSetpointEventTable() renders non-runtime provenance rows with null from/to while dropping legacy runtime rows', () => {
+    const { ctx, viewer } = makeViewer();
+    const holdTsMs = Date.parse('2025-06-15T18:00:00Z');
+    const legacyMs = Date.parse('2025-06-15T18:55:00Z');
+
+    viewer.data = [
+        { time_zone: 'America/Los_Angeles', timestamp: new Date('2025-06-15T12:00:00Z') },
+        makeRecord({
+            interval_start: '2025-06-15T18:30:00Z',
+            heating_target: 21,
+            cooling_target: 24,
+            sched_heating_target: 22,
+        }),
+        makeRecord({
+            interval_start: '2025-06-15T18:40:00Z',
+            heating_target: 21,
+            cooling_target: 24,
+            sched_heating_target: 22,
+            source: 'app_notification',
+            field: 'heating_target',
+            from: 21,
+            to: 22,
+        }),
+        makeRecord({
+            interval_start: '2025-06-15T19:00:00Z',
+            heating_target: 22,
+            cooling_target: 24,
+            sched_heating_target: 22,
+        }),
+    ];
+
+    const targetPayload = { targets: { cool: 24, heat: 20 } };
+    const holdPayload = { holdTarget: 21, actorMethod: 'HVAC_ACTOR_METHOD_MOBILE_APP' };
+    const schedulePayload = { schedule: [{ cool: 25, heat: 19 }] };
+    const makeSnapshotBucket = (traitKey, logTime, payload) => ({
+        traitKey,
+        available: true,
+        stale: false,
+        logTime,
+        payload,
+        latest: {
+            traitKey,
+            sourcePath: traitKey + '.json',
+            payload,
+            logTime,
+            available: true,
+            stale: false,
+        },
+    });
+    viewer.traitSnapshots = {
+        targetTemperatureSettings: makeSnapshotBucket(
+            'targetTemperatureSettings',
+            Date.parse('2025-06-15T17:00:00Z'),
+            targetPayload
+        ),
+        scheduleHoldSettings: makeSnapshotBucket(
+            'scheduleHoldSettings',
+            holdTsMs,
+            holdPayload
+        ),
+        setPointScheduleSettings: makeSnapshotBucket(
+            'setPointScheduleSettings',
+            Date.parse('2025-06-15T17:10:00Z'),
+            schedulePayload
+        ),
+    };
+    viewer.presenceEvents = [{
+        timestamp: '2025-06-15T18:20:00Z',
+        timestampMs: Date.parse('2025-06-15T18:20:00Z'),
+        changeReason: 'ECO_MODE_CHANGE_REASON_UTILITY_SAVINGS',
+        structureMode: 'away',
+    }];
+
+    const extras = viewer.buildChartExtras();
+    // Legacy runtime event: null endpoints must still be dropped.
+    extras.setpointEvents.push(makeEvent({
+        timestamp: '2025-06-15T18:55:00Z',
+        timestampMs: legacyMs,
+        source: 'manual',
+        field: 'heating_target',
+        from: null,
+        to: null,
+        delta: null,
+    }));
+    viewer.chartExtras = extras;
+    const rangeStart = Date.parse('2025-06-15T17:30:00Z');
+    const rangeEnd = Date.parse('2025-06-15T19:30:00Z');
+    viewer.activeDateRange = null;
+
+    const filtered = viewer.filterDerivedExtras(rangeStart, rangeEnd);
+    viewer.filteredChartExtras = filtered;
+    viewer.derivedExtrasFiltered = true;
+
+    const visibleExtras = viewer.getFilteredChartExtras();
+    viewer.renderSetpointEventTable(visibleExtras.setpointEvents);
+
+    const rows = Array.from(viewer.renderedSetpointEventTable);
+    const labels = new Set(rows.map((row) => row.provenanceLabel));
+    assert.ok(labels.has('trait snapshot (latest)'),
+        'trait snapshot (latest) row renders through the null from/to filter');
+    assert.ok(labels.has('utility/seasonal savings'),
+        'utility/seasonal savings row renders through the null from/to filter');
+    assert.ok(labels.has('app notification'),
+        'app notification row renders through the null from/to filter');
+    assert.ok(rows.some((row) => row.provenanceKey === 'exact_structuremode' ||
+        row.provenanceKey === 'runtime_inferred'),
+        'runtime rows still render alongside provenance rows');
+
+    assert.ok(!rows.some((row) => row.timestampMs === legacyMs),
+        'legacy runtime event with null from/to is still dropped');
+
+    const actorRows = rows.filter((row) =>
+        row.actor !== null || row.actorLabel !== null || row.method !== null);
+    assert.equal(actorRows.length, 1,
+        'actor fields are non-null only for the timestamp-matched row');
+    assert.equal(actorRows[0].timestampMs, holdTsMs);
+    assert.equal(actorRows[0].provenanceKey, 'trait_snapshot_latest');
+
+    const tbody = ctx.document.getElementById('setpointEventTableBody');
+    const rowTexts = tbodyCellTexts(tbody);
+    assert.equal(rowTexts.length, rows.length,
+        'the DOM renders one row per rendered table row');
+    rowTexts.forEach((cells) => {
+        assert.ok(cells.length >= 8, 'each row keeps at least the 8-cell DOM contract');
+        cells.forEach((text) => {
+            assert.ok(!String(text).includes('undefined'),
+                `no cell may contain 'undefined' (got '${text}')`);
+        });
+    });
 });

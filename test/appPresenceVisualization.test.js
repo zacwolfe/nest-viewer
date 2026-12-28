@@ -2144,3 +2144,2161 @@ test('normalizePresencePoints() preserves the interval_end-derived ownIntervalMs
 
     assertNoConsoleErrors(ctx);
 });
+
+/* ------------------------------------------------------------------ */
+/* 12) Appended regressions: upgraded presenceChart                   */
+/*     - exact spans clipped to the active range with distinct fills  */
+/*     - mixed exact/inferred coverage note wording                   */
+/*     - presence marker tooltip change_reason/source                */
+/*     - current Eco snapshot annotation never spread across history */
+/* ------------------------------------------------------------------ */
+
+test('exact presence spans are clipped to the active range and paint a distinct fill from inferred spans', async () => {
+    const { ctx, viewer } = makeCapturingViewer();
+
+    const rangeStart = T0 + HOUR;
+    const rangeEnd = T0 + 3 * HOUR;
+    const records = [];
+    for (let i = 0; i <= 16; i += 1) {
+        records.push(makeRecord({
+            interval_start: new Date(T0 + i * 15 * 60 * 1000).toISOString(),
+            auto_away_time: i >= 4 && i < 12 ? 600 : 0,
+        }));
+    }
+    await prepareViewer(viewer, records);
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    // Exact span extends well beyond both edges of the active window; the
+    // derived span covers the full fixture range. With no coverage regions
+    // the presenceTransitionMarkers fallback path shades exact spans clamped
+    // strictly to the visible chart domain.
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        exactPresenceSpans: [
+            { state: 'auto-away', awayClass: 'auto', startMs: T0, endMs: T0 + 6 * HOUR },
+        ],
+        presenceCoverage: { regions: [], mixed: false, note: '' },
+    });
+    viewer.createPresenceChart(viewer.timeSeriesData);
+
+    const markerPlugin = findPresencePlugin(viewer.charts.presence);
+    assert.ok(markerPlugin, 'the presence chart should carry the presenceTransitionMarkers plugin');
+
+    let chart = makeFillChart({ min: rangeStart, max: rangeEnd });
+    markerPlugin.afterDatasetsDraw(chart);
+    assert.equal(chart.ctx.fills.length, 1,
+        'the clamped exact span should paint exactly one rect inside the visible range');
+    const clippedExact = chart.ctx.fills[0];
+    assert.ok(clippedExact.x >= -1e-6 && clippedExact.x + clippedExact.w <= 400 + 1e-6,
+        `exact fill must stay inside the visible window (x=${clippedExact.x}, w=${clippedExact.w})`);
+    assert.ok(Math.abs(clippedExact.x - 0) < 1e-6,
+        `exact fill should be clamped to the window start (x=${clippedExact.x})`);
+    assert.ok(Math.abs(clippedExact.x + clippedExact.w - 400) < 1e-6,
+        `exact fill should be clamped to the window end (x+w=${clippedExact.x + clippedExact.w})`);
+
+    // Mixed coverage: exact region shades the exact span, inferred region
+    // shades the derived span, each clamped to its region and the window, and
+    // the exact fill style must differ from the inferred fill style.
+    const derivedSpans = [
+        { state: 'auto-away', startMs: T0, endMs: T0 + 6 * HOUR },
+    ];
+    const exactSpans = [
+        { state: 'auto-away', awayClass: 'auto', startMs: T0, endMs: T0 + 6 * HOUR },
+    ];
+    const presenceCoverage = {
+        mixed: true,
+        note: 'Exact log covers the recent part of the window.',
+        regions: [
+            { provenance: 'exact', startMs: rangeStart, endMs: rangeStart + HOUR },
+            { provenance: 'inferred', startMs: rangeStart + HOUR, endMs: rangeEnd },
+        ],
+    };
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: derivedSpans,
+        exactPresenceSpans: exactSpans,
+        presenceCoverage,
+    });
+
+    chart = makeFillChart({ min: rangeStart, max: rangeEnd });
+    markerPlugin.afterDatasetsDraw(chart);
+    assert.equal(chart.ctx.fills.length, 2,
+        'the exact region and inferred region should each paint one rect');
+    for (const fill of chart.ctx.fills) {
+        assert.ok(fill.x >= -1e-6 && fill.x + fill.w <= 400 + 1e-6,
+            `every painted rect must stay inside the visible window (x=${fill.x}, w=${fill.w})`);
+    }
+    const exactFill = chart.ctx.fills.find((f) => Math.abs(f.x - 0) < 1e-6);
+    const inferredFill = chart.ctx.fills.find((f) => Math.abs(f.x - 200) < 1e-6);
+    assert.ok(exactFill, 'the exact region fill should start at the window start');
+    assert.ok(inferredFill, 'the inferred region fill should start after the exact region');
+    assert.notEqual(exactFill.fillStyle, inferredFill.fillStyle,
+        'exact spans must paint with a fill style distinct from inferred/derived spans');
+
+    // The presence background plugin clamps its own shading to the same
+    // visible window and never paints outside the chart area.
+    const backgroundPlugin = viewer.createPresenceBackgroundPlugin();
+    chart = makeFillChart({ min: rangeStart, max: rangeEnd });
+    backgroundPlugin.beforeDraw(chart);
+    assert.ok(chart.ctx.fills.length >= 1, 'the presence background plugin should shade away spans');
+    for (const fill of chart.ctx.fills) {
+        assert.ok(fill.x >= -1e-6 && fill.x + fill.w <= 400 + 1e-6,
+            `background shading must stay inside the visible window (x=${fill.x}, w=${fill.w})`);
+    }
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('syncPresenceCoverageNote() surfaces mixed exact/inferred wording and stays neutral when coverage is empty', () => {
+    const { ctx, viewer } = makeViewer();
+
+    // Mixed coverage: both provenance labels plus the coverage note detail.
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [{ timestampMs: T0 + HOUR }],
+        presenceCoverage: {
+            mixed: true,
+            note: 'Exact history covers the last 30 days only.',
+            regions: [],
+        },
+    });
+    viewer.syncPresenceCoverageNote();
+    assert.equal(typeof viewer.presenceCoverageNote, 'string',
+        'presenceCoverageNote should be recorded as a plain string');
+    assert.ok(viewer.presenceCoverageNote.includes('exact structuremode'),
+        `mixed note should mention exact structuremode (got "${viewer.presenceCoverageNote}")`);
+    assert.ok(viewer.presenceCoverageNote.includes('runtime inferred'),
+        `mixed note should mention runtime inferred (got "${viewer.presenceCoverageNote}")`);
+    assert.ok(viewer.presenceCoverageNote.includes('Exact history covers the last 30 days only.'),
+        `mixed note should include the coverage note text (got "${viewer.presenceCoverageNote}")`);
+
+    // Empty coverage: neutral base note, no mixed provenance wording.
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceCoverage: { mixed: false, note: '', regions: [] },
+    });
+    viewer.syncPresenceCoverageNote();
+    assert.equal(viewer.presenceCoverageNote, BASE_NOTE + ' No exact transition log is available for this export.',
+        'empty coverage should record the neutral base note with the no-exact-log wording');
+    assert.ok(!/Coverage is mixed/i.test(viewer.presenceCoverageNote),
+        'empty coverage must not emit mixed-coverage wording');
+    assert.ok(!viewer.presenceCoverageNote.includes('exact structuremode'),
+        'empty coverage must not mention exact structuremode');
+    assert.ok(!viewer.presenceCoverageNote.includes('runtime inferred'),
+        'empty coverage must not mention runtime inferred');
+
+    // Non-empty exact events with mixed false keep the plain base note.
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [{ timestampMs: T0 + HOUR }],
+        presenceCoverage: { mixed: false, note: '', regions: [] },
+    });
+    viewer.syncPresenceCoverageNote();
+    assert.equal(viewer.presenceCoverageNote, BASE_NOTE,
+        'exact events without mixed coverage should keep the unchanged base note');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presence chart tooltips include change_reason and source when present and never emit undefined', async () => {
+    const { ctx, viewer } = makeCapturingViewer();
+    await prepareViewer(viewer, [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', auto_away_time: 600 }),
+    ]);
+
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [
+            { timestampMs: T0 + 15 * 60 * 1000, changeReason: 'eco mode', source: 'homeaway_history' },
+        ],
+        presenceSpans: [],
+        exactPresenceSpans: [],
+        presenceCoverage: { regions: [], mixed: false, note: '' },
+    });
+    viewer.createPresenceChart(viewer.timeSeriesData);
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should exist after createPresenceChart()');
+    const tooltip = chart.options && chart.options.plugins && chart.options.plugins.tooltip;
+    assert.ok(tooltip, 'the presence chart should carry tooltip options');
+    const afterBody = tooltip.callbacks && tooltip.callbacks.afterBody;
+    assert.equal(typeof afterBody, 'function',
+        'the presence chart tooltip should carry an afterBody callback');
+
+    const linesFor = (tooltipItems, options = {}) => {
+        const lines = afterBody(tooltipItems, options);
+        return Array.isArray(lines) ? lines.join('\n') : String(lines);
+    };
+
+    const withReasonAndSource = linesFor([{
+        raw: { changeReason: 'eco mode', source: 'homeaway_history' },
+    }]);
+    assert.ok(withReasonAndSource.includes('eco mode'),
+        `tooltip should include the change reason (got "${withReasonAndSource}")`);
+    assert.ok(withReasonAndSource.includes('homeaway_history'),
+        `tooltip should include the source (got "${withReasonAndSource}")`);
+    assert.ok(!withReasonAndSource.includes('undefined'),
+        'tooltip must never emit the literal undefined');
+
+    const withLabel = linesFor([{
+        presenceEvent: { changeReasonLabel: 'structure mode', sourceLabel: 'structuremode history' },
+    }]);
+    assert.ok(withLabel.includes('structure mode'),
+        `tooltip should include the change reason label (got "${withLabel}")`);
+    assert.ok(withLabel.includes('structuremode history'),
+        `tooltip should include the source label (got "${withLabel}")`);
+    assert.ok(!withLabel.includes('undefined'),
+        'tooltip must never emit the literal undefined');
+
+    let missing = '';
+    assert.doesNotThrow(() => {
+        missing = linesFor([{ raw: {} }], {});
+    }, 'tooltip callback must not throw when reason/source are absent');
+    assert.ok(!missing.includes('undefined'),
+        `tooltip with missing reason/source must not emit undefined (got "${missing}")`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('current Eco snapshot emits at most one annotation at its own timestamp and never alters historical dataset points', async () => {
+    const { ctx, viewer } = makeCapturingViewer();
+
+    const rangeStart = T0;
+    const rangeEnd = T0 + 6 * HOUR;
+    const snapshotMs = T0 + 2 * HOUR + 15 * 60 * 1000;
+    const records = [];
+    for (let i = 0; i <= 24; i += 1) {
+        records.push(makeRecord({
+            interval_start: new Date(T0 + i * 15 * 60 * 1000).toISOString(),
+            auto_away_time: i % 4 === 0 ? 300 : 0,
+        }));
+    }
+    await prepareViewer(viewer, records);
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    const baseExtras = {
+        presenceEvents: [],
+        presenceSpans: [],
+        exactPresenceSpans: [],
+        presenceCoverage: { regions: [], mixed: false, note: '' },
+    };
+    const traitContext = {
+        eco: {
+            state: 'eco',
+            displayState: 'Eco',
+            reason: 'structure mode',
+            available: true,
+            stale: false,
+            inRange: true,
+            timestampMs: snapshotMs,
+        },
+    };
+
+    viewer.getFilteredChartExtras = () => Object.assign({}, baseExtras, { traitContext });
+    viewer.createPresenceChart(viewer.timeSeriesData);
+
+    const chart = viewer.charts.presence;
+    assert.ok(chart, 'the presence chart should exist after createPresenceChart()');
+    const markerPlugin = findPresencePlugin(chart);
+    assert.ok(markerPlugin, 'the presence chart should carry the presenceTransitionMarkers plugin');
+
+    // Drive the draw hook and capture both strokes (the Eco marker timestamp)
+    // and fillText labels (the single latest-snapshot annotation).
+    const drawChart = makePluginChart({ min: rangeStart, max: rangeEnd });
+    const labels = [];
+    drawChart.ctx.fillText = (text, x, y) => { labels.push({ text, x, y }); };
+    assert.doesNotThrow(() => markerPlugin.afterDatasetsDraw(drawChart),
+        'the marker hook must not throw with an Eco snapshot');
+
+    const expectedPx = ((snapshotMs - rangeStart) / (rangeEnd - rangeStart)) * 400;
+    assert.equal(drawChart.ctx.strokes.length, 1,
+        `the Eco snapshot should draw exactly one marker stroke (got ${drawChart.ctx.strokes.length})`);
+    assert.ok(Math.abs(drawChart.ctx.strokes[0] - expectedPx) < 1e-6,
+        `the Eco marker should sit at the snapshot timestamp (got ${drawChart.ctx.strokes[0]}, expected ${expectedPx})`);
+
+    const ecoLabels = labels.filter((entry) => /^Eco \(latest snapshot\):/i.test(entry.text));
+    assert.equal(ecoLabels.length, 1,
+        `exactly one Eco annotation should be emitted (got ${JSON.stringify(labels.map((l) => l.text))})`);
+    assert.ok(ecoLabels[0].text.includes('Eco'),
+        `the Eco annotation should carry the current state (got "${ecoLabels[0].text}")`);
+
+    // No historical dataset point is labeled with the current Eco state.
+    const datasets = chart.config.data.datasets;
+    assert.ok(datasets.length > 0, 'the presence chart should carry datasets');
+    let pointCount = 0;
+    for (const ds of datasets) {
+        assert.ok(Array.isArray(ds.data), `dataset ${ds.label} should carry a data array`);
+        pointCount += ds.data.length;
+        for (const point of ds.data) {
+            assert.ok(!/eco/i.test(JSON.stringify(point)),
+                `historical dataset point must not be labeled with the current Eco state (got ${JSON.stringify(point)})`);
+        }
+    }
+    assert.ok(pointCount > 1, 'the fixture should contain many historical buckets');
+
+    const serializeDatasets = (chartObj) => chartObj.config.data.datasets.map((ds) => ({
+        label: ds.label,
+        stack: ds.stack,
+        data: ds.data.map((point) => [
+            point.x instanceof Date ? point.x.getTime() : point.x,
+            point.y,
+        ]),
+    }));
+    const withEcoDatasets = serializeDatasets(chart);
+
+    // Rebuild the identical fixture without traitContext and compare the
+    // dataset arrays: the current Eco snapshot must not alter history.
+    viewer.getFilteredChartExtras = () => Object.assign({}, baseExtras);
+    viewer.createPresenceChart(viewer.timeSeriesData);
+    const withoutEcoDatasets = serializeDatasets(viewer.charts.presence);
+    assert.deepEqual(withEcoDatasets, withoutEcoDatasets,
+        'the Eco snapshot must leave the historical dataset point count and values unchanged');
+
+    assertNoConsoleErrors(ctx);
+});
+
+/* ------------------------------------------------------------------ */
+/* 9) Latest-snapshot stats, trait status panels, event-table         */
+/*    provenance, and consistent range filtering                      */
+/* ------------------------------------------------------------------ */
+
+const SNAPSHOT_TS = T0 + 2 * HOUR;
+const SNAPSHOT_ISO = new Date(SNAPSHOT_TS).toISOString();
+
+function makeSnapshotTraitContext(patch = {}) {
+    const base = {
+        eco: {
+            state: 'eco',
+            displayState: 'Eco',
+            reason: 'structure mode',
+            reasonLabel: 'Structure mode',
+            actor: 'user',
+            actorLabel: 'User',
+            timestampMs: SNAPSHOT_TS,
+            timestampIso: SNAPSHOT_ISO,
+            available: true,
+            stale: false,
+            inRange: true,
+        },
+        ecoSettings: {
+            coolTemp: 24,
+            heatTemp: 20,
+            configuredCoolTemp: 25,
+            configuredHeatTemp: 19,
+            followStructureMode: true,
+            timestampMs: SNAPSHOT_TS,
+            timestampIso: SNAPSHOT_ISO,
+            available: true,
+            stale: false,
+            inRange: true,
+        },
+        presenceStatus: {
+            available: true,
+            stale: false,
+            inRange: true,
+            structureMode: 'home',
+            reason: 'schedule',
+            timestampMs: SNAPSHOT_TS,
+            timestampIso: SNAPSHOT_ISO,
+            geofencing: { available: true, stale: false, inRange: true, status: 'enabled', timestampMs: SNAPSHOT_TS },
+            fan: { available: true, stale: false, inRange: true, state: 'auto', timestampMs: SNAPSHOT_TS },
+            heatPump: { available: true, stale: false, inRange: true, state: 'heating', timestampMs: SNAPSHOT_TS },
+            filterReminder: { available: true, stale: false, inRange: true, status: 'ok', timestampMs: SNAPSHOT_TS },
+        },
+        preconditioning: {
+            available: true, stale: false, inRange: true, state: 'active', timestampMs: SNAPSHOT_TS,
+        },
+        remoteSensor: {
+            available: true,
+            stale: false,
+            inRange: true,
+            status: 'active',
+            temperature: 21.5,
+            timestampMs: SNAPSHOT_TS,
+            timestampIso: SNAPSHOT_ISO,
+        },
+        hold: {
+            available: true, stale: false, inRange: true, holdTarget: 21, timestampMs: SNAPSHOT_TS,
+        },
+        weeklySchedule: {
+            available: true,
+            stale: false,
+            schedule: [{ time: '08:00', heat: 20, cool: 24 }],
+            timestampMs: SNAPSHOT_TS,
+        },
+    };
+    return Object.assign({}, base, patch);
+}
+
+function snapshotStatsRecords() {
+    return [
+        makeRecord({
+            interval_start: '2025-01-01T00:00:00Z',
+            auto_away_time: 600,
+            manual_away_time: 300,
+            away_heating_temp: 15,
+            away_cooling_temp: 28,
+        }),
+        makeRecord({
+            interval_start: '2025-01-01T00:15:00Z',
+            auto_away_time: 300,
+            manual_away_time: 0,
+            away_heating_temp: 15,
+            away_cooling_temp: 28,
+        }),
+    ];
+}
+
+const HISTORY_STAT_KEYS = [
+    'percentHome', 'autoAwayHours', 'manualAwayHours', 'awayEpisodes',
+    'avgAwayDurationMs', 'longestAwayDurationMs', 'lastChange',
+    'awayHeatingTemp', 'awayCoolingTemp',
+];
+
+test('presenceStats.latestSnapshot copies Eco state/actor/reason/timestamp verbatim in the active unit', () => {
+    const { ctx, viewer } = makeViewer();
+    assert.equal(viewer.temperatureUnit, 'C');
+    const records = snapshotStatsRecords();
+    const traitContext = makeSnapshotTraitContext();
+
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        presenceEventAnnotations: [],
+        traitContext,
+    });
+    viewer.renderPresenceStats(records);
+
+    const snapshot = viewer.presenceStats.latestSnapshot;
+    assert.ok(snapshot && typeof snapshot === 'object', 'latestSnapshot should be an object');
+    assert.equal(snapshot.source, 'latest snapshot');
+
+    // Verbatim Eco state/actor/reason/timestamp copy.
+    assert.equal(snapshot.eco.state, 'eco');
+    assert.equal(snapshot.eco.displayState, 'Eco');
+    assert.equal(snapshot.eco.label, 'Eco');
+    assert.equal(snapshot.eco.actor, 'user');
+    assert.equal(snapshot.eco.actorLabel, 'User');
+    assert.equal(snapshot.eco.reason, 'structure mode');
+    assert.equal(snapshot.eco.reasonLabel, 'Structure mode');
+    assert.equal(snapshot.eco.timestampMs, SNAPSHOT_TS);
+    assert.equal(snapshot.eco.timestampIso, SNAPSHOT_ISO);
+    assert.equal(snapshot.eco.available, true);
+    assert.equal(snapshot.eco.stale, false);
+
+    // Current + configured targets reported in the active display unit.
+    assert.equal(snapshot.ecoSettings.unit, '°C');
+    assert.equal(snapshot.ecoSettings.coolTemp, 24);
+    assert.equal(snapshot.ecoSettings.heatTemp, 20);
+    assert.equal(snapshot.ecoSettings.configuredCoolTemp, 25);
+    assert.equal(snapshot.ecoSettings.configuredHeatTemp, 19);
+    assert.equal(snapshot.ecoSettings.followStructureMode, true);
+
+    assert.ok(snapshot.availability.label.includes('exact structuremode'),
+        `exact snapshot should be labeled exact structuremode (got "${snapshot.availability.label}")`);
+    assert.ok(snapshot.availability.label.includes('(latest snapshot)'),
+        `availability label should carry the latest-snapshot wording (got "${snapshot.availability.label}")`);
+
+    // Range-history keys stay populated and numeric.
+    const stats = viewer.presenceStats;
+    for (const key of HISTORY_STAT_KEYS) {
+        assert.ok(key in stats, `presenceStats should expose range-history key ${key}`);
+    }
+    for (const key of ['percentHome', 'autoAwayHours', 'manualAwayHours', 'awayEpisodes',
+        'avgAwayDurationMs', 'longestAwayDurationMs', 'awayHeatingTemp', 'awayCoolingTemp']) {
+        assert.ok(Number.isFinite(stats[key]), `${key} should be finite (got ${stats[key]})`);
+    }
+    assert.equal(stats.awayHeatingTemp, 15, 'awayHeatingTemp should reflect the record setpoint');
+    assert.equal(stats.awayCoolingTemp, 28, 'awayCoolingTemp should reflect the record setpoint');
+    assert.ok(stats.awayEpisodes >= 1, 'awayEpisodes should count the away counters in history');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceStats.latestSnapshot reports ecoSettings in Fahrenheit when temperatureUnit is F', () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.temperatureUnit = 'F';
+    const records = snapshotStatsRecords();
+    const traitContext = makeSnapshotTraitContext({
+        ecoSettings: {
+            coolTemp: 75.2,
+            heatTemp: 68,
+            configuredCoolTemp: 77,
+            configuredHeatTemp: 66.2,
+            followStructureMode: false,
+            timestampMs: SNAPSHOT_TS,
+            timestampIso: SNAPSHOT_ISO,
+            available: true,
+            stale: false,
+            inRange: true,
+        },
+    });
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        presenceEventAnnotations: [],
+        traitContext,
+    });
+    viewer.renderPresenceStats(records);
+
+    const settings = viewer.presenceStats.latestSnapshot.ecoSettings;
+    assert.equal(settings.unit, '°F', 'unit symbol should follow the active display unit');
+    assert.equal(settings.coolTemp, 75.2);
+    assert.equal(settings.heatTemp, 68);
+    assert.equal(settings.configuredCoolTemp, 77);
+    assert.equal(settings.configuredHeatTemp, 66.2);
+    assert.equal(settings.followStructureMode, false);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceStats.latestSnapshot availability distinguishes inferred/stale/unavailable and never overwrites history stats', () => {
+    const { ctx, viewer } = makeViewer();
+    const records = snapshotStatsRecords();
+    let traitContext = makeSnapshotTraitContext();
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        presenceEventAnnotations: [],
+        traitContext,
+    });
+
+    viewer.renderPresenceStats(records);
+    const baseline = {};
+    for (const key of HISTORY_STAT_KEYS) baseline[key] = viewer.presenceStats[key];
+
+    // Changing ONLY the trait context must not alter any range-history stat.
+    traitContext = makeSnapshotTraitContext({
+        eco: {
+            state: 'off',
+            displayState: 'Off',
+            reason: 'manual',
+            reasonLabel: 'Manual',
+            actor: 'system',
+            actorLabel: 'System',
+            timestampMs: T0 + 5 * HOUR,
+            timestampIso: new Date(T0 + 5 * HOUR).toISOString(),
+            available: true,
+            stale: false,
+            inRange: true,
+        },
+        ecoSettings: {
+            coolTemp: 27,
+            heatTemp: 17,
+            configuredCoolTemp: 27,
+            configuredHeatTemp: 17,
+            followStructureMode: false,
+            timestampMs: T0 + 5 * HOUR,
+            available: true,
+            stale: false,
+            inRange: true,
+        },
+    });
+    viewer.renderPresenceStats(records);
+    for (const key of HISTORY_STAT_KEYS) {
+        assert.deepEqual(viewer.presenceStats[key], baseline[key],
+            `${key} must not change when only the trait context changes`);
+    }
+
+    // Runtime-inferred availability: usable context with no explicit structuremode/state.
+    const inferredContext = makeSnapshotTraitContext({
+        eco: { available: true, stale: false, inRange: true, displayState: 'Eco' },
+        presenceStatus: { available: true, stale: false, inRange: true, geofencing: { available: true, stale: false, status: 'enabled' } },
+    });
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        presenceEventAnnotations: [],
+        traitContext: inferredContext,
+    });
+    viewer.renderPresenceStats(records);
+    const inferredLabel = viewer.presenceStats.latestSnapshot.availability.label;
+    assert.ok(inferredLabel.includes('runtime inferred'),
+        `derived context should be labeled runtime inferred (got "${inferredLabel}")`);
+    assert.ok(!inferredLabel.includes('exact structuremode'),
+        `derived context must not be labeled exact structuremode (got "${inferredLabel}")`);
+
+    // Stale entry: explicitly unavailable + stale, no stale numeric value surfaced.
+    const staleContext = makeSnapshotTraitContext({
+        eco: {
+            state: 'eco',
+            displayState: 'Eco',
+            reason: 'structure mode',
+            reasonLabel: 'Structure mode',
+            actor: 'user',
+            actorLabel: 'User',
+            timestampMs: SNAPSHOT_TS,
+            timestampIso: SNAPSHOT_ISO,
+            available: true,
+            stale: true,
+            inRange: true,
+        },
+    });
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        presenceEventAnnotations: [],
+        traitContext: staleContext,
+    });
+    viewer.renderPresenceStats(records);
+    const staleLabel = viewer.presenceStats.latestSnapshot.availability.label;
+    assert.ok(staleLabel.includes('unavailable'),
+        `stale context should be labeled unavailable (got "${staleLabel}")`);
+    assert.ok(staleLabel.includes('stale'),
+        `stale context label should mention stale (got "${staleLabel}")`);
+    const staleEco = viewer.presenceStats.latestSnapshot.eco;
+    assert.equal(staleEco.available, true);
+    assert.equal(staleEco.stale, true);
+
+    // Unavailable entry: explicit unavailable label.
+    const unavailableContext = makeSnapshotTraitContext({
+        eco: { available: false, stale: false, inRange: false },
+        ecoSettings: { available: false, stale: false, inRange: false },
+        presenceStatus: { available: false, stale: false, inRange: false },
+    });
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: [],
+        presenceSpans: [],
+        presenceEventAnnotations: [],
+        traitContext: unavailableContext,
+    });
+    viewer.renderPresenceStats(records);
+    const unavailableLabel = viewer.presenceStats.latestSnapshot.availability.label;
+    assert.ok(unavailableLabel.includes('unavailable'),
+        `unavailable context should be labeled unavailable (got "${unavailableLabel}")`);
+
+    // History stats remain identical through every context swap.
+    for (const key of HISTORY_STAT_KEYS) {
+        assert.deepEqual(viewer.presenceStats[key], baseline[key],
+            `${key} must remain the historical value after availability variants`);
+    }
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('renderTraitStatusPanels fills traitStatusPanels from the latest snapshot in the active unit', () => {
+    const { ctx, viewer } = makeViewer();
+    const traitContext = makeSnapshotTraitContext();
+    viewer.getFilteredChartExtras = () => ({ traitContext });
+
+    const panels = viewer.renderTraitStatusPanels();
+    assert.equal(panels, viewer.traitStatusPanels, 'renderTraitStatusPanels should expose traitStatusPanels');
+    assert.ok(panels && typeof panels === 'object');
+    assert.equal(panels.source, 'latest snapshot');
+    assert.ok(Array.isArray(panels.rows), 'panels.rows should be an array');
+
+    const requiredKeys = ['structureMode', 'geofencing', 'rcsSensor', 'preconditioning',
+        'fan', 'filterReminder', 'ecoState', 'ecoTargets'];
+    const deterministicFields = ['label', 'value', 'detail', 'source', 'provenance',
+        'available', 'stale', 'inRange'];
+    for (const key of requiredKeys) {
+        const row = panels[key];
+        assert.ok(row && typeof row === 'object', `panels should carry a ${key} row`);
+        assert.equal(row.key, key);
+        assert.ok(panels.rows.some((r) => r === row), `${key} row should also appear in panels.rows`);
+        for (const field of deterministicFields) {
+            assert.ok(field in row, `${key} row should carry the ${field} field`);
+            assert.notEqual(row[field], undefined, `${key}.${field} must not be undefined`);
+        }
+        assert.equal(row.source, 'latest snapshot');
+    }
+
+    assert.ok(panels.structureMode.value.includes('home'),
+        `structureMode row should carry the mode (got "${panels.structureMode.value}")`);
+    assert.equal(panels.structureMode.provenance, 'exact structuremode');
+    assert.ok(panels.geofencing.value.includes('enabled'),
+        `geofencing row should carry the status (got "${panels.geofencing.value}")`);
+    assert.ok(panels.rcsSensor.value.includes('21.5°C'),
+        `rcsSensor row should carry the temperature in the active unit (got "${panels.rcsSensor.value}")`);
+    assert.ok(panels.preconditioning.value.includes('active'),
+        `preconditioning row should carry the state (got "${panels.preconditioning.value}")`);
+    assert.ok(panels.fan.value.includes('auto'),
+        `fan row should carry the state (got "${panels.fan.value}")`);
+    assert.ok(panels.filterReminder.value.includes('ok'),
+        `filterReminder row should carry the status (got "${panels.filterReminder.value}")`);
+    assert.ok(panels.ecoState.value.includes('Eco'),
+        `ecoState row should carry the Eco state (got "${panels.ecoState.value}")`);
+
+    // Eco targets expressed in the active display unit.
+    assert.ok(panels.ecoTargets.value.includes('°C'),
+        `ecoTargets row should be expressed in the active unit (got "${panels.ecoTargets.value}")`);
+    assert.ok(panels.ecoTargets.value.includes('24.0°C'),
+        `ecoTargets row should carry the cool target (got "${panels.ecoTargets.value}")`);
+    assert.ok(panels.ecoTargets.value.includes('20.0°C'),
+        `ecoTargets row should carry the heat target (got "${panels.ecoTargets.value}")`);
+    assert.ok(panels.ecoTargets.value.includes('25.0°C'),
+        `ecoTargets row should carry the configured cool target (got "${panels.ecoTargets.value}")`);
+    assert.ok(panels.ecoTargets.value.includes('19.0°C'),
+        `ecoTargets row should carry the configured heat target (got "${panels.ecoTargets.value}")`);
+
+    // Active unit switch changes the Eco targets row unit symbol.
+    viewer.temperatureUnit = 'F';
+    viewer.getFilteredChartExtras = () => ({
+        traitContext: makeSnapshotTraitContext({
+            ecoSettings: {
+                coolTemp: 75.2,
+                heatTemp: 68,
+                configuredCoolTemp: 77,
+                configuredHeatTemp: 66.2,
+                followStructureMode: true,
+                timestampMs: SNAPSHOT_TS,
+                available: true,
+                stale: false,
+                inRange: true,
+            },
+        }),
+    });
+    const fPanels = viewer.renderTraitStatusPanels();
+    assert.ok(fPanels.ecoTargets.value.includes('75.2°F'),
+        `ecoTargets row should use Fahrenheit when active (got "${fPanels.ecoTargets.value}")`);
+    assert.ok(fPanels.ecoTargets.value.includes('68.0°F'),
+        `ecoTargets row should carry the Fahrenheit heat target (got "${fPanels.ecoTargets.value}")`);
+
+    // A stale entry surfaces an unavailable label, never a stale numeric value.
+    viewer.temperatureUnit = 'C';
+    viewer.getFilteredChartExtras = () => ({
+        traitContext: makeSnapshotTraitContext({
+            remoteSensor: {
+                available: true,
+                stale: true,
+                inRange: true,
+                status: 'active',
+                temperature: 21.5,
+                timestampMs: SNAPSHOT_TS,
+            },
+        }),
+    });
+    const stalePanels = viewer.renderTraitStatusPanels();
+    assert.equal(stalePanels.rcsSensor.stale, true);
+    assert.ok(stalePanels.rcsSensor.value.includes('unavailable'),
+        `stale rcsSensor row should render an unavailable label (got "${stalePanels.rcsSensor.value}")`);
+    assert.ok(stalePanels.rcsSensor.value.includes('stale'),
+        `stale rcsSensor row should mention stale (got "${stalePanels.rcsSensor.value}")`);
+    assert.ok(!stalePanels.rcsSensor.value.includes('21.5'),
+        `stale rcsSensor row must not render the stale number (got "${stalePanels.rcsSensor.value}")`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('renderTraitStatusPanels never throws with missing or throwing trait context', () => {
+    const { ctx, viewer } = makeViewer();
+
+    viewer.getFilteredChartExtras = () => ({});
+    viewer.getCurrentTraitContext = () => null;
+    let panels = null;
+    assert.doesNotThrow(() => { panels = viewer.renderTraitStatusPanels(); });
+    assert.ok(panels && typeof panels === 'object');
+    assert.equal(panels.source, 'latest snapshot');
+    assert.ok(Array.isArray(panels.rows));
+    assert.equal(panels.rows.length, 8, 'all eight status rows should be present with empty context');
+    assert.equal(panels.ecoTargets.value, '—');
+
+    viewer.getFilteredChartExtras = () => { throw new Error('extras boom'); };
+    viewer.getCurrentTraitContext = () => { throw new Error('context boom'); };
+    assert.doesNotThrow(() => { panels = viewer.renderTraitStatusPanels(); },
+        'a throwing context provider must not break renderTraitStatusPanels');
+    assert.equal(panels.source, 'latest snapshot');
+    assert.ok(Array.isArray(panels.rows) && panels.rows.length === 8);
+    for (const row of panels.rows) {
+        assert.equal(row.available, false);
+        assert.equal(row.value, '—');
+        for (const field of ['label', 'value', 'detail', 'source', 'provenance', 'available', 'stale', 'inRange']) {
+            assert.ok(field in row, `${row.key} row should still carry ${field}`);
+        }
+    }
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('renderPresenceEventTable carries per-row provenance, actor attribution only on the matched snapshot, and the 2-cell invariant', () => {
+    const { ctx, viewer } = makeViewer();
+    viewer.activeDateRange = null;
+    const traitContext = makeSnapshotTraitContext();
+
+    const events = [
+        { timestampMs: T0 + 15 * 60 * 1000, structureMode: 'home', changeReason: 'schedule' },
+        { timestampMs: T0 + 45 * 60 * 1000, changeReason: 'inferred' },
+        { timestampMs: SNAPSHOT_TS, changeReason: 'eco' },
+    ];
+    const annotations = [
+        { provenanceKey: 'exact_structuremode' },
+        { provenanceKey: 'runtime_inferred' },
+        {
+            provenanceKey: 'runtime_inferred',
+            actor: 'user',
+            actorLabel: 'User',
+            method: 'timestamp-tolerance',
+            matchedTraitKey: 'ecoModeState',
+            isCurrentSnapshotRow: true,
+        },
+    ];
+
+    viewer.renderPresenceEventTable({
+        presenceEvents: events,
+        presenceEventAnnotations: annotations,
+        traitContext,
+    });
+
+    const rows = viewer.renderedPresenceEventTable;
+    assert.ok(Array.isArray(rows), 'renderedPresenceEventTable should be an array');
+    assert.equal(rows.length, 3, 'all three in-domain events should render');
+
+    const requiredFields = ['provenanceKey', 'provenanceLabel', 'actor', 'actorLabel',
+        'method', 'matchedTraitKey', 'holdContext', 'scheduleContext', 'ecoContext',
+        'rcsContext', 'isCurrentSnapshotRow', 'currentSnapshotLabel'];
+    for (const row of rows) {
+        for (const field of requiredFields) {
+            assert.ok(field in row, `rendered row should carry ${field}`);
+            assert.notEqual(row[field], undefined, `rendered row ${field} must not be undefined`);
+        }
+    }
+
+    // Context applicability: range membership is not applicability. Only the
+    // row whose timestamp matches the snapshot entries (row 2 at SNAPSHOT_TS)
+    // carries context; the unrelated rows stay empty.
+    for (const idx of [0, 1]) {
+        assert.equal(rows[idx].holdContext, '',
+            `row ${idx} does not match the hold snapshot timestamp and must carry no holdContext`);
+        assert.equal(rows[idx].scheduleContext, '',
+            `row ${idx} does not match the schedule snapshot timestamp and must carry no scheduleContext`);
+        assert.equal(rows[idx].ecoContext, '',
+            `row ${idx} does not match the eco snapshot timestamp and must carry no ecoContext`);
+        assert.equal(rows[idx].rcsContext, '',
+            `row ${idx} does not match the remote-sensor snapshot timestamp and must carry no rcsContext`);
+    }
+    assert.ok(rows[2].holdContext.includes('(latest snapshot)'),
+        `holdContext should use the latest-snapshot wording (got "${rows[2].holdContext}")`);
+    assert.ok(rows[2].scheduleContext.includes('latest snapshot'),
+        `scheduleContext should use the latest-snapshot wording (got "${rows[2].scheduleContext}")`);
+    assert.ok(rows[2].ecoContext.includes('(latest snapshot)'),
+        `ecoContext should use the latest-snapshot wording (got "${rows[2].ecoContext}")`);
+    assert.ok(rows[2].rcsContext.includes('(latest snapshot)'),
+        `rcsContext should use the latest-snapshot wording (got "${rows[2].rcsContext}")`);
+    assert.equal(rows[2].holdContext, 'Hold (latest snapshot)');
+    assert.equal(rows[2].scheduleContext, 'Scheduled targets (latest snapshot layer)');
+    assert.equal(rows[2].ecoContext, 'Eco (latest snapshot)');
+    assert.ok(rows[2].rcsContext.startsWith('Remote sensor (latest snapshot)'),
+        `rcsContext should keep the latest-snapshot wording (got "${rows[2].rcsContext}")`);
+
+    // Latest context is exposed separately with plain fields and the index of
+    // the row it applies to.
+    const latestEntries = viewer.presenceTableLatestContext;
+    assert.ok(Array.isArray(latestEntries), 'presenceTableLatestContext should be an array');
+    assert.equal(latestEntries.map((entry) => entry.key).join(','), 'hold,schedule,eco,rcs');
+    latestEntries.forEach((entry) => {
+        assert.equal(entry.timestampMs, SNAPSHOT_TS,
+            `latest context entry '${entry.key}' should expose its snapshot timestamp`);
+        assert.equal(entry.applicableRowIndex, 2,
+            `latest context entry '${entry.key}' should point at the matched row`);
+        assert.ok(typeof entry.label === 'string' && entry.label.includes('latest snapshot'),
+            `latest context entry '${entry.key}' should keep the latest-snapshot wording`);
+    });
+
+    // Provenance labels per row.
+    assert.equal(rows[0].provenanceKey, 'exact_structuremode');
+    assert.equal(rows[0].provenanceLabel, 'exact structuremode');
+    assert.equal(rows[1].provenanceKey, 'runtime_inferred');
+    assert.equal(rows[1].provenanceLabel, 'runtime inferred');
+    assert.equal(rows[2].provenanceKey, 'runtime_inferred');
+    assert.equal(rows[2].provenanceLabel, 'runtime inferred');
+
+    // Actor attribution ONLY on the tolerance-matched snapshot row.
+    for (const idx of [0, 1]) {
+        assert.equal(rows[idx].actor, null, `row ${idx} should not carry an actor`);
+        assert.equal(rows[idx].actorLabel, null, `row ${idx} should not carry an actorLabel`);
+        assert.equal(rows[idx].matchedTraitKey, null, `row ${idx} should not carry a matchedTraitKey`);
+        assert.equal(rows[idx].isCurrentSnapshotRow, false, `row ${idx} should not be the current snapshot row`);
+        assert.equal(rows[idx].currentSnapshotLabel, '', `row ${idx} should not carry a snapshot label`);
+    }
+    assert.equal(rows[2].actor, 'user');
+    assert.equal(rows[2].actorLabel, 'User');
+    assert.equal(rows[2].method, 'timestamp-tolerance');
+    assert.equal(rows[2].matchedTraitKey, 'ecoModeState');
+    assert.equal(rows[2].isCurrentSnapshotRow, true);
+    assert.equal(rows[2].currentSnapshotLabel, 'current snapshot');
+
+    // DOM invariant: every tbody row still carries exactly 2 cells.
+    const tbody = ctx.sandbox.document.getElementById('presenceEventTableBody');
+    assert.ok(tbody, 'the stub document should provide #presenceEventTableBody');
+    assert.equal(tbody.children.length, 3, 'tbody should have one row per rendered event');
+    for (const tr of tbody.children) {
+        assert.equal(tr.children.length, 2, 'every tbody row must keep exactly 2 cells (time + state)');
+        assert.equal(tr.children[0].tagName, 'TD');
+        assert.equal(tr.children[1].tagName, 'TD');
+    }
+    assert.ok(tbody.children[0].children[1].textContent.includes('exact structuremode'),
+        'structuremode row state cell should carry the exact structuremode label');
+    assert.ok(tbody.children[1].children[1].textContent.includes('runtime inferred'),
+        'runtime-only row state cell should carry the runtime inferred label');
+    assert.ok(tbody.children[2].children[1].textContent.includes('current snapshot'),
+        'matched snapshot row state cell should carry the current snapshot label');
+    assert.ok(tbody.children[2].children[1].textContent.includes('actor: User'),
+        'matched snapshot row state cell should carry the actor label');
+
+    // A row whose timestamp lies within tolerance of the snapshot entries
+    // carries the context; a more distant row stays empty.
+    viewer.renderPresenceEventTable({
+        presenceEvents: [
+            { timestampMs: SNAPSHOT_TS - 120000, structureMode: 'home', changeReason: 'before-tolerance' },
+            { timestampMs: SNAPSHOT_TS - 30000, structureMode: 'home', changeReason: 'within-tolerance' },
+        ],
+        presenceEventAnnotations: [
+            { provenanceKey: 'exact_structuremode' },
+            { provenanceKey: 'exact_structuremode' },
+        ],
+        traitContext,
+    });
+    const toleranceRows = viewer.renderedPresenceEventTable;
+    assert.equal(toleranceRows.length, 2);
+    for (const field of ['holdContext', 'scheduleContext', 'ecoContext', 'rcsContext']) {
+        assert.equal(toleranceRows[0][field], '',
+            `out-of-tolerance row must stay empty for ${field}`);
+        assert.ok(toleranceRows[1][field].includes('latest snapshot'),
+            `tolerance-matched row should carry the latest-snapshot wording for ${field} `
+            + `(got "${toleranceRows[1][field]}")`);
+    }
+    viewer.presenceTableLatestContext.forEach((entry) => {
+        assert.equal(entry.applicableRowIndex, 1,
+            `tolerance-matched latest context entry '${entry.key}' should point at row 1`);
+    });
+
+    // Empty events render zero rows (and clear the tbody), while the latest
+    // context remains exposed with applicableRowIndex null.
+    viewer.renderPresenceEventTable({ presenceEvents: [], presenceEventAnnotations: [], traitContext });
+    assert.equal(viewer.renderedPresenceEventTable.length, 0, 'empty events should render zero rows');
+    assert.equal(tbody.children.length, 0, 'empty events should leave the tbody with zero rows');
+    assert.equal(viewer.presenceTableLatestContext.length, 4,
+        'unmatched latest context is still exposed when there are no rows');
+    viewer.presenceTableLatestContext.forEach((entry) => {
+        assert.equal(entry.applicableRowIndex, null,
+            `latest context entry '${entry.key}' should have applicableRowIndex null when no row matches`);
+    });
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presence range filtering drops out-of-window exact and inferred events identically and keeps in-window events', () => {
+    const { ctx, viewer } = makeViewer();
+    const rangeStart = T0 + 30 * 60 * 1000;
+    const rangeEnd = T0 + 90 * 60 * 1000;
+
+    const events = [
+        { timestampMs: T0 + 15 * 60 * 1000, structureMode: 'home', changeReason: 'before-exact' },
+        { timestampMs: T0 + 45 * 60 * 1000, structureMode: 'away', changeReason: 'inside-exact' },
+        { timestampMs: T0 + 75 * 60 * 1000, changeReason: 'inside-inferred' },
+        { timestampMs: T0 + 120 * 60 * 1000, changeReason: 'after-inferred' },
+    ];
+    const annotations = [
+        { provenanceKey: 'exact_structuremode' },
+        { provenanceKey: 'exact_structuremode' },
+        { provenanceKey: 'runtime_inferred' },
+        { provenanceKey: 'runtime_inferred' },
+    ];
+    const traitContext = makeSnapshotTraitContext();
+
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    const filtered = viewer._filterPresenceRowsForDomain(events, rangeStart, rangeEnd);
+    assert.equal(filtered.length, 2, 'only the two in-window events should survive the domain filter');
+    assert.ok(filtered.includes(events[1]), 'the in-window exact event should be kept');
+    assert.ok(filtered.includes(events[2]), 'the in-window inferred event should be kept');
+
+    viewer.renderPresenceEventTable({
+        presenceEvents: events,
+        presenceEventAnnotations: annotations,
+        traitContext,
+    });
+    assert.equal(viewer.renderedPresenceEventTable.length, 2,
+        'the rendered table should drop every out-of-window event');
+    assert.equal(viewer.renderedPresenceEventTable[0].changeReason, 'inside-exact');
+    assert.equal(viewer.renderedPresenceEventTable[1].changeReason, 'inside-inferred');
+    const tbody = ctx.sandbox.document.getElementById('presenceEventTableBody');
+    assert.equal(tbody.children.length, 2);
+    for (const tr of tbody.children) {
+        assert.equal(tr.children.length, 2, 'filtered rows must keep exactly 2 cells');
+    }
+
+    // Identical predicate for exact and inferred at the same out-of-window timestamp.
+    const pair = [
+        { timestampMs: T0 + 10 * 60 * 1000, structureMode: 'away' },
+        { timestampMs: T0 + 10 * 60 * 1000, changeReason: 'inferred' },
+    ];
+    assert.equal(viewer._filterPresenceRowsForDomain(pair, rangeStart, rangeEnd).length, 0,
+        'an out-of-window exact and inferred pair should both be dropped');
+    viewer.renderPresenceEventTable({
+        presenceEvents: pair,
+        presenceEventAnnotations: [{ provenanceKey: 'exact_structuremode' }, { provenanceKey: 'runtime_inferred' }],
+        traitContext,
+    });
+    assert.equal(viewer.renderedPresenceEventTable.length, 0,
+        'the rendered table should drop both the exact and inferred out-of-window pair');
+
+    // No active range: every event is kept regardless of provenance.
+    viewer.activeDateRange = null;
+    const all = viewer._filterPresenceRowsForDomain(events, undefined, undefined);
+    assert.equal(all.length, 4, 'no active range should keep every event');
+    viewer.renderPresenceEventTable({
+        presenceEvents: events,
+        presenceEventAnnotations: annotations,
+        traitContext,
+    });
+    assert.equal(viewer.renderedPresenceEventTable.length, 4,
+        'the rendered table should keep every event when no range is active');
+    assert.equal(tbody.children.length, 4);
+    for (const tr of tbody.children) {
+        assert.equal(tr.children.length, 2, 'unfiltered rows must keep exactly 2 cells');
+    }
+
+    assertNoConsoleErrors(ctx);
+});
+
+/* ------------------------------------------------------------------ */
+/* 10) Review-fix regression: ECO_MODE prefix classification          */
+/* ------------------------------------------------------------------ */
+
+test('presenceShading classifies ECO_MODE_CHANGE_REASON MANUAL/AUTO spans as manual/auto and only genuine Eco spans as violet', () => {
+    const { ctx, viewer } = makeCapturingViewer();
+    const plugin = viewer.createPresenceBackgroundPlugin();
+
+    const windowMin = T0;
+    const windowMax = T0 + HOUR;
+    const MIN = 60 * 1000;
+
+    const runtimeSpans = [
+        {
+            state: 'manual-away',
+            awayClass: 'manual',
+            changeReason: 'ECO_MODE_CHANGE_REASON_MANUAL',
+            changeReasonLabel: 'Manual',
+            startMs: windowMin + 5 * MIN,
+            endMs: windowMin + 15 * MIN,
+        },
+        {
+            state: 'auto-away',
+            awayClass: 'auto',
+            changeReason: 'ECO_MODE_CHANGE_REASON_AUTO',
+            changeReasonLabel: 'Unknown',
+            startMs: windowMin + 20 * MIN,
+            endMs: windowMin + 30 * MIN,
+        },
+        {
+            state: 'auto-away',
+            awayClass: 'auto',
+            changeReason: 'ECO',
+            changeReasonLabel: 'Eco',
+            startMs: windowMin + 35 * MIN,
+            endMs: windowMin + 45 * MIN,
+        },
+    ];
+    const exactSpans = runtimeSpans.map((span) => Object.assign({}, span, {
+        state: 'AWAY',
+        provenance: 'exact',
+    }));
+
+    const ORANGE = 'rgba(230, 126, 34, 0.14)';
+    const BLUE = 'rgba(102, 126, 234, 0.12)';
+    const VIOLET = 'rgba(155, 89, 182, 0.14)';
+
+    const px = (minutes) => (minutes / 60) * 400;
+    const assertThreeDistinctFills = (chart, label) => {
+        const fills = chart.ctx.fills;
+        assert.equal(fills.length, 3, `${label}: each away span should produce exactly one fill`);
+        const styles = fills.map((f) => f.fillStyle);
+        assert.equal(new Set(styles).size, 3, `${label}: three distinct fillStyle values should be used`);
+
+        const manualFill = fills.find((f) => Math.abs(f.x - px(5)) < 0.01);
+        const autoFill = fills.find((f) => Math.abs(f.x - px(20)) < 0.01);
+        const ecoFill = fills.find((f) => Math.abs(f.x - px(35)) < 0.01);
+        assert.ok(manualFill, `${label}: the MANUAL span should be shaded`);
+        assert.ok(autoFill, `${label}: the AUTO span should be shaded`);
+        assert.ok(ecoFill, `${label}: the genuine Eco span should be shaded`);
+        assert.equal(manualFill.fillStyle, ORANGE,
+            `${label}: ECO_MODE_CHANGE_REASON_MANUAL must use the manual orange fill, not violet`);
+        assert.equal(autoFill.fillStyle, BLUE,
+            `${label}: ECO_MODE_CHANGE_REASON_AUTO must use the auto blue tint`);
+        assert.equal(ecoFill.fillStyle, VIOLET,
+            `${label}: only the genuine Eco span should use the violet Eco tint`);
+        assert.notEqual(manualFill.fillStyle, VIOLET,
+            `${label}: the manual span must never receive the violet Eco fill`);
+        assert.equal(styles.filter((s) => s === VIOLET).length, 1,
+            `${label}: exactly one span should use the violet Eco fill`);
+    };
+
+    // Runtime (inferred) spans path.
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: runtimeSpans,
+        exactPresenceSpans: [],
+        presenceCoverage: { regions: [], mixed: false, note: '' },
+    });
+    let chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assertThreeDistinctFills(chart, 'runtime');
+
+    // Exact spans path with exact provenance coverage.
+    viewer.getFilteredChartExtras = () => ({
+        presenceSpans: [],
+        exactPresenceSpans: exactSpans,
+        presenceCoverage: {
+            regions: [{ startMs: windowMin, endMs: windowMax, provenance: 'exact' }],
+            mixed: false,
+            note: '',
+        },
+    });
+    chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assertThreeDistinctFills(chart, 'exact');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceShading paints exact structuremode span bounds over conflicting runtime spans and ignores overlapping runtime HOME spans', () => {
+    const { ctx, viewer } = makeViewer();
+    const plugin = viewer.createPresenceBackgroundPlugin();
+
+    const windowMin = T0;
+    const windowMax = T0 + HOUR;
+    const MIN = 60 * 1000;
+    const T1 = T0 + 10 * MIN;
+    const T3 = T0 + 30 * MIN;
+
+    const ORANGE = 'rgba(230, 126, 34, 0.14)';
+    const BLUE = 'rgba(102, 126, 234, 0.12)';
+    const VIOLET = 'rgba(155, 89, 182, 0.14)';
+
+    viewer.getFilteredChartExtras = () => ({
+        // Exact structuremode span with a missing/unrecognized change reason.
+        exactPresenceSpans: [
+            { state: 'AWAY', changeReason: 'SOMETHING_UNKNOWN', startMs: T1, endMs: T3 },
+        ],
+        presenceCoverage: {
+            regions: [{ startMs: T1, endMs: T3, provenance: 'exact' }],
+            mixed: false,
+            note: '',
+        },
+        // Runtime-derived spans with conflicting boundaries plus an overlapping
+        // HOME span that used to suppress the exact AWAY span.
+        presenceSpans: [
+            { state: 'home', startMs: T0 + 5 * MIN, endMs: T0 + 20 * MIN },
+            { state: 'auto-away', startMs: T0 + 15 * MIN, endMs: T0 + 25 * MIN },
+        ],
+    });
+
+    const chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+
+    assert.ok(chart.ctx.fills.length >= 1, 'the exact AWAY span should paint at least one fillRect');
+    const expectedStartPx = ((T1 - windowMin) / HOUR) * 400;
+    const expectedEndPx = ((T3 - windowMin) / HOUR) * 400;
+    const exactFill = chart.ctx.fills.find((f) => Math.abs(f.x - expectedStartPx) < 0.5);
+    assert.ok(exactFill, `a painted rect should start at the exact span start pixel (${expectedStartPx}); got ${JSON.stringify(chart.ctx.fills.map((f) => ({ x: f.x, w: f.w })))}`);
+    assert.ok(Math.abs((exactFill.x + exactFill.w) - expectedEndPx) < 0.5,
+        `the painted rect should end at the exact span end pixel (${expectedEndPx}); got ${exactFill.x + exactFill.w}`);
+    assert.equal(chart.ctx.fills.length, 1,
+        'only the exact span should paint; the conflicting runtime spans (including HOME) should produce no fillRect');
+    assert.notEqual(exactFill.fillStyle, ORANGE, 'neutral away fill must not be manual orange');
+    assert.notEqual(exactFill.fillStyle, BLUE, 'neutral away fill must not be auto blue');
+    assert.notEqual(exactFill.fillStyle, VIOLET, 'neutral away fill must not be Eco violet');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceShading clamps painted rects to chartArea and the visible window when exact spans extend beyond the view', () => {
+    const { ctx, viewer } = makeViewer();
+    const plugin = viewer.createPresenceBackgroundPlugin();
+
+    const windowMin = T0;
+    const windowMax = T0 + HOUR;
+    const H2 = 2 * HOUR;
+
+    viewer.getFilteredChartExtras = () => ({
+        exactPresenceSpans: [
+            { state: 'AWAY', changeReason: 'ECO_MODE_CHANGE_REASON_AUTO', startMs: windowMin - H2, endMs: windowMax + H2 },
+        ],
+        presenceCoverage: {
+            regions: [{ startMs: windowMin - H2, endMs: windowMax + H2, provenance: 'exact' }],
+            mixed: false,
+            note: '',
+        },
+        presenceSpans: [],
+    });
+
+    const chart = makeFillChart({ min: windowMin, max: windowMax });
+    const area = chart.chartArea; // { left: 0, right: 400, top: 0, bottom: 200 }
+    const viewMinPx = chart.scales.x.getPixelForValue(windowMin);
+    const viewMaxPx = chart.scales.x.getPixelForValue(windowMax);
+    plugin.beforeDraw(chart);
+
+    assert.ok(chart.ctx.fills.length >= 1, 'the out-of-window exact span should paint a clamped rect');
+    chart.ctx.fills.forEach((f) => {
+        assert.ok(f.x >= area.left, `rect x should be at/after chartArea.left (x=${f.x})`);
+        assert.ok(f.x + f.w <= area.right, `rect right edge should be at/before chartArea.right (x+w=${f.x + f.w})`);
+        assert.ok(f.x >= viewMinPx, `rect should not start before the view min pixel (x=${f.x}, viewMinPx=${viewMinPx})`);
+        assert.ok(f.x + f.w <= viewMaxPx, `rect should not end after the view max pixel (x+w=${f.x + f.w}, viewMaxPx=${viewMaxPx})`);
+        assert.ok(f.w > 0, 'painted rect should have positive width');
+    });
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presenceShading paints runtime spans in inferred regions but never substitutes runtime data in exact regions', () => {
+    const { ctx, viewer } = makeViewer();
+    const plugin = viewer.createPresenceBackgroundPlugin();
+
+    const windowMin = T0;
+    const windowMax = T0 + HOUR;
+    const MIN = 60 * 1000;
+    const T1 = T0 + 10 * MIN;
+    const T3 = T0 + 30 * MIN;
+    const BLUE = 'rgba(102, 126, 234, 0.12)';
+    const ORANGE = 'rgba(230, 126, 34, 0.14)';
+
+    const runtimeSpans = [
+        { state: 'auto-away', startMs: T1, endMs: T3 },
+        { state: 'manual-away', startMs: T0 + 40 * MIN, endMs: T0 + 50 * MIN },
+    ];
+
+    // Inferred region: runtime-derived spans are painted with their hues.
+    viewer.getFilteredChartExtras = () => ({
+        exactPresenceSpans: [],
+        presenceCoverage: {
+            regions: [{ startMs: T1, endMs: T3, provenance: 'inferred' }],
+            mixed: false,
+            note: '',
+        },
+        presenceSpans: runtimeSpans,
+    });
+    let chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 1, 'inferred region should paint the overlapping runtime span once');
+    assert.equal(chart.ctx.fills[0].fillStyle, BLUE,
+        'inferred region should paint the runtime auto-away span with the auto blue tint');
+
+    // Exact region with no exact spans: runtime data must not be used.
+    viewer.getFilteredChartExtras = () => ({
+        exactPresenceSpans: [],
+        presenceCoverage: {
+            regions: [{ startMs: T1, endMs: T3, provenance: 'exact' }],
+            mixed: false,
+            note: '',
+        },
+        presenceSpans: runtimeSpans,
+    });
+    chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 0,
+        'an exact-provenance region must never fall back to runtime-derived spans');
+
+    // Manual runtime span in an inferred region keeps the manual orange hue.
+    viewer.getFilteredChartExtras = () => ({
+        exactPresenceSpans: [],
+        presenceCoverage: {
+            regions: [{ startMs: T0 + 35 * MIN, endMs: T0 + 55 * MIN, provenance: 'inferred' }],
+            mixed: false,
+            note: '',
+        },
+        presenceSpans: [runtimeSpans[1]],
+    });
+    chart = makeFillChart({ min: windowMin, max: windowMax });
+    plugin.beforeDraw(chart);
+    assert.equal(chart.ctx.fills.length, 1, 'inferred region should paint the runtime manual span');
+    assert.equal(chart.ctx.fills[0].fillStyle, ORANGE,
+        'inferred region should paint the runtime manual-away span with the manual orange tint');
+
+    assertNoConsoleErrors(ctx);
+});
+
+/* ------------------------------------------------------------------ */
+/* 22) Presence transition marker hit-testing + pointer-driven tooltip */
+/* ------------------------------------------------------------------ */
+
+const MARKER_MIN = T0;
+const MARKER_MAX = T0 + HOUR;
+const MARKER_EVENTS = [
+    {
+        timestampMs: T0 + 15 * 60 * 1000,
+        structureMode: 'auto-away',
+        changeReason: 'eco mode',
+        source: 'homeaway_history',
+    },
+    {
+        timestampMs: T0 + 30 * 60 * 1000,
+        structureMode: 'home',
+        changeReasonLabel: 'Scheduled',
+        sourceLabel: 'structuremode history',
+    },
+    {
+        timestampMs: T0 + 10 * HOUR,
+        structureMode: 'home',
+        changeReason: 'out of range',
+        source: 'elsewhere',
+    },
+];
+
+async function makeMarkerViewer() {
+    const { ctx, viewer } = makeCapturingViewer();
+    await prepareViewer(viewer, [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', auto_away_time: 600 }),
+    ]);
+    viewer.getFilteredChartExtras = () => ({
+        presenceEvents: MARKER_EVENTS,
+        presenceSpans: [],
+        exactPresenceSpans: [],
+        presenceCoverage: { regions: [], mixed: false, note: '' },
+    });
+    viewer.createPresenceChart(viewer.timeSeriesData);
+    return { ctx, viewer };
+}
+
+test('presenceTransitionMarkers records painted exact transitions and hit-tests the nearest marker', async () => {
+    const { ctx, viewer } = await makeMarkerViewer();
+    const presenceChart = viewer.charts.presence;
+    const plugin = findPresencePlugin(presenceChart);
+    assert.ok(plugin, 'the presence chart should carry the presenceTransitionMarkers plugin');
+    assert.equal(typeof plugin.afterEvent, 'function',
+        'the marker plugin should expose an afterEvent hit-test hook');
+
+    const chart = makePluginChart({ min: MARKER_MIN, max: MARKER_MAX });
+    plugin.afterDatasetsDraw(chart);
+
+    // Only the two in-scale transitions are painted and recorded.
+    assert.equal(chart.ctx.strokes.length, 2,
+        'exactly the two in-range transitions should be painted');
+    assert.equal(chart.$presenceTransitionMarkers.length, 2,
+        'the chart should record each painted marker');
+    assert.equal(viewer.presenceTransitionMarkers.length, 2,
+        'the viewer should mirror the recorded painted markers');
+
+    const recorded = chart.$presenceTransitionMarkers;
+    assert.equal(recorded[0].px, 100, 'the 15-min transition should map to x=100');
+    assert.equal(recorded[0].timestampMs, T0 + 15 * 60 * 1000);
+    assert.equal(recorded[0].changeReason, 'eco mode');
+    assert.equal(recorded[0].source, 'homeaway_history');
+    assert.equal(recorded[0].structureMode, 'auto-away');
+    assert.equal(recorded[0].event, MARKER_EVENTS[0]);
+    assert.equal(recorded[1].px, 200, 'the 30-min transition should map to x=200');
+    assert.equal(recorded[1].changeReasonLabel, 'Scheduled');
+    assert.equal(recorded[1].source, 'structuremode history');
+
+    const hit = viewer.resolvePresenceTransitionAtPoint(chart, 102, 100);
+    assert.ok(hit, 'a point within the pixel radius should resolve a marker');
+    assert.equal(hit.changeReason, 'eco mode');
+    assert.equal(hit.source, 'homeaway_history');
+
+    const nearSecond = viewer.resolvePresenceTransitionAtPoint(chart, 204, 50);
+    assert.ok(nearSecond, 'the nearest recorded marker should win inside the radius');
+    assert.equal(nearSecond.changeReasonLabel, 'Scheduled');
+    assert.equal(nearSecond.timestampMs, T0 + 30 * 60 * 1000);
+
+    assert.equal(viewer.resolvePresenceTransitionAtPoint(chart, 150, 100), null,
+        'a point between markers beyond the radius should resolve null');
+    assert.equal(viewer.resolvePresenceTransitionAtPoint(chart, 100, 400), null,
+        'a point vertically outside chartArea should resolve null');
+    assert.equal(viewer.resolvePresenceTransitionAtPoint(chart, 102, 100, 1), null,
+        'a radius smaller than the distance should resolve null');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('presence tooltip afterBody emits hovered painted transition metadata for a real pointer and nothing extra otherwise', async () => {
+    const { ctx, viewer } = await makeMarkerViewer();
+    const presenceChart = viewer.charts.presence;
+    const plugin = findPresencePlugin(presenceChart);
+    const tooltip = presenceChart.options && presenceChart.options.plugins
+        && presenceChart.options.plugins.tooltip;
+    const afterBody = tooltip && tooltip.callbacks && tooltip.callbacks.afterBody;
+    assert.equal(typeof afterBody, 'function', 'afterBody should be present');
+
+    const interactionChart = makePluginChart({ min: MARKER_MIN, max: MARKER_MAX });
+    interactionChart.options = presenceChart.options;
+    interactionChart.config = presenceChart.config;
+    // Present the interaction chart as the active presence chart so the
+    // pointer-driven plugin state and the tooltip read the same chart surface.
+    viewer.charts.presence = interactionChart;
+    plugin.afterDatasetsDraw(interactionChart);
+    assert.equal(interactionChart.$presenceTransitionMarkers.length, 2);
+
+    // Real pointer path: event.x / event.y over the first painted marker.
+    plugin.afterEvent(interactionChart, { x: 100, y: 100 });
+    assert.ok(interactionChart.$hoveredPresenceMarker,
+        'afterEvent should store the resolved hovered marker on the chart');
+    assert.equal(interactionChart.$hoveredPresenceMarker.changeReason, 'eco mode');
+    assert.ok(viewer._hoveredPresenceMarker,
+        'afterEvent should store the resolved hovered marker on the viewer');
+    assert.equal(viewer._hoveredPresenceMarker.source, 'homeaway_history');
+
+    let lines = afterBody([{ raw: {} }], {});
+    let text = Array.isArray(lines) ? lines.join('\n') : String(lines);
+    assert.ok(text.includes('Change reason: eco mode | Source: homeaway_history'),
+        `hovered marker metadata should reach the tooltip (got "${text}")`);
+    assert.ok(!text.includes('undefined'), 'tooltip must never emit the literal undefined');
+
+    // Native event coordinates over the second painted marker (label preferred).
+    plugin.afterEvent(interactionChart, { native: { offsetX: 200, offsetY: 50 } });
+    assert.equal(interactionChart.$hoveredPresenceMarker.changeReasonLabel, 'Scheduled');
+    lines = afterBody([{ raw: {} }], {});
+    text = Array.isArray(lines) ? lines.join('\n') : String(lines);
+    assert.ok(text.includes('Change reason: Scheduled | Source: structuremode history'),
+        `the second marker's label/source should reach the tooltip (got "${text}")`);
+
+    // Pointer well away from any marker clears the hovered state.
+    plugin.afterEvent(interactionChart, { x: 350, y: 50 });
+    assert.equal(interactionChart.$hoveredPresenceMarker, null,
+        'a pointer away from markers should clear chart hover state');
+    assert.equal(viewer._hoveredPresenceMarker, null,
+        'a pointer away from markers should clear viewer hover state');
+    lines = afterBody([{ raw: {} }], {});
+    text = Array.isArray(lines) ? lines.join('\n') : String(lines);
+    assert.ok(!text.includes('Change reason:'),
+        `no marker hovered means no extra change reason line (got "${text}")`);
+    assert.ok(!text.includes('undefined'), 'tooltip must never emit the literal undefined');
+
+    // Tooltip-event-position fallback resolves the chart's recorded marker list.
+    interactionChart.tooltip = { _eventPosition: { x: 100, y: 100 } };
+    lines = afterBody([{ raw: {} }], {});
+    text = Array.isArray(lines) ? lines.join('\n') : String(lines);
+    assert.ok(text.includes('Change reason: eco mode | Source: homeaway_history'),
+        `tooltip position should resolve the recorded marker (got "${text}")`);
+
+    // Active-element stub shape also feeds the pointer hit-test.
+    const activeChart = makePluginChart({ min: MARKER_MIN, max: MARKER_MAX });
+    activeChart.getActiveElements = () => [{ element: { x: 200, y: 60 } }];
+    plugin.afterDatasetsDraw(activeChart);
+    plugin.afterEvent(activeChart, {});
+    assert.ok(activeChart.$hoveredPresenceMarker,
+        'getActiveElements should feed the pointer hit-test');
+    assert.equal(activeChart.$hoveredPresenceMarker.changeReasonLabel, 'Scheduled');
+
+    // Existing item-based tooltip path stays intact and takes precedence.
+    const itemLines = afterBody([{ raw: { changeReason: 'from item', source: 'item source' } }], {});
+    const itemText = Array.isArray(itemLines) ? itemLines.join('\n') : String(itemLines);
+    assert.ok(itemText.includes('from item') && itemText.includes('item source'),
+        `item metadata should still win when present (got "${itemText}")`);
+
+    // A chart rebuild clears stale hovered-marker state.
+    interactionChart.$hoveredPresenceMarker = { changeReason: 'stale' };
+    viewer._hoveredPresenceMarker = { changeReason: 'stale' };
+    viewer.createPresenceChart(viewer.timeSeriesData);
+    assert.equal(viewer._hoveredPresenceMarker, null,
+        'rebuilding the presence chart should clear stale hover state');
+    assert.equal(viewer.presenceTransitionMarkers.length, 0,
+        'rebuilding the presence chart should clear stale recorded markers');
+
+    assertNoConsoleErrors(ctx);
+});
+
+/* ------------------------------------------------------------------ */
+/* 10) Raw trait buckets flow through getCurrentTraitContext() into    */
+/*     renderTraitStatusPanels() with real status values               */
+/* ------------------------------------------------------------------ */
+
+test('raw trait buckets surface real geofencing/fan/filter/RCS status and active sensor identity in the status panels', () => {
+    const { ctx, viewer } = makeViewer();
+    const TS = SNAPSHOT_TS;
+    const rawBucket = (traitKey, payload) => ({
+        traitKey,
+        available: true,
+        stale: false,
+        logTime: TS,
+        latest: {
+            traitKey,
+            sourcePath: traitKey + '.json',
+            log_time: TS,
+            logTime: TS,
+            payload,
+            available: true,
+            stale: false,
+        },
+    });
+
+    viewer.traitSnapshots = {
+        structureGeofencing: rawBucket('structureGeofencing', {
+            geofencingState: 'enabled',
+            enabled: true,
+        }),
+        fanControl: rawBucket('fanControl', {
+            state: 'running',
+            speed: 45,
+        }),
+        filterReminder: rawBucket('filterReminder', {
+            status: 'replace_soon',
+            remainingDays: 7,
+        }),
+        remoteComfortSensingState: rawBucket('remoteComfortSensingState', {
+            temperature: 22.5,
+            status: 'sensing',
+            activeSensor: 'Bedroom Sensor',
+            deviceName: 'RCS-1',
+            entityResourceId: 'entity-rcs-1',
+        }),
+    };
+
+    const context = viewer.getCurrentTraitContext();
+    assert.ok(context && context.presenceStatus, 'context should expose presenceStatus');
+    const presence = context.presenceStatus;
+
+    assert.equal(presence.geofencing.available, true);
+    assert.equal(presence.geofencing.stale, false);
+    assert.equal(presence.geofencing.status, 'enabled');
+    assert.equal(presence.geofencing.geofencingState, 'enabled');
+    assert.equal(presence.geofencing.enabled, true);
+    assert.equal(presence.geofencing.timestampMs, TS,
+        'bucket metadata must stay authoritative');
+
+    assert.equal(presence.fan.available, true);
+    assert.equal(presence.fan.state, 'running');
+    assert.equal(presence.fan.speed, 45);
+
+    assert.equal(presence.filterReminder.available, true);
+    assert.equal(presence.filterReminder.status, 'replace_soon');
+    assert.equal(presence.filterReminder.statusLabel, 'replace_soon');
+    assert.equal(presence.filterReminder.remainingDays, 7);
+
+    const remote = context.remoteSensor;
+    assert.ok(remote, 'context should expose remoteSensor');
+    assert.equal(remote.available, true);
+    assert.equal(remote.temperature, 22.5);
+    assert.equal(remote.status, 'sensing');
+    assert.equal(remote.activeSensor, 'Bedroom Sensor');
+    assert.equal(remote.deviceName, 'RCS-1');
+    assert.equal(remote.entityResourceId, 'entity-rcs-1');
+
+    const panels = viewer.renderTraitStatusPanels();
+    assert.equal(panels.geofencing.value, 'enabled');
+    assert.equal(panels.fan.value, 'running');
+    assert.equal(panels.filterReminder.value, 'replace_soon');
+    assert.equal(panels.rcsSensor.value, 'sensing — 22.5°C');
+    assert.ok(panels.rcsSensor.detail.includes('Bedroom Sensor'),
+        `RCS detail should surface the active sensor (got "${panels.rcsSensor.detail}")`);
+    assert.ok(panels.rcsSensor.detail.includes('entity-rcs-1'),
+        `RCS detail should surface the entity resource id (got "${panels.rcsSensor.detail}")`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('unavailable or stale raw trait buckets still render an unavailable label', () => {
+    const { ctx, viewer } = makeViewer();
+    const TS = SNAPSHOT_TS;
+    viewer.traitSnapshots = {
+        structureGeofencing: {
+            traitKey: 'structureGeofencing',
+            available: true,
+            stale: true,
+            logTime: TS,
+            latest: {
+                traitKey: 'structureGeofencing',
+                logTime: TS,
+                payload: { geofencingState: 'enabled' },
+                available: false,
+                stale: true,
+            },
+        },
+        remoteComfortSensingState: {
+            traitKey: 'remoteComfortSensingState',
+            available: false,
+            stale: true,
+            logTime: TS,
+            latest: {
+                traitKey: 'remoteComfortSensingState',
+                logTime: TS,
+                payload: { temperature: 22.5, status: 'sensing', activeSensor: 'Bedroom Sensor' },
+                available: false,
+                stale: true,
+            },
+        },
+    };
+
+    const context = viewer.getCurrentTraitContext();
+    assert.equal(context.presenceStatus.geofencing.available, false);
+    const remote = context.remoteSensor;
+    assert.ok(remote);
+    assert.equal(remote.available, false);
+    assert.equal(remote.stale, true);
+
+    const panels = viewer.renderTraitStatusPanels();
+    assert.equal(panels.geofencing.available, false);
+    assert.ok(panels.geofencing.value.includes('unavailable'),
+        `stale geofencing should render an unavailable label (got "${panels.geofencing.value}")`);
+    assert.equal(panels.rcsSensor.available, false);
+    assert.ok(panels.rcsSensor.value.includes('unavailable'),
+        `stale RCS sensor should render an unavailable label (got "${panels.rcsSensor.value}")`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+/* ------------------------------------------------------------------ */
+/* 11) Provenance/actor labels, no snapshot spreading, and the        */
+/*     comfortEco latest-snapshot vs inferred-history distinction     */
+/* ------------------------------------------------------------------ */
+
+const ALLOWED_ACTOR_LABELS = new Set([
+    'Local', 'Mobile app', 'Schedule learning', 'System/Utility', 'Unknown',
+]);
+
+/** Build a map-shaped traitSnapshots entry carrying a recorded log time. */
+function snapEntry(traitKey, logTimeMs, payload, extra = {}) {
+    return Object.assign({
+        traitKey,
+        logTime: logTimeMs,
+        payload: payload || {},
+    }, extra);
+}
+
+test('automationTimelineChart emits provenance datasets, dashes only inferred_runtime, and allowed actor labels', async () => {
+    const { ctx, viewer } = makeViewer();
+    await prepareViewer(viewer, [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z' }),
+    ]);
+    const rangeStart = T0;
+    const rangeEnd = T0 + 6 * HOUR;
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    // Explicit user-driven Local actor, Mobile app actor, inferred runtime,
+    // exact structuremode transition, and an absent actor (Unknown).
+    const explicitTs = T0 + 30 * 60 * 1000;
+    const mobileTs = T0 + HOUR;
+    const inferredTs = T0 + 90 * 60 * 1000;
+    const exactTs = T0 + 2 * HOUR;
+    const unknownTs = T0 + 150 * 60 * 1000;
+    viewer.traitSnapshots = {
+        preconditioning: snapEntry('preconditioning', explicitTs, {
+            state: 'active',
+            actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+        }),
+        ecoModeState: snapEntry('ecoModeState', mobileTs, {
+            ecoMode: 'ACTIVE',
+            actorMethod: 'HVAC_ACTOR_METHOD_MOBILE_APP',
+        }),
+        fanControl: snapEntry('fanControl', inferredTs, {
+            state: 'running',
+            actorMethod: 'HVAC_ACTOR_METHOD_SCHEDULE_LEARNING',
+        }, { inferred: true }),
+        structureMode: snapEntry('structureMode', exactTs, {
+            structureMode: 'AWAY',
+            timeOfAction: exactTs,
+            changeReason: 'ECO_MODE_CHANGE_REASON_SCHEDULE',
+            actorMethod: 'HVAC_ACTOR_METHOD_STRUCTURE_OR_UTILITY',
+        }),
+        // Absent actor fields -> Unknown.
+        hold: snapEntry('hold', unknownTs, { holdTarget: 21 }),
+    };
+    viewer.getFilteredChartExtras = () => ({ traitContext: {}, presenceEvents: [], structureEvents: [] });
+
+    viewer.createAutomationTimelineChart(viewer.getFilteredTimeSeriesData());
+    const chart = viewer.charts.automationTimeline;
+    assert.ok(chart, 'the automation timeline chart should exist');
+
+    const datasets = chart.config.data.datasets;
+    assert.ok(datasets.length > 0, 'the chart should carry datasets');
+    const provenances = new Set(datasets.map((ds) => ds.$provenance));
+    for (const prov of ['explicit_snapshot', 'inferred_runtime', 'exact_structuremode']) {
+        assert.ok(provenances.has(prov), `datasets should cover provenance ${prov} (got ${[...provenances].join(', ')})`);
+    }
+    for (const ds of datasets) {
+        assert.ok(ds.$provenance, `dataset "${ds.label}" should carry $provenance`);
+        assert.ok(ds.label.includes(' \u2014 '), `dataset label should be "lane \u2014 provenance" (got "${ds.label}")`);
+        assert.ok(ds.label.endsWith(ds.$provenance), `dataset label "${ds.label}" should end with its provenance`);
+        if (ds.$provenance === 'inferred_runtime') {
+            assert.ok(Array.isArray(ds.borderDash) && ds.borderDash[0] > 0,
+                `inferred_runtime dataset should be dashed (got ${JSON.stringify(ds.borderDash)})`);
+        } else {
+            assert.ok(!Array.isArray(ds.borderDash) || ds.borderDash.length === 0,
+                `non-inferred dataset "${ds.label}" should not be dashed`);
+        }
+    }
+
+    const legend = chart.$automationTimelineLegendEntries;
+    assert.ok(Array.isArray(legend) && legend.length === 3, 'legend entries should cover the 3 provenances');
+    for (const entry of legend) {
+        assert.equal(entry.dashed, entry.provenance === 'inferred_runtime',
+            `only inferred_runtime should be dashed (got ${entry.provenance}: ${entry.dashed})`);
+        assert.equal(entry.present, true, `all three provenances should be present (${entry.provenance})`);
+    }
+
+    // Actor labels appear both in the recorded actors and in each point payload.
+    const actors = chart.$automationTimelineActors;
+    assert.ok(Array.isArray(actors) && actors.length > 0, 'actors should be recorded');
+    for (const actor of actors) {
+        assert.ok(ALLOWED_ACTOR_LABELS.has(actor), `actor label "${actor}" must come from the allowed set`);
+    }
+    assert.ok(actors.includes('Local'), 'a user-driven Local actor should be covered');
+    assert.ok(actors.includes('Mobile app'), 'a Mobile app actor should be covered');
+    assert.ok(actors.includes('Unknown'), 'an absent/unknown actor should be covered');
+
+    const pointActors = [];
+    for (const ds of datasets) {
+        for (const point of ds.data) {
+            pointActors.push(point.actorLabel);
+            assert.ok(ALLOWED_ACTOR_LABELS.has(point.actorLabel),
+                `point actorLabel "${point.actorLabel}" must come from the allowed set`);
+        }
+    }
+    assert.ok(pointActors.includes('Local'), 'point payloads should include a Local actor');
+    assert.ok(pointActors.includes('Unknown'), 'point payloads should include an Unknown actor');
+
+    const eventActors = chart.$automationTimelineEvents.map((ev) => ev.actorLabel);
+    for (const actor of eventActors) {
+        assert.ok(ALLOWED_ACTOR_LABELS.has(actor), `event actorLabel "${actor}" must come from the allowed set`);
+    }
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('automationTimelineChart never spreads snapshots: only recorded timestamps, current-state traits skipped, out-of-range excluded', async () => {
+    const { ctx, viewer } = makeViewer();
+    await prepareViewer(viewer, [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z' }),
+    ]);
+    const rangeStart = T0;
+    const rangeEnd = T0 + 6 * HOUR;
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    const tsA = T0 + 15 * 60 * 1000;
+    const tsB = T0 + 45 * 60 * 1000;
+    const tsOut = T0 + 10 * HOUR;
+    viewer.traitSnapshots = {
+        // Timestamped entries with recorded log_time.
+        ecoModeState: snapEntry('ecoModeState', tsA, { ecoMode: 'ACTIVE', actorMethod: 'HVAC_ACTOR_METHOD_LOCAL' }),
+        preconditioning: snapEntry('preconditioning', tsB, { state: 'active' }),
+        // Recorded but outside the selected activeDateRange.
+        hold: snapEntry('hold', tsOut, { holdTarget: 21 }),
+        // Current-state-only entries with no parseable timestamp.
+        fanControl: {
+            traitKey: 'fanControl',
+            available: true,
+            stale: false,
+            payload: { state: 'auto' },
+        },
+        filterReminder: {
+            traitKey: 'filterReminder',
+            available: true,
+            stale: false,
+            payload: { status: 'ok' },
+        },
+    };
+    viewer.getFilteredChartExtras = () => ({ traitContext: {}, presenceEvents: [], structureEvents: [] });
+
+    viewer.createAutomationTimelineChart(viewer.getFilteredTimeSeriesData());
+    const chart = viewer.charts.automationTimeline;
+    assert.ok(chart, 'the automation timeline chart should exist');
+
+    const recordedSet = new Set([tsA, tsB]);
+    for (const ds of chart.config.data.datasets) {
+        for (const point of ds.data) {
+            assert.ok(recordedSet.has(point.x),
+                `point x=${point.x} must equal a recorded in-range event timestamp`);
+        }
+    }
+
+    const events = chart.$automationTimelineEvents;
+    assert.ok(Array.isArray(events), 'events should be recorded');
+    for (const ev of events) {
+        assert.ok(recordedSet.has(ev.timestampMs),
+            `event timestamp ${ev.timestampMs} must be a recorded in-range timestamp`);
+        assert.ok(ev.timestampMs >= rangeStart && ev.timestampMs <= rangeEnd,
+            'every recorded event must fall inside activeDateRange');
+    }
+    assert.ok(!events.some((ev) => ev.timestampMs === tsOut),
+        'an event outside activeDateRange must be excluded');
+    assert.ok(!events.some((ev) => ev.traitKey === 'fanControl' || ev.traitKey === 'filterReminder'),
+        'current-state-only traits must contribute zero events');
+    assert.ok(chart.$automationTimelineSkipped > 0,
+        `current-state-only traits should be counted as skipped (got ${chart.$automationTimelineSkipped})`);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('comfortEcoChart separates latest-snapshot Eco references from inferred history and omits out-of-range latest markers', async () => {
+    const { ctx, viewer } = makeViewer();
+    const records = [];
+    for (let i = 0; i <= 8; i += 1) {
+        records.push(makeRecord({
+            interval_start: new Date(T0 + i * 30 * 60 * 1000).toISOString(),
+            auto_away_time: 600,
+            away_heating_temp: 15,
+            away_cooling_temp: 28,
+        }));
+    }
+    await prepareViewer(viewer, records);
+    const rangeStart = T0;
+    const rangeEnd = T0 + 6 * HOUR;
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    const inferredTs = T0 + HOUR;
+    const latestTs = T0 + 2 * HOUR;
+    viewer.traitSnapshots = {
+        ecoModeState: snapEntry('ecoModeState', inferredTs, {
+            ecoMode: 'ACTIVE',
+            changeReason: 'ECO_MODE_CHANGE_REASON_OCCUPANCY',
+        }, { inferred: true }),
+        preconditioning: snapEntry('preconditioning', latestTs, {
+            state: 'active',
+            actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+        }),
+    };
+    const traitContext = {
+        eco: {
+            state: 'eco', displayState: 'Eco', reason: 'structure mode',
+            actorLabel: 'Local', timestampMs: latestTs, available: true, stale: false, inRange: true,
+        },
+        ecoSettings: {
+            coolTemp: 24, heatTemp: 20, configuredCoolTemp: 25, configuredHeatTemp: 19,
+            followStructureMode: true, actorLabel: 'Local',
+            timestampMs: latestTs, available: true, stale: false, inRange: true,
+        },
+        preconditioning: {
+            state: 'active', actorLabel: 'Local',
+            timestampMs: latestTs, available: true, stale: false, inRange: true,
+        },
+    };
+    viewer.getFilteredChartExtras = () => ({ traitContext, presenceEvents: [], structureEvents: [] });
+
+    viewer.createComfortEcoChart(viewer.getFilteredTimeSeriesData());
+    const chart = viewer.charts.comfortEco;
+    assert.ok(chart, 'the comfortEco chart should exist');
+
+    // Configured Eco thresholds are labelled latest snapshot.
+    const thresholds = chart.$comfortEcoThresholds;
+    assert.ok(Array.isArray(thresholds) && thresholds.length > 0, 'Eco thresholds should be derived');
+    for (const line of thresholds) {
+        assert.equal(line.source, 'latest snapshot', 'threshold source should be latest snapshot');
+        assert.ok(/snapshot/i.test(String(line.provenance)),
+            `threshold provenance should mention snapshot (got "${line.provenance}")`);
+    }
+    assert.ok(chart.$comfortEcoEcoOverlay, 'latest-snapshot Eco overlay should be documented');
+    assert.equal(chart.$comfortEcoEcoOverlay.source, 'latest snapshot');
+    assert.ok(/latest snapshot/i.test(chart.$comfortEcoEcoOverlay.label),
+        `Eco overlay label should mention latest snapshot (got "${chart.$comfortEcoEcoOverlay.label}")`);
+    assert.ok(chart.$comfortEcoPreconditioning, 'latest-snapshot preconditioning context should be documented');
+    assert.equal(chart.$comfortEcoPreconditioning.source, 'latest snapshot');
+    assert.ok(/latest snapshot/i.test(chart.$comfortEcoPreconditioning.label),
+        `preconditioning label should mention latest snapshot (got "${chart.$comfortEcoPreconditioning.label}")`);
+
+    // Inferred and latest-snapshot markers are distinguishable.
+    const inferredMarkers = chart.$comfortEcoInferredMarkers;
+    const latestMarkers = chart.$comfortEcoLatestSnapshotMarkers;
+    assert.ok(Array.isArray(inferredMarkers) && inferredMarkers.length > 0,
+        'inferred Eco history should produce inferred markers');
+    assert.ok(Array.isArray(latestMarkers) && latestMarkers.length > 0,
+        'latest-snapshot traits should produce latest-snapshot markers');
+    for (const marker of inferredMarkers) {
+        assert.equal(marker.provenance, 'runtime_inferred');
+        assert.ok(!/latest snapshot/i.test(String(marker.label || '')),
+            `inferred marker must never carry the latest-snapshot label (got "${marker.label}")`);
+    }
+    for (const marker of latestMarkers) {
+        assert.equal(marker.provenance, 'trait_snapshot_latest');
+        assert.ok(/latest snapshot/i.test(String(marker.label || '')),
+            `latest-snapshot marker should be labelled latest snapshot (got "${marker.label}")`);
+    }
+    assert.ok(inferredMarkers.every((m) => !latestMarkers.includes(m)),
+        'inferred markers must not be in the latest-snapshot marker list');
+
+    const datasets = chart.config.data.datasets;
+    const inferredHistory = datasets.filter((ds) => ds.inferredHistory === true);
+    assert.ok(inferredHistory.length > 0, 'historical Eco/away datasets should be marked inferredHistory');
+    for (const ds of inferredHistory) {
+        assert.ok(/inferred/i.test(ds.label), `inferred history dataset should be labelled inferred (got "${ds.label}")`);
+        assert.ok(!/latest snapshot/i.test(ds.label), 'inferred history must not be labelled latest snapshot');
+    }
+    const latestDatasets = datasets.filter((ds) => ds.latestSnapshot === true);
+    assert.ok(latestDatasets.length > 0, 'latest-snapshot reference datasets should exist');
+    for (const ds of latestDatasets) {
+        assert.ok(/latest snapshot/i.test(ds.label), `latest snapshot dataset should say so (got "${ds.label}")`);
+    }
+
+    // Out-of-range latest-snapshot trait timestamp: marker omitted, references kept.
+    const outOfRangeTs = T0 + 20 * HOUR;
+    const inRangePrecondTs = T0 + 3 * HOUR;
+    viewer.traitSnapshots = {
+        ecoModeState: snapEntry('ecoModeState', inferredTs, {
+            ecoMode: 'ACTIVE',
+            changeReason: 'ECO_MODE_CHANGE_REASON_OCCUPANCY',
+        }, { inferred: true }),
+        preconditioning: snapEntry('preconditioning', outOfRangeTs, { state: 'active' }),
+    };
+    const outContext = {
+        eco: {
+            state: 'eco', displayState: 'Eco', reason: 'structure mode',
+            actorLabel: 'Local', timestampMs: outOfRangeTs, available: true, stale: false, inRange: true,
+        },
+        ecoSettings: {
+            coolTemp: 24, heatTemp: 20, actorLabel: 'Local',
+            timestampMs: outOfRangeTs, available: true, stale: false, inRange: true,
+        },
+        preconditioning: {
+            state: 'active', actorLabel: 'Local',
+            timestampMs: inRangePrecondTs, available: true, stale: false, inRange: true,
+        },
+    };
+    viewer.getFilteredChartExtras = () => ({ traitContext: outContext, presenceEvents: [], structureEvents: [] });
+    viewer.createComfortEcoChart(viewer.getFilteredTimeSeriesData());
+    const chart2 = viewer.charts.comfortEco;
+    assert.ok(chart2, 'the comfortEco chart should be rebuilt');
+
+    const markers2 = chart2.$comfortEcoMarkers || [];
+    assert.ok(!markers2.some((m) => m.timestampMs === outOfRangeTs),
+        'an out-of-range latest-snapshot marker must be omitted');
+    assert.ok(!(chart2.$comfortEcoLatestSnapshotMarkers || []).some((m) => m.timestampMs === outOfRangeTs),
+        'out-of-range latest-snapshot marker must be omitted from $comfortEcoLatestSnapshotMarkers');
+    for (const marker of markers2) {
+        assert.ok(marker.timestampMs >= rangeStart && marker.timestampMs <= rangeEnd,
+            'every recorded comfortEco marker must fall inside activeDateRange');
+    }
+    assert.ok((chart2.$comfortEcoInferredMarkers || []).length > 0,
+        'in-range inferred markers should still be recorded');
+
+    // Reference lines/overlays remain documented even though the marker is omitted.
+    assert.ok(Array.isArray(chart2.$comfortEcoThresholds) && chart2.$comfortEcoThresholds.length > 0,
+        'Eco threshold reference lines should remain documented');
+    assert.ok(chart2.$comfortEcoEcoOverlay && chart2.$comfortEcoEcoOverlay.source === 'latest snapshot',
+        'Eco overlay should remain documented as latest snapshot');
+    assert.ok(chart2.$comfortEcoPreconditioning &&
+        chart2.$comfortEcoPreconditioning.source === 'latest snapshot',
+        'in-range preconditioning snapshot should remain documented');
+    assert.equal(chart2.$comfortEcoPreconditioning.timestampMs, inRangePrecondTs);
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('comfortEcoChart exposes an explicit empty state when Eco and preconditioning data are missing', async () => {
+    const { ctx, viewer } = makeViewer();
+    await prepareViewer(viewer, [
+        makeRecord({ interval_start: '2025-01-01T00:00:00Z', auto_away_time: 0, manual_away_time: 0 }),
+        makeRecord({ interval_start: '2025-01-01T00:15:00Z', auto_away_time: 0, manual_away_time: 0 }),
+    ]);
+    viewer.traitSnapshots = {};
+    viewer.getFilteredChartExtras = () => ({ traitContext: {}, presenceEvents: [], structureEvents: [] });
+
+    let chart = null;
+    assert.doesNotThrow(() => {
+        chart = viewer.createComfortEcoChart(viewer.getFilteredTimeSeriesData());
+    }, 'missing Eco/preconditioning data must never throw');
+    assert.ok(chart, 'the comfortEco chart object should still be created');
+    assert.equal(chart.$comfortEcoEmpty, true, '$comfortEcoEmpty should be true');
+    assert.equal(chart.$comfortEcoAvailable, false, 'the chart should report unavailable');
+    const emptyText = chart.$comfortEcoEmptyText;
+    assert.equal(typeof emptyText, 'string');
+    assert.ok(/eco/i.test(emptyText), `empty text should explain the missing Eco data (got "${emptyText}")`);
+    assert.ok(/preconditioning/i.test(emptyText),
+        `empty text should explain the missing preconditioning data (got "${emptyText}")`);
+    const emptyEl = ctx.sandbox.document.getElementById('comfortEcoEmpty');
+    assert.ok(emptyEl, 'the stub document should provide #comfortEcoEmpty');
+    assert.equal(emptyEl.textContent, emptyText, '#comfortEcoEmpty should display the explanatory text');
+    assert.notEqual(emptyEl.style.display, 'none', '#comfortEcoEmpty should be visible');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('comfortEcoChart never projects the latest-snapshot weekly schedule across the selected range', async () => {
+    const { ctx, viewer } = makeViewer();
+    const records = [];
+    for (let i = 0; i <= 8; i += 1) {
+        records.push(makeRecord({
+            interval_start: new Date(T0 + i * 30 * 60 * 1000).toISOString(),
+            sched_heating_target: 20,
+            sched_cooling_target: 24,
+            heating_target: 20,
+            cooling_target: 24,
+            indoor_temp: 21 + (i % 3),
+        }));
+    }
+    await prepareViewer(viewer, records);
+    const rangeStart = T0;
+    const rangeEnd = T0 + 6 * HOUR;
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    const snapshotTs = T0 + 2 * HOUR;
+    const scheduleSnapshot = {
+        available: true,
+        stale: false,
+        inRange: true,
+        timestampMs: snapshotTs,
+        actorLabel: 'Local',
+        schedule: [
+            { day: 'mon', time: '08:00', heat: 20, cool: 24 },
+            { day: 'tue', time: '12:00', heat: 19, cool: 25 },
+            { day: 'wed', time: '18:00', heat: 21, cool: 23 },
+        ],
+    };
+    viewer.traitSnapshots = {
+        weeklySchedule: snapEntry('weeklySchedule', snapshotTs, {
+            schedule: scheduleSnapshot.schedule,
+        }),
+    };
+    const traitContext = {
+        weeklySchedule: scheduleSnapshot,
+        eco: {
+            state: 'eco', displayState: 'Eco', reason: 'structure mode',
+            actorLabel: 'Local', timestampMs: snapshotTs, available: true, stale: false, inRange: true,
+        },
+        preconditioning: {
+            state: 'active', actorLabel: 'Local',
+            timestampMs: snapshotTs, available: true, stale: false, inRange: true,
+        },
+    };
+    viewer.getFilteredChartExtras = () => ({ traitContext, presenceEvents: [], structureEvents: [] });
+
+    const recordedSet = new Set(records
+        .map((record) => Date.parse(record.interval_start))
+        .filter((ms) => ms >= rangeStart && ms <= rangeEnd));
+    const toXMs = (x) => (x instanceof Date ? x.getTime() : (typeof x === 'number' ? x : Date.parse(x)));
+
+    viewer.createComfortEcoChart(viewer.getFilteredTimeSeriesData());
+    const chart = viewer.charts.comfortEco;
+    assert.ok(chart, 'the comfortEco chart should exist');
+
+    const datasets = chart.config.data.datasets;
+    assert.ok(datasets.length > 0, 'the chart should carry datasets');
+    for (const ds of datasets) {
+        assert.ok(!/Scheduled Targets \(latest snapshot\)/i.test(String(ds.label || '')),
+            `no dataset may project the latest-snapshot weekly schedule (got "${ds.label}")`);
+        const points = Array.from(ds.data || []);
+        for (const point of points) {
+            const xMs = toXMs(point.x);
+            assert.ok(xMs >= rangeStart && xMs <= rangeEnd,
+                `dataset "${ds.label}" point x=${point.x} must fall inside the active range`);
+            assert.ok(recordedSet.has(xMs),
+                `dataset "${ds.label}" point x=${point.x} must sit at a recorded timestamp, not a schedule-derived point`);
+        }
+        if (ds.latestSnapshot === true && ds.referenceLine !== true) {
+            assert.ok(points.length <= 1,
+                `latest-snapshot annotation dataset "${ds.label}" may only sit at one recorded timestamp`);
+        }
+    }
+
+    // Latest-snapshot schedule/Eco context stays exposed as non-historical metadata.
+    const chartOptions = (chart.config && chart.config.options) ? chart.config.options : {};
+    const notes = Array.isArray(chartOptions.$comfortEcoSnapshotNotes)
+        ? chartOptions.$comfortEcoSnapshotNotes : [];
+    assert.ok(notes.some((note) => /Scheduled targets/i.test(String(note)) && /latest snapshot/i.test(String(note))),
+        `snapshot notes should document the latest-snapshot scheduled targets (got ${JSON.stringify(notes)})`);
+    const latestMarkers = Array.from(chart.$comfortEcoLatestSnapshotMarkers || []);
+    const scheduleMarker = latestMarkers.find((marker) =>
+        marker.kind === 'schedule_hold' && marker.timestampMs === snapshotTs);
+    assert.ok(scheduleMarker, 'the weekly schedule snapshot marker should be recorded at its own timestamp');
+    assert.equal(scheduleMarker.provenance, 'trait_snapshot_latest');
+    for (const marker of latestMarkers) {
+        assert.ok(marker.timestampMs >= rangeStart && marker.timestampMs <= rangeEnd,
+            'every latest-snapshot marker must fall inside the active range');
+    }
+    assert.ok(chart.$comfortEcoEcoOverlay && chart.$comfortEcoEcoOverlay.source === 'latest snapshot',
+        'latest-snapshot Eco context should remain documented');
+    assert.ok(chart.$comfortEcoPreconditioning && chart.$comfortEcoPreconditioning.source === 'latest snapshot',
+        'latest-snapshot preconditioning context should remain documented');
+
+    assertNoConsoleErrors(ctx);
+});
+
+test('comfortEcoChart never labels an active hold target as the Home scheduled target', async () => {
+    const { ctx, viewer } = makeViewer();
+    const rowTimes = [0, 1, 2, 3].map((i) => T0 + i * 30 * 60 * 1000);
+    const activeOnlyMs = rowTimes[2];
+    const records = [
+        makeRecord({
+            interval_start: new Date(rowTimes[0]).toISOString(),
+            sched_heating_target: 20, sched_cooling_target: 24,
+            heating_target: 20, cooling_target: 24,
+            indoor_temp: 21, away_heating_temp: 15, away_cooling_temp: 28,
+        }),
+        makeRecord({
+            interval_start: new Date(rowTimes[1]).toISOString(),
+            sched_heating_target: 21, sched_cooling_target: 25,
+            heating_target: 21, cooling_target: 25,
+            indoor_temp: 22, away_heating_temp: 15, away_cooling_temp: 28,
+        }),
+        makeRecord({
+            interval_start: new Date(activeOnlyMs).toISOString(),
+            sched_heating_target: null, sched_cooling_target: null,
+            heating_target: 17, cooling_target: 29,
+            indoor_temp: 22, away_heating_temp: 15, away_cooling_temp: 28,
+        }),
+        makeRecord({
+            interval_start: new Date(rowTimes[3]).toISOString(),
+            sched_heating_target: 20, sched_cooling_target: 24,
+            heating_target: 20, cooling_target: 24,
+            indoor_temp: 21, away_heating_temp: 15, away_cooling_temp: 28,
+        }),
+    ];
+    await prepareViewer(viewer, records);
+    const rangeStart = rowTimes[0];
+    const rangeEnd = rowTimes[3];
+    viewer.activeDateRange = { startMs: rangeStart, endMs: rangeEnd };
+
+    const snapshotTs = rowTimes[1];
+    viewer.traitSnapshots = {
+        ecoModeState: snapEntry('ecoModeState', T0 + HOUR, {
+            ecoMode: 'ACTIVE', changeReason: 'ECO_MODE_CHANGE_REASON_OCCUPANCY',
+        }, { inferred: true }),
+    };
+    const traitContext = {
+        eco: {
+            state: 'eco', displayState: 'Eco', reason: 'structure mode',
+            actorLabel: 'Local', timestampMs: snapshotTs, available: true, stale: false, inRange: true,
+        },
+        preconditioning: {
+            state: 'active', actorLabel: 'Local',
+            timestampMs: snapshotTs, available: true, stale: false, inRange: true,
+        },
+    };
+    viewer.getFilteredChartExtras = () => ({ traitContext, presenceEvents: [], structureEvents: [] });
+
+    const toXMs = (x) => (x instanceof Date ? x.getTime() : (typeof x === 'number' ? x : Date.parse(x)));
+    const xSet = (ds) => new Set(Array.from(ds.data || []).map((point) => toXMs(point.x)));
+    const scheduledTimes = new Set([rowTimes[0], rowTimes[1], rowTimes[3]]);
+
+    viewer.createComfortEcoChart(viewer.getFilteredTimeSeriesData());
+    const chart = viewer.charts.comfortEco;
+    assert.ok(chart, 'the comfortEco chart should exist');
+    const datasets = Array.from(chart.config.data.datasets || []);
+
+    const homeHeat = datasets.find((ds) => ds.label === 'Home Scheduled Heating Target');
+    const homeCool = datasets.find((ds) => ds.label === 'Home Scheduled Cooling Target');
+    assert.ok(homeHeat, 'the Home Scheduled Heating Target dataset should exist');
+    assert.ok(homeCool, 'the Home Scheduled Cooling Target dataset should exist');
+    for (const ds of [homeHeat, homeCool]) {
+        assert.equal(ds.data.length, 3,
+            `dataset "${ds.label}" should contain only recorded scheduled-target rows`);
+        const times = xSet(ds);
+        assert.ok(!times.has(activeOnlyMs),
+            `dataset "${ds.label}" must not include the active-only hold row's timestamp`);
+        for (const ms of times) {
+            assert.ok(scheduledTimes.has(ms),
+                `dataset "${ds.label}" x=${ms} must be a timestamp with a recorded scheduled target`);
+        }
+    }
+
+    const deviation = datasets.find((ds) => ds.comfortDeviation === true);
+    assert.ok(deviation, 'the comfort-deviation dataset should exist');
+    assert.equal(deviation.data.length, 3,
+        'comfort deviation should be computed only from recorded scheduled targets');
+    assert.ok(!xSet(deviation).has(activeOnlyMs),
+        'the comfort-deviation dataset must exclude the active-only hold row');
+
+    const activeDatasets = datasets.filter((ds) => ds.activeTarget === true);
+    assert.equal(activeDatasets.length, 2, 'recorded active targets should form separate active-target datasets');
+    for (const ds of activeDatasets) {
+        assert.ok(!/Scheduled/i.test(String(ds.label || '')),
+            `active-target dataset label must not contain "Scheduled" (got "${ds.label}")`);
+        assert.ok(xSet(ds).has(activeOnlyMs),
+            `active-target dataset "${ds.label}" should carry the active-only hold row`);
+    }
+    const activeHeat = activeDatasets.find((ds) => /Heating/i.test(String(ds.label || '')));
+    const activeCool = activeDatasets.find((ds) => /Cooling/i.test(String(ds.label || '')));
+    assert.ok(activeHeat && activeCool, 'both active heating and cooling target datasets should exist');
+    const activeHeatPoint = Array.from(activeHeat.data).find((point) => toXMs(point.x) === activeOnlyMs);
+    const activeCoolPoint = Array.from(activeCool.data).find((point) => toXMs(point.x) === activeOnlyMs);
+    assert.equal(activeHeatPoint.y, 17, 'active heating target should carry the hold value');
+    assert.equal(activeCoolPoint.y, 29, 'active cooling target should carry the hold value');
+
+    const awayDatasets = datasets.filter((ds) => ds.inferredHistory === true &&
+        /Eco\/Away/.test(String(ds.label || '')));
+    assert.equal(awayDatasets.length, 2, 'Eco/Away target datasets should remain unaffected');
+    for (const ds of awayDatasets) {
+        assert.equal(ds.data.length, 4,
+            `Eco/Away dataset "${ds.label}" should still cover every row with away targets`);
+    }
+
+    assertNoConsoleErrors(ctx);
+});

@@ -18,7 +18,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createAppContext, makeFile, makeFileList } = require('./helpers/appHarness');
+const { createAppContext, makeFile, makeFileList, makeStubElement } = require('./helpers/appHarness');
 
 /**
  * Create an app context with a Chart.js stub so the post-parse chart pipeline
@@ -235,6 +235,154 @@ test('classifyTakeoutFile returns unknown for non-Takeout names and non-strings'
     assert.equal(viewer.classifyTakeoutFile(42), 'unknown');
     assert.equal(viewer.classifyTakeoutFile({ name: 'HvacRuntime.jsonl' }), 'unknown');
     assert.equal(viewer.classifyTakeoutFile(['HvacRuntime.jsonl']), 'unknown');
+});
+
+/* ------------------------------------------------------------------ */
+/* 1b) classifyTakeoutFile delegation to PresenceUtils.classifyTraitFileName */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Registry-driven routing regression: every source group must route both its
+ * prefixed real Takeout filenames (nest.trait.<domain>.<Trait>.jsonl) and its
+ * legacy simplified basenames, plus the preserved hvac/presence/unknown/
+ * messageCenter outcomes. Uses only synthetic filenames (no repository
+ * dataset paths or device ids).
+ */
+const CLASSIFY_ROUTING_CASES = [
+    // --- provenance -------------------------------------------------------
+    ['nest.trait.climatecontrol.targettemperaturesettingstrait.jsonl', 'trait:targetTemperatureSettings'],
+    ['TargetTemperatureSettingsTrait.jsonl', 'trait:targetTemperatureSettings'],
+    ['targettemperaturesettingstrait.jsonl', 'trait:targetTemperatureSettings'],
+    ['nest.trait.climatecontrol.setpointschedulesettingstrait.jsonl', 'trait:setPointScheduleSettings'],
+    ['SetPointScheduleSettingsTrait.jsonl', 'trait:setPointScheduleSettings'],
+    ['setpointschedulesettingstrait.jsonl', 'trait:setPointScheduleSettings'],
+    ['nest.trait.climatecontrol.scheduleholdsettingstrait.jsonl', 'trait:scheduleHoldSettings'],
+    ['ScheduleHoldSettingsTrait.jsonl', 'trait:scheduleHoldSettings'],
+    ['scheduleholdsettingstrait.jsonl', 'trait:scheduleHoldSettings'],
+    ['nest.trait.security.structuremodetrait.jsonl', 'trait:structureMode'],
+    ['StructureModeTrait.jsonl', 'trait:structureMode'],
+    ['structuremodetrait.jsonl', 'trait:structureMode'],
+    // --- runtime / structuremode ------------------------------------------
+    ['nest.trait.hvac.ecomodestatetrait.jsonl', 'trait:ecoModeState'],
+    ['EcoModeStateTrait.jsonl', 'trait:ecoModeState'],
+    ['ecomodestatetrait.jsonl', 'trait:ecoModeState'],
+    ['nest.trait.security.structuregeofencingtrait.jsonl', 'trait:structureGeofencing'],
+    ['StructureGeofencingTrait.jsonl', 'trait:structureGeofencing'],
+    ['structuregeofencingtrait.jsonl', 'trait:structureGeofencing'],
+    // --- thermostat state / settings ---------------------------------------
+    ['nest.trait.hvac.ecomodesettingstrait.jsonl', 'trait:ecoModeSettings'],
+    ['EcoModeSettingsTrait.jsonl', 'trait:ecoModeSettings'],
+    ['ecomodesettingstrait.jsonl', 'trait:ecoModeSettings'],
+    ['nest.trait.hvac.ecomodetrait.jsonl', 'trait:ecoMode'],
+    ['EcoModeTrait.jsonl', 'trait:ecoMode'],
+    ['ecomodetrait.jsonl', 'trait:ecoMode'],
+    ['nest.trait.hvac.fancontrolsettingstrait.jsonl', 'trait:fanControlSettings'],
+    ['FanControlSettingsTrait.jsonl', 'trait:fanControlSettings'],
+    ['fancontrolsettingstrait.jsonl', 'trait:fanControlSettings'],
+    ['nest.trait.hvac.seasonalsavingssettingstrait.jsonl', 'trait:seasonalSavingsSettings'],
+    ['SeasonalSavingsSettingsTrait.jsonl', 'trait:seasonalSavingsSettings'],
+    ['seasonalsavingssettingstrait.jsonl', 'trait:seasonalSavingsSettings'],
+    // --- device health ------------------------------------------------------
+    ['nest.trait.device.deviceinfotrait.jsonl', 'trait:deviceInfo'],
+    ['DeviceInfoTrait.jsonl', 'trait:deviceInfo'],
+    ['deviceinfotrait.jsonl', 'trait:deviceInfo'],
+    ['nest.trait.device.softwareupdatetrait.jsonl', 'trait:softwareUpdate'],
+    ['SoftwareUpdateTrait.jsonl', 'trait:softwareUpdate'],
+    ['softwareupdatetrait.jsonl', 'trait:softwareUpdate'],
+    ['nest.trait.weave.heartbeat.livenesstrait.jsonl', 'trait:liveness'],
+    ['LivenessTrait.jsonl', 'trait:liveness'],
+    ['livenesstrait.jsonl', 'trait:liveness'],
+    ['nest.trait.device.wifiinterfacetrait.jsonl', 'trait:wifiInterface'],
+    ['WifiInterfaceTrait.jsonl', 'trait:wifiInterface'],
+    ['wifiinterfacetrait.jsonl', 'trait:wifiInterface'],
+    ['nest.trait.device.radiosignalstrengthtrait.jsonl', 'trait:radioSignalStrength'],
+    ['RadioSignalStrengthTrait.jsonl', 'trait:radioSignalStrength'],
+    ['radiosignalstrengthtrait.jsonl', 'trait:radioSignalStrength'],
+    ['nest.trait.device.firmwaretrait.jsonl', 'trait:firmware'],
+    ['FirmwareTrait.jsonl', 'trait:firmware'],
+    ['firmwaretrait.jsonl', 'trait:firmware'],
+    // --- message center -----------------------------------------------------
+    ['Takeout/Nest/user/user_message_center.jsonl', 'messageCenter'],
+    ['user_message_center.jsonl', 'messageCenter'],
+    // --- preserved hvac / presence / unknown outcomes ----------------------
+    ['HvacRuntime_demo.jsonl', 'hvac'],
+    ['HvacRuntime.jsonl', 'hvac'],
+    ['nest.trait.hvac.hvacruntime.jsonl', 'hvac'],
+    ['Takeout/Nest/homeaway_history/structuremode.jsonl', 'presence'],
+    ['structuremode.jsonl', 'presence'],
+    ['NestData.jsonl', 'unknown'],
+    ['README.txt', 'unknown']
+];
+
+test('classifyTakeoutFile routes prefixed and legacy names for all source groups', () => {
+    const { createViewer } = createAppContext();
+    const viewer = createViewer();
+
+    for (const [fileName, expected] of CLASSIFY_ROUTING_CASES) {
+        assert.equal(viewer.classifyTakeoutFile(fileName), expected, fileName);
+    }
+});
+
+test('classifyTakeoutFile delegates to PresenceUtils.classifyTraitFileName', () => {
+    const { createViewer, PresenceUtils } = createAppContext();
+    const viewer = createViewer();
+
+    assert.ok(PresenceUtils && typeof PresenceUtils.classifyTraitFileName === 'function',
+        'PresenceUtils.classifyTraitFileName should be available in the harness');
+
+    // The viewer agrees with the shared classifier on every case, including
+    // names the legacy local checks never handled (e.g. DeviceInfoTrait).
+    // Exception: demo-style runtime exports (HvacRuntime_demo.jsonl) are an
+    // app-level hvac extension the shared suffix classifier does not cover.
+    for (const [fileName] of CLASSIFY_ROUTING_CASES) {
+        const classification = host(PresenceUtils.classifyTraitFileName(fileName));
+        if (classification.role === 'unknown') continue;
+        const expected = classification.role === 'trait'
+            ? 'trait:' + classification.traitKey
+            : classification.role;
+        assert.equal(viewer.classifyTakeoutFile(fileName), expected, fileName);
+    }
+
+    // Non-string / empty inputs stay 'unknown' (total function).
+    assert.equal(viewer.classifyTakeoutFile(''), 'unknown');
+    assert.equal(viewer.classifyTakeoutFile(null), 'unknown');
+    assert.equal(viewer.classifyTakeoutFile(undefined), 'unknown');
+    assert.equal(viewer.classifyTakeoutFile(42), 'unknown');
+});
+
+test('classifyTakeoutFile falls back to local checks when PresenceUtils is absent', () => {
+    const { context, createViewer } = createAppContext();
+    // Simulate a failed helper-module load: no globalThis.PresenceUtils.
+    context.PresenceUtils = undefined;
+    const viewer = createViewer();
+
+    // Core legacy outcomes still route correctly without the helper.
+    assert.equal(viewer.classifyTakeoutFile('HvacRuntime.jsonl'), 'hvac');
+    assert.equal(
+        viewer.classifyTakeoutFile('Takeout/Nest/homeaway_history/structuremode.jsonl'),
+        'presence'
+    );
+    assert.equal(viewer.classifyTakeoutFile('TargetTemperatureSettingsTrait.jsonl'), 'trait:targetTemperatureSettings');
+    assert.equal(viewer.classifyTakeoutFile('SetPointScheduleSettingsTrait.jsonl'), 'trait:setPointScheduleSettings');
+    assert.equal(viewer.classifyTakeoutFile('StructureModeTrait.jsonl'), 'trait:structureMode');
+    assert.equal(viewer.classifyTakeoutFile('EcoModeStateTrait.jsonl'), 'trait:ecoModeState');
+    assert.equal(viewer.classifyTakeoutFile('NestData.jsonl'), 'unknown');
+    assert.equal(viewer.classifyTakeoutFile(''), 'unknown');
+    // No throw for registry-only names either; they fall through to 'unknown'.
+    assert.equal(viewer.classifyTakeoutFile('DeviceInfoTrait.jsonl'), 'unknown');
+});
+
+test('classifyTakeoutFile keeps StructureModeTrait distinct from presence and structureModeSettings', () => {
+    const { createViewer } = createAppContext();
+    const viewer = createViewer();
+
+    assert.equal(viewer.classifyTakeoutFile('StructureModeTrait.jsonl'), 'trait:structureMode');
+    assert.equal(
+        viewer.classifyTakeoutFile('Takeout/Nest/homeaway_history/structuremode.jsonl'),
+        'presence'
+    );
+    assert.equal(viewer.classifyTakeoutFile('StructureModeSettingsTrait.jsonl'), 'trait:structureModeSettings');
+    assert.equal(viewer.classifyTakeoutFile('structuremodesettingstrait.jsonl'), 'trait:structureModeSettings');
 });
 
 /* ------------------------------------------------------------------ */
@@ -942,4 +1090,846 @@ test('HVAC-only upload via worker parseComplete message applies empty presence s
     assert.deepEqual(host(viewer.currentTraits), {});
     assert.equal(viewer.parseStats.missingFieldsLines, 0);
     assert.equal(logs.filter(entry => entry.level === 'error').length, 0);
+});
+/* ------------------------------------------------------------------ */
+/* 9) Prefixed Takeout filenames route across all source groups       */
+/* ------------------------------------------------------------------ */
+
+test('prefixed Takeout filenames route for every source group in one folder upload', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // One folder upload mixing every recognized source group, all with
+    // Takeout-style prefixes. HvacRuntime_demo.jsonl must still be
+    // classified and parsed as HVAC runtime.
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime_demo.jsonl', [
+            hvacLine('2026-03-01T08:00:00', { indoor_temp: 21.5 }),
+            hvacLine('2026-03-01T09:00:00', { indoor_temp: 21.8 })
+        ].join('\n'), { webkitRelativePath: 'Takeout/Takeout/Nest/HvacRuntime_demo.jsonl' }),
+        makeFile('structuremode.jsonl', [
+            presenceLine('2026-03-01T10:00:00', 'home'),
+            presenceLine('2026-03-01T14:00:00', 'away')
+        ].join('\n'), { webkitRelativePath: 'Takeout/Takeout/Nest/homeaway_history/structuremode.jsonl' }),
+        makeFile('TargetTemperatureSettingsTrait.jsonl', traitFileContent(TRAIT_PAYLOADS.targetTemperatureSettings),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/TargetTemperatureSettingsTrait.jsonl' }),
+        makeFile('EcoModeStateTrait.jsonl', traitFileContent(TRAIT_PAYLOADS.ecoModeState),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' }),
+        makeFile('user_message_center.jsonl', [
+            JSON.stringify({ timestamp: '2026-03-01T11:00:00', key: 'filter_check', priority: 'high', params: { title: 'Check filter' } })
+        ].join('\n'), { webkitRelativePath: 'Takeout/Takeout/Nest/user/user_message_center.jsonl' })
+    ]), 'folder');
+    await waitForIdle(viewer);
+
+    // HVAC runtime: both demo-file records parsed.
+    assert.equal(viewer.data.length, 2, 'HvacRuntime_demo.jsonl records should be parsed as runtime data');
+    assert.deepEqual(
+        host(viewer.data.map(record => record.interval_start).sort()),
+        ['2026-03-01T08:00:00', '2026-03-01T09:00:00']
+    );
+
+    // Presence: structuremode events applied.
+    assert.equal(viewer.presenceEvents.length, 2);
+    assert.equal(viewer.presenceEvents[0].structureMode, 'home');
+    assert.equal(viewer.presenceEvents[1].structureMode, 'away');
+
+    // Traits: snapshot buckets + flat traits applied.
+    assert.ok(viewer.traitSnapshots.targetTemperatureSettings, 'trait bucket should exist');
+    assert.ok(viewer.traitSnapshots.ecoModeState, 'trait bucket should exist');
+    assert.deepEqual(
+        host(viewer.currentTraits.targetTemperatureSettings),
+        TRAIT_PAYLOADS.targetTemperatureSettings
+    );
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), TRAIT_PAYLOADS.ecoModeState);
+
+    // Message center: user messages applied.
+    assert.ok(Array.isArray(viewer.userMessages), 'userMessages should be an array');
+    assert.equal(viewer.userMessages.length, 1);
+    assert.equal(viewer.userMessages[0].key, 'filter_check');
+
+    assert.equal(viewer.isProcessing, false);
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'mixed Takeout folder upload should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 10) Trait snapshot metadata retention (sourcePath/logTime/entity/actor) */
+/* ------------------------------------------------------------------ */
+
+test('trait snapshots retain sourcePath, logTime, entityResourceId, and actor metadata', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('EcoModeStateTrait.jsonl', [
+            JSON.stringify({
+                log_time: '2026-03-01T12:00:00',
+                entity_resource_id: 'DEVICE_A',
+                payload: {
+                    eco: { mode: 'manual-eco', away_mode: 'eco' },
+                    actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+                    timeOfAction: '2026-03-01T12:00:00'
+                }
+            })
+        ].join('\n'), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' })
+    ]), 'file');
+    await settle();
+
+    const bucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(bucket, 'ecoModeState trait bucket should exist');
+    assert.equal(bucket.entries.length, 1);
+
+    const entry = bucket.entries[0];
+    assert.equal(entry.sourcePath, 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl');
+    assert.equal(entry.logTime, '2026-03-01T12:00:00');
+    assert.equal(entry.entityResourceId, 'DEVICE_A');
+    assert.equal(entry.available, true);
+    assert.equal(entry.stale, false);
+
+    // Actor raw enum + display label.
+    assert.equal(entry.actor.method, 'HVAC_ACTOR_METHOD_LOCAL');
+    assert.equal(entry.actorRawMethod, 'HVAC_ACTOR_METHOD_LOCAL');
+    assert.equal(entry.actorMethodLabel, 'Local');
+
+    // Bucket-level actor metadata mirrors the latest entry.
+    assert.equal(bucket.actorMethodLabel, 'Local');
+    assert.equal(bucket.actorRawMethod, 'HVAC_ACTOR_METHOD_LOCAL');
+    assert.deepEqual(host(bucket.sourcePaths), ['Takeout/Takeout/Nest/EcoModeStateTrait.jsonl']);
+    assert.deepEqual(host(bucket.entityResourceIds), ['DEVICE_A']);
+
+    // Flat traits still populated from the fresh snapshot.
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), {
+        eco: { mode: 'manual-eco', away_mode: 'eco' },
+        actorMethod: 'HVAC_ACTOR_METHOD_LOCAL',
+        timeOfAction: '2026-03-01T12:00:00'
+    });
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'trait metadata upload should produce no console errors');
+});
+
+test('actor labels map raw enums to Local/Mobile app/Schedule learning/System-Utility/Unknown', async () => {
+    const { createViewer } = createContext();
+    const viewer = createViewer();
+
+    // Note: two files share the ecoModeState traitKey but differ in
+    // entityResourceId/logTime so both entries are retained.
+    const files = [
+        makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T12:00:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { eco: { mode: 'manual-eco' }, actorMethod: 'HVAC_ACTOR_METHOD_LOCAL' }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' }),
+        makeFile('TargetTemperatureSettingsTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T12:01:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { heat: [{ setpoint_celsius: 20 }], actorMethod: 'HVAC_ACTOR_METHOD_MOBILE_APP' }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/TargetTemperatureSettingsTrait.jsonl' }),
+        makeFile('SetPointScheduleSettingsTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T12:02:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { schedule: [{ setpoint_celsius: 20.5 }], actorMethod: 'HVAC_ACTOR_METHOD_SCHEDULE_LEARNING' }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/SetPointScheduleSettingsTrait.jsonl' }),
+        makeFile('StructureModeTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T12:03:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { home: 'home', actorMethod: 'HVAC_ACTOR_METHOD_SYSTEM_UTILITY' }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/StructureModeTrait.jsonl' }),
+        makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T12:04:00',
+            entity_resource_id: 'DEVICE_B',
+            payload: { eco: { mode: 'auto-eco' }, actorMethod: 'HVAC_ACTOR_METHOD_MYSTERY' }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' })
+    ];
+
+    await viewer.handleUploadFiles(makeFileList(files), 'file');
+    await settle();
+
+    const expectedLabels = {
+        ecoModeState: ['Local', 'Unknown'],
+        targetTemperatureSettings: ['Mobile app'],
+        setPointScheduleSettings: ['Schedule learning'],
+        structureMode: ['System/Utility']
+    };
+
+    for (const [traitKey, labels] of Object.entries(expectedLabels)) {
+        const bucket = viewer.traitSnapshots[traitKey];
+        assert.ok(bucket, `${traitKey} bucket should exist`);
+        const actualLabels = host(bucket.entries.map(entry => entry.actorMethodLabel)).sort();
+        assert.deepEqual(actualLabels, [...labels].sort(), `${traitKey} actor labels mismatch`);
+    }
+
+    // The ecoModeState bucket has two entries (DEVICE_A + DEVICE_B).
+    assert.equal(viewer.traitSnapshots.ecoModeState.entries.length, 2);
+});
+
+/* ------------------------------------------------------------------ */
+/* 11) Multi-entity trait snapshots (same traitKey, different entities) */
+/* ------------------------------------------------------------------ */
+
+test('two trait files for the same traitKey with different entity ids and log times retain both entries', async () => {
+    const { createViewer } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T10:00:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { eco: { mode: 'manual-eco', away_mode: 'eco' } }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' }),
+        makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-02T10:00:00',
+            entity_resource_id: 'DEVICE_B',
+            payload: { eco: { mode: 'auto-eco', away_mode: 'auto' } }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' })
+    ]), 'file');
+    await settle();
+
+    const bucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(bucket, 'ecoModeState bucket should exist');
+    assert.equal(bucket.entries.length, 2, 'both entity snapshots should be retained');
+
+    // Both entity ids exposed on the bucket.
+    assert.deepEqual(host(bucket.entityResourceIds).sort(), ['DEVICE_A', 'DEVICE_B']);
+
+    // Latest = newest log_time (DEVICE_B, 2026-03-02).
+    assert.ok(bucket.latest, 'latest snapshot should be selected');
+    assert.equal(bucket.latest.entityResourceId, 'DEVICE_B');
+    assert.equal(bucket.latest.logTime, '2026-03-02T10:00:00');
+
+    // Flat traits reflect the latest snapshot.
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), { eco: { mode: 'auto-eco', away_mode: 'auto' } });
+});
+
+/* ------------------------------------------------------------------ */
+/* 12) Empty payload + stale placeholder snapshots                     */
+/* ------------------------------------------------------------------ */
+
+test('empty {} payload and stale 2022 placeholder are flagged unavailable and absent from currentTraits', async () => {
+    const { createViewer } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList([
+        // Empty {} payload -> available:false, stale:true.
+        makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+            log_time: '2026-03-01T12:00:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: {}
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' }),
+        // Stale 2022 placeholder -> available:false, stale:true.
+        makeFile('TargetTemperatureSettingsTrait.jsonl', JSON.stringify({
+            log_time: '2022-06-15T08:30:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { heat: [{ setpoint_celsius: 20 }] }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/TargetTemperatureSettingsTrait.jsonl' }),
+        // Fresh trait -> available, populates currentTraits.
+        makeFile('SetPointScheduleSettingsTrait.jsonl', traitFileContent(TRAIT_PAYLOADS.setPointScheduleSettings),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/SetPointScheduleSettingsTrait.jsonl' })
+    ]), 'file');
+    await settle();
+
+    // Empty payload bucket.
+    const emptyBucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(emptyBucket, 'empty-payload bucket should still be collected');
+    assert.equal(emptyBucket.entries.length, 1);
+    assert.equal(emptyBucket.entries[0].available, false);
+    assert.equal(emptyBucket.entries[0].stale, true);
+    assert.equal(emptyBucket.available, false);
+    assert.equal(emptyBucket.stale, true);
+
+    // Stale placeholder bucket.
+    const staleBucket = viewer.traitSnapshots.targetTemperatureSettings;
+    assert.ok(staleBucket, 'stale placeholder bucket should still be collected');
+    assert.equal(staleBucket.entries.length, 1);
+    assert.equal(staleBucket.entries[0].available, false);
+    assert.equal(staleBucket.entries[0].stale, true);
+    assert.equal(staleBucket.available, false);
+    assert.equal(staleBucket.stale, true);
+
+    // Neither empty nor stale trait appears in flat currentTraits.
+    assert.equal(viewer.currentTraits.ecoModeState, undefined, 'empty payload must not populate currentTraits');
+    assert.equal(viewer.currentTraits.targetTemperatureSettings, undefined, 'stale placeholder must not populate currentTraits');
+
+    // Fresh trait still populates flat keys.
+    assert.deepEqual(
+        host(viewer.currentTraits.setPointScheduleSettings),
+        TRAIT_PAYLOADS.setPointScheduleSettings
+    );
+});
+
+/* ------------------------------------------------------------------ */
+/* 12b) Historical real-format trait stays available (no Date.now()    */
+/*      staleness); 2022-era placeholder cutoff still enforced         */
+/* ------------------------------------------------------------------ */
+
+test('older (historical) real-format trait snapshot stays available and populates currentTraits', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // Synthesize a log_time clearly in the past relative to the current wall
+    // clock (~2 years old) so the fixture does not rot as the clock advances.
+    const oldYear = new Date().getUTCFullYear() - 2;
+    const oldLogTime = oldYear + '-06-15T08:30:00';
+    const oldEcoPayload = { eco: { mode: 'manual-eco', away_mode: 'eco' } };
+
+    await viewer.handleUploadFiles(makeFileList([
+        // Historical real-format trait: log_time ~2 years before now.
+        makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+            log_time: oldLogTime,
+            entity_resource_id: 'DEVICE_A',
+            payload: oldEcoPayload
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl' }),
+        // Genuine 2022-era placeholder: must remain flagged stale/unavailable.
+        makeFile('TargetTemperatureSettingsTrait.jsonl', JSON.stringify({
+            log_time: '2022-06-15T08:30:00',
+            entity_resource_id: 'DEVICE_A',
+            payload: { heat: [{ setpoint_celsius: 20 }] }
+        }), { webkitRelativePath: 'Takeout/Takeout/Nest/TargetTemperatureSettingsTrait.jsonl' })
+    ]), 'file');
+    await settle();
+
+    // Historical trait: staleness must NOT be derived from Date.now().
+    const bucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(bucket, 'ecoModeState bucket should exist');
+    assert.equal(bucket.entries.length, 1);
+    assert.equal(bucket.entries[0].available, true, 'historical trait entry should be available');
+    assert.equal(bucket.entries[0].stale, false, 'historical trait entry must not be stale');
+    assert.equal(bucket.available, true, 'historical trait bucket should be available');
+    assert.equal(bucket.stale, false, 'historical trait bucket must not be stale');
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), oldEcoPayload,
+        'historical trait payload should populate currentTraits');
+
+    // Canonical 2022-era placeholder cutoff is preserved.
+    const staleBucket = viewer.traitSnapshots.targetTemperatureSettings;
+    assert.ok(staleBucket, '2022 placeholder bucket should still be collected');
+    assert.equal(staleBucket.entries.length, 1);
+    assert.equal(staleBucket.entries[0].available, false);
+    assert.equal(staleBucket.entries[0].stale, true);
+    assert.equal(staleBucket.available, false);
+    assert.equal(staleBucket.stale, true);
+    assert.equal(viewer.currentTraits.targetTemperatureSettings, undefined,
+        '2022 placeholder must not populate currentTraits');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'historical trait upload should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 13) Message-center file populates userMessages                      */
+/* ------------------------------------------------------------------ */
+
+test('user/user_message_center.jsonl content populates viewer.userMessages', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('user_message_center.jsonl', [
+            JSON.stringify({ timestamp: '2026-03-01T09:00:00', key: 'filter_check', priority: 'high', params: { title: 'Check filter' } }),
+            JSON.stringify({ timestamp: '2026-03-01T10:00:00', key: 'eco_summary', priority: 'low', params: { title: 'Eco summary' } })
+        ].join('\n'), { webkitRelativePath: 'Takeout/Takeout/Nest/user/user_message_center.jsonl' })
+    ]), 'file');
+    await settle();
+
+    assert.ok(Array.isArray(viewer.userMessages), 'userMessages should be an array');
+    assert.equal(viewer.userMessages.length, 2);
+    assert.equal(viewer.userMessages[0].key, 'filter_check');
+    assert.equal(viewer.userMessages[1].key, 'eco_summary');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'message-center upload should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 14) Single-file runtime upload leaves trait state empty             */
+/* ------------------------------------------------------------------ */
+
+test('single-file runtime upload loads records with empty traitSnapshots and no currentTraits', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('HvacRuntime.jsonl', [
+            hvacLine('2026-03-01T08:00:00'),
+            hvacLine('2026-03-01T09:00:00')
+        ].join('\n'))
+    ]), 'file');
+    await waitForIdle(viewer);
+
+    assert.equal(viewer.data.length, 2, 'runtime records should be loaded');
+    assert.deepEqual(host(viewer.traitSnapshots), {}, 'traitSnapshots should be empty');
+    assert.deepEqual(host(viewer.currentTraits), {}, 'currentTraits should be empty');
+    assert.deepEqual(host(viewer.presenceEvents), [], 'presenceEvents should be empty');
+    assert.deepEqual(host(viewer.userMessages), [], 'userMessages should be empty');
+    assert.equal(viewer.parseStats.missingFieldsLines, 0);
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'runtime-only upload should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 15) Directory-handle (File System Access API) uploads carry         */
+/*      relative paths through classification and trait sourcePath     */
+/* ------------------------------------------------------------------ */
+
+/** Stub File System Access API file handle. */
+function stubFileHandle(name, file) {
+    return {
+        kind: 'file',
+        name,
+        async getFile() { return file; }
+    };
+}
+
+/** Stub File System Access API directory handle backed by a child list. */
+function stubDirHandle(name, children) {
+    return {
+        kind: 'directory',
+        name,
+        async *values() {
+            for (const child of children) {
+                yield child;
+            }
+        }
+    };
+}
+
+test('directory-handle upload keeps relative paths for same-named nested trait files and routes the demo runtime file', async () => {
+    const { createViewer, logs, sandbox } = createContext();
+
+    // Two same-named trait files in different nested folders, plus a
+    // top-level demo runtime file.
+    const ecoFileA = makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+        log_time: '2026-03-01T12:00:00',
+        entity_resource_id: 'DEVICE_A',
+        payload: { eco: { mode: 'manual-eco', away_mode: 'eco' } }
+    }));
+    const ecoFileB = makeFile('EcoModeStateTrait.jsonl', JSON.stringify({
+        log_time: '2026-03-02T12:00:00',
+        entity_resource_id: 'DEVICE_B',
+        payload: { eco: { mode: 'auto-eco', away_mode: 'auto' } }
+    }));
+    const runtimeFile = makeFile('HvacRuntime_demo.jsonl', [
+        hvacLine('2026-03-01T08:00:00'),
+        hvacLine('2026-03-01T09:00:00')
+    ].join('\n'));
+
+    const rootHandle = stubDirHandle('Takeout', [
+        stubFileHandle('HvacRuntime_demo.jsonl', runtimeFile),
+        stubDirHandle('nest', [
+            stubDirHandle('trait', [
+                stubDirHandle('hvac', [
+                    stubFileHandle('EcoModeStateTrait.jsonl', ecoFileA)
+                ])
+            ])
+        ]),
+        stubDirHandle('leftover', [
+            stubDirHandle('other', [
+                stubFileHandle('EcoModeStateTrait.jsonl', ecoFileB)
+            ])
+        ])
+    ]);
+
+    // Drive the real showDirectoryPicker branch: stub the picker and invoke
+    // the folder-label click handler registered by initializeEventListeners.
+    // The harness document.querySelector returns a fresh stub per call, so
+    // cache the folder-label stub BEFORE the viewer constructor registers
+    // its click handler on it.
+    sandbox.showDirectoryPicker = async () => rootHandle;
+    const folderLabel = makeStubElement('label');
+    const origQuerySelector = sandbox.document.querySelector;
+    sandbox.document.querySelector = (selector) => (
+        selector === 'label[for="folderInput"]' ? folderLabel : origQuerySelector.call(sandbox.document, selector)
+    );
+
+    const viewer = createViewer();
+    folderLabel.dispatchEvent({ type: 'click', preventDefault() {} });
+
+    await waitForIdle(viewer);
+    await settle();
+
+    // HVAC records parsed from the demo runtime file.
+    assert.equal(viewer.data.length, 2, 'demo runtime records should be parsed');
+
+    // Both same-named nested trait files ingested with distinct sourcePaths.
+    const bucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(bucket, 'ecoModeState trait bucket should exist');
+    assert.equal(bucket.entries.length, 2, 'both nested trait files should be retained');
+    const sourcePaths = host(bucket.sourcePaths);
+    assert.ok(sourcePaths.includes('Takeout/nest/trait/hvac/EcoModeStateTrait.jsonl'),
+        `nested sourcePath missing: ${JSON.stringify(sourcePaths)}`);
+    assert.ok(sourcePaths.includes('Takeout/leftover/other/EcoModeStateTrait.jsonl'),
+        `nested sourcePath missing: ${JSON.stringify(sourcePaths)}`);
+    assert.equal(new Set(sourcePaths).size, 2, 'sourcePaths must be distinct, not collapsed to one basename');
+
+    // No bare-basename collapse anywhere in the bucket.
+    for (const entry of bucket.entries) {
+        assert.notEqual(entry.sourcePath, 'EcoModeStateTrait.jsonl',
+            'sourcePath must not collapse to the bare basename');
+    }
+
+    // Latest snapshot reflects the newest log_time (DEVICE_B).
+    assert.ok(bucket.latest, 'latest snapshot should be selected');
+    assert.equal(bucket.latest.entityResourceId, 'DEVICE_B');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'directory-handle upload should produce no console errors');
+});
+
+test('readDirectoryHandleFiles attaches full relative paths including the root folder name', async () => {
+    const { createViewer } = createContext();
+    const viewer = createViewer();
+
+    const fileA = makeFile('EcoModeStateTrait.jsonl', '{}');
+    const fileB = makeFile('HvacRuntime_demo.jsonl', '{}');
+    const rootHandle = stubDirHandle('Takeout', [
+        stubFileHandle('HvacRuntime_demo.jsonl', fileB),
+        stubDirHandle('nest', [
+            stubDirHandle('trait', [
+                stubFileHandle('EcoModeStateTrait.jsonl', fileA)
+            ])
+        ])
+    ]);
+
+    const files = await viewer.readDirectoryHandleFiles(rootHandle);
+    assert.equal(files.length, 2);
+    const labels = host(files.map(file => viewer.getUploadFileLabel(file)).sort());
+    assert.deepEqual(labels, [
+        'Takeout/HvacRuntime_demo.jsonl',
+        'Takeout/nest/trait/EcoModeStateTrait.jsonl'
+    ]);
+
+    // Hidden-input webkitRelativePath still wins when present.
+    const webkitFile = makeFile('EcoModeStateTrait.jsonl', '{}', {
+        webkitRelativePath: 'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl'
+    });
+    assert.equal(
+        viewer.getUploadFileLabel(webkitFile),
+        'Takeout/Takeout/Nest/EcoModeStateTrait.jsonl'
+    );
+
+    // Plain single-file behavior unchanged.
+    assert.equal(viewer.getUploadFileLabel(makeFile('HvacRuntime.jsonl', '{}')), 'HvacRuntime.jsonl');
+});
+
+/* ------------------------------------------------------------------ */
+/* 16) Single prefixed trait file with multiple wrapped entity rows    */
+/* ------------------------------------------------------------------ */
+
+test('single prefixed trait file with two wrapped entity rows retains both entries, envelopes, and latest', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    // One prefixed trait file whose single JSONL text carries two wrapped
+    // rows for two distinct synthetic entities. The older ENTITY_A row also
+    // carries an extra envelope field (device_resource_id) that must survive
+    // verbatim on the parsed entry.
+    const olderRow = JSON.stringify({
+        log_time: '2026-03-01T10:00:00',
+        entity_resource_id: 'ENTITY_A',
+        device_resource_id: 'DEVICE_A',
+        payload: { eco: { mode: 'manual-eco', away_mode: 'eco' } }
+    });
+    const newerRow = JSON.stringify({
+        log_time: '2026-03-05T10:00:00',
+        entity_resource_id: 'ENTITY_B',
+        payload: { eco: { mode: 'auto-eco', away_mode: 'auto' } }
+    });
+
+    await viewer.handleUploadFiles(makeFileList([
+        makeFile('nest.trait.hvac.EcoModeStateTrait.jsonl', [olderRow, newerRow].join('\n'),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/nest.trait.hvac.EcoModeStateTrait.jsonl' })
+    ]), 'file');
+    await settle();
+
+    const bucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(bucket, 'ecoModeState trait bucket should exist');
+    assert.equal(bucket.entries.length, 2, 'both wrapped entity rows should be retained');
+
+    // Both entity ids exposed on the bucket.
+    const entityIds = host(bucket.entityResourceIds);
+    assert.ok(entityIds.includes('ENTITY_A'), `ENTITY_A missing from ${JSON.stringify(entityIds)}`);
+    assert.ok(entityIds.includes('ENTITY_B'), `ENTITY_B missing from ${JSON.stringify(entityIds)}`);
+
+    // Extra envelope fields survive verbatim on the matching entry.
+    const entryA = bucket.entries.find(entry => entry.entityResourceId === 'ENTITY_A');
+    assert.ok(entryA, 'ENTITY_A entry should be present');
+    assert.equal(entryA.envelope.device_resource_id, 'DEVICE_A',
+        'extra envelope field should be preserved on the parsed entry');
+
+    // Latest = the newer row (ENTITY_B, 2026-03-05).
+    assert.ok(bucket.latest, 'latest snapshot should be selected');
+    assert.equal(bucket.latest.entityResourceId, 'ENTITY_B', 'newer row should win as latest');
+    assert.equal(bucket.latest.logTime, '2026-03-05T10:00:00');
+
+    // Flat traits reflect the newer payload.
+    assert.deepEqual(host(viewer.currentTraits.ecoModeState), { eco: { mode: 'auto-eco', away_mode: 'auto' } });
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'multi-row prefixed trait upload should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 17) Informational panels after a full Takeout upload                */
+/* ------------------------------------------------------------------ */
+
+test('full Takeout upload populates informational panels without console errors', async () => {
+    const { createViewer, logs } = createContext();
+    const viewer = createViewer();
+
+    await viewer.handleUploadFiles(makeFileList(fullTakeoutFolderFiles()), 'folder');
+    await waitForIdle(viewer);
+
+    // All four informational panels are populated plain objects that survive
+    // JSON round-tripping (serializable, DOM-free).
+    const panelKeys = ['deviceHealthPanel', 'maintenancePanel', 'rcsPanel', 'utilityProgramPanel'];
+    for (const key of panelKeys) {
+        const panel = viewer[key];
+        assert.ok(panel && typeof panel === 'object', `${key} should be populated`);
+        assert.equal(Array.isArray(panel), false, `${key} should be a plain object, not an array`);
+        const roundTripped = host(panel);
+        assert.equal(typeof roundTripped, 'object');
+        assert.equal(JSON.stringify(roundTripped), JSON.stringify(panel),
+            `${key} should survive JSON round-tripping unchanged`);
+        assert.ok(Object.keys(roundTripped).length > 0, `${key} should expose at least one field`);
+    }
+
+    // The upload path (derived extras delivery) refreshes the panels itself,
+    // so no explicit refreshInformationalPanels() call is needed here.
+
+    // Device-health coverage wording: missing data coverage, not a proven outage.
+    const coverageText = typeof viewer.deviceHealthPanel.coverageNotice === 'string'
+        ? viewer.deviceHealthPanel.coverageNotice
+        : viewer.deviceHealthPanel.coverageNote;
+    assert.equal(typeof coverageText, 'string', 'device health panel should expose coverage wording');
+    assert.ok(coverageText.length > 0, 'coverage wording should be non-empty');
+    assert.match(coverageText, /coverage/i, 'coverage wording should mention coverage');
+    assert.match(coverageText, /not\b[^.]*outage/i,
+        'coverage wording should explicitly negate a proven outage');
+
+    // Maintenance panel limit note is a non-empty string.
+    assert.equal(typeof viewer.maintenancePanel.messageCenterLimitNote, 'string');
+    assert.ok(viewer.maintenancePanel.messageCenterLimitNote.trim().length > 0,
+        'maintenancePanel.messageCenterLimitNote should be non-empty');
+
+    // Trait-snapshot-only dataset: no sensor history, both charts unrendered.
+    assert.equal(viewer.rcsPanel.snapshotOnly, true, 'rcsPanel should be snapshot-only');
+    assert.equal(viewer.rcsPanel.hasSensorHistory, false, 'rcsPanel should report no sensor history');
+    assert.equal(viewer.rcsChartPayload.rendered, false,
+        'rcs chart payload should not render without sensor history');
+    assert.equal(viewer.utilityProgramChartPayload.rendered, false,
+        'utility program chart payload should not render without utility events');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'full Takeout upload should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 18) Backward-compatible restores and DOM-free panel models          */
+/* ------------------------------------------------------------------ */
+
+const PANEL_MODEL_KEYS = ['deviceHealthPanel', 'maintenancePanel', 'rcsPanel', 'utilityProgramPanel'];
+
+function assertPanelModelsSerializable(viewer, contextLabel) {
+    for (const key of PANEL_MODEL_KEYS) {
+        const panel = viewer[key];
+        assert.ok(panel && typeof panel === 'object', `${contextLabel}: ${key} should be populated`);
+        assert.equal(Array.isArray(panel), false, `${contextLabel}: ${key} should be a plain object`);
+        const roundTripped = host(panel);
+        assert.equal(typeof roundTripped, 'object', `${contextLabel}: ${key} should be JSON-serializable`);
+        assert.equal(JSON.stringify(roundTripped), JSON.stringify(panel),
+            `${contextLabel}: ${key} should survive JSON round-tripping unchanged`);
+        assert.ok(Object.keys(roundTripped).length > 0,
+            `${contextLabel}: ${key} should expose at least one field`);
+    }
+}
+
+test('legacy v2 payload with flat currentTraits keys restores and renders panels without errors', async () => {
+    const ctx = createContext();
+    const storageKey = 'nestViewer.uploadedData.v1';
+    const flatTraits = {
+        ecoModeState: { eco: { mode: 'manual-eco' } },
+        targetTemperatureSettings: {
+            heat: [{ time_zone: 'America/Los_Angeles', days_of_week: [1, 2, 3, 4, 5], setpoint_celsius: 20 }]
+        }
+    };
+
+    // Legacy v2 envelope: flat currentTraits keys only, no traitSnapshots
+    // extension (and therefore no userMessages/traitSnapshotVersion either).
+    ctx.localStorage.setItem(storageKey, JSON.stringify({
+        version: 2,
+        savedAt: '2025-01-01T00:00:00.000Z',
+        recordCount: 0,
+        encoding: 'json',
+        data: [],
+        presenceEvents: [],
+        currentTraits: flatTraits
+    }));
+
+    const { createViewer, logs } = ctx;
+    const viewer = createViewer();
+    await waitForRestoreIdle(viewer);
+
+    // Restore completed with the flat trait keys intact.
+    const restoredTraits = host(viewer.currentTraits);
+    assert.deepEqual(restoredTraits.ecoModeState, flatTraits.ecoModeState,
+        'flat ecoModeState should remain readable after restore');
+    assert.deepEqual(restoredTraits.targetTemperatureSettings, flatTraits.targetTemperatureSettings,
+        'flat targetTemperatureSettings should remain readable after restore');
+    assert.deepEqual(restoredTraits, flatTraits,
+        'restored currentTraits should contain exactly the seeded flat keys');
+
+    // Never leak extension keys into currentTraits.
+    for (const extensionKey of ['traitSnapshots', 'userMessages', 'traitSnapshotVersion']) {
+        assert.ok(!(extensionKey in viewer.currentTraits),
+            `extension key ${extensionKey} must not leak into currentTraits`);
+    }
+
+    // Metadata-only restore does not run the chart pipeline, so refresh the
+    // informational panels explicitly and verify DOM-free model output.
+    const panels = viewer.refreshInformationalPanels();
+    assert.ok(panels && typeof panels === 'object', 'refreshInformationalPanels should return an object');
+    for (const panelKey of ['deviceHealth', 'maintenance', 'rcs', 'utilityProgram']) {
+        assert.ok(panelKey in panels, `refreshInformationalPanels should expose ${panelKey}`);
+        const panel = panels[panelKey];
+        assert.ok(panel && typeof panel === 'object', `${panelKey} panel model should be populated`);
+        assert.equal(Array.isArray(panel), false, `${panelKey} panel model should be a plain object`);
+    }
+    assertPanelModelsSerializable(viewer, 'legacy v2 flat restore');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'legacy v2 flat restore should produce no console errors');
+});
+
+test('v1 payload migrates with deterministic empty-history panels', async () => {
+    const ctx = createContext();
+    const storageKey = 'nestViewer.uploadedData.v1';
+    const text = [
+        hvacLine('2025-08-01T08:00:00'),
+        hvacLine('2025-08-01T09:00:00', { indoor_temp: 22.1 })
+    ].join('\n');
+
+    ctx.localStorage.setItem(storageKey, JSON.stringify({ version: 1, text }));
+
+    const { createViewer, logs } = ctx;
+    const viewer = createViewer();
+    await waitForRestoreIdle(viewer);
+
+    // v1 migration yields records with empty trait snapshot/currentTrait state.
+    assert.equal(viewer.data.length, 2, 'v1 migration should yield two valid HVAC records');
+    assert.deepEqual(host(viewer.traitSnapshots), {}, 'traitSnapshots should be {} after v1 migration');
+    assert.deepEqual(host(viewer.currentTraits), {}, 'currentTraits should be {} after v1 migration');
+    assert.equal(viewer.isProcessing, false);
+
+    // refreshInformationalPanels must never throw and must return all four
+    // panel keys; with no recorded history the panels report deterministic
+    // empty-history placeholders and charts stay unrendered.
+    let panels;
+    assert.doesNotThrow(() => {
+        panels = viewer.refreshInformationalPanels();
+    }, 'refreshInformationalPanels should not throw after a v1 restore');
+    assert.ok(panels && typeof panels === 'object', 'refreshInformationalPanels should return an object');
+    for (const panelKey of ['deviceHealth', 'maintenance', 'rcs', 'utilityProgram']) {
+        assert.ok(panelKey in panels, `refreshInformationalPanels should expose ${panelKey}`);
+        const panel = panels[panelKey];
+        assert.ok(panel && typeof panel === 'object', `${panelKey} panel model should be populated`);
+        assert.equal(Array.isArray(panel), false, `${panelKey} panel model should be a plain object`);
+    }
+
+    assert.equal(viewer.rcsPanel.hasSensorHistory, false,
+        'v1 migration has no sensor history');
+
+    if (viewer.rcsChartPayload && typeof viewer.rcsChartPayload === 'object') {
+        assert.equal(viewer.rcsChartPayload.rendered, false,
+            'rcs chart payload should report rendered === false without sensor history');
+    }
+    if (viewer.utilityProgramChartPayload && typeof viewer.utilityProgramChartPayload === 'object') {
+        assert.equal(viewer.utilityProgramChartPayload.rendered, false,
+            'utility program chart payload should report rendered === false without utility events');
+    }
+
+    assertPanelModelsSerializable(viewer, 'v1 migration');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0, 'v1 migration restore should produce no console errors');
+});
+
+/* ------------------------------------------------------------------ */
+/* 19) Associated sensor rows rendered into statusRcsAssociatedSensors */
+/* ------------------------------------------------------------------ */
+
+test('snapshot-only upload renders each associated sensor in statusRcsAssociatedSensors', async () => {
+    const { createViewer, logs, document } = createContext();
+    const viewer = createViewer();
+
+    // RemoteSensorTemperaturetrait.jsonl suffix-matches the temperature trait
+    // registry entry, so each entity row lands in the temperature bucket as a
+    // single-timestamp snapshot (never seven-day sensor history).
+    const remoteSensorTraitRow = (logTime, entityResourceId, payload) => JSON.stringify({
+        log_time: logTime,
+        entity_resource_id: entityResourceId,
+        ...JSON.parse(traitFileContent(payload))
+    });
+
+    const files = fullTakeoutFolderFiles().concat([
+        makeFile('RemoteSensorTemperaturetrait.jsonl',
+            remoteSensorTraitRow('2026-03-01T08:00:00', 'sensor-bedroom-1', {
+                temperature: 21.4,
+                entityResourceId: 'sensor-bedroom-1',
+                deviceName: 'Bedroom Sensor',
+                name: 'Bedroom Sensor'
+            }),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/trait/sensor-bedroom-1/RemoteSensorTemperaturetrait.jsonl' }),
+        makeFile('RemoteSensorTemperaturetrait.jsonl',
+            remoteSensorTraitRow('2026-03-01T08:05:00', 'sensor-kitchen-2', {
+                temperature: 22.4,
+                entityResourceId: 'sensor-kitchen-2',
+                deviceName: 'Kitchen Sensor',
+                name: 'Kitchen Sensor'
+            }),
+            { webkitRelativePath: 'Takeout/Takeout/Nest/trait/sensor-kitchen-2/RemoteSensorTemperaturetrait.jsonl' })
+    ]);
+
+    await viewer.handleUploadFiles(makeFileList(files), 'folder');
+    await waitForIdle(viewer);
+
+    const rcs = viewer.renderRcsPanel();
+    assert.equal(rcs.snapshotOnly, true, 'upload with one snapshot per sensor should stay snapshot-only');
+    assert.equal(rcs.hasSensorHistory, false, 'single snapshots must not count as sensor history');
+    assert.equal(rcs.sensors.length, 2, 'both remote sensors should be associated');
+
+    assert.equal(rcs.associatedSensorRows.length, 2,
+        'associatedSensorRows should have one row per associated sensor');
+    const labelTexts = rcs.associatedSensorRows.map(row => row.labelText);
+    assert.notEqual(labelTexts[0], labelTexts[1],
+        'the two sensor rows should have distinct labels');
+    assert.match(labelTexts[0], /bedroom/i, 'first row should identify the bedroom sensor');
+    assert.match(labelTexts[1], /kitchen/i, 'second row should identify the kitchen sensor');
+
+    // The harness document stub element is populated via createElement/appendChild.
+    const associatedEl = document.getElementById('statusRcsAssociatedSensors');
+    const childTexts = Array.isArray(associatedEl.children)
+        ? associatedEl.children.map(child => String(child.textContent || ''))
+        : [];
+    const renderedText = [String(associatedEl.textContent || '')].concat(childTexts).join('\n');
+    assert.match(renderedText, /bedroom/i,
+        `statusRcsAssociatedSensors should render the bedroom sensor, got: ${renderedText}`);
+    assert.match(renderedText, /kitchen/i,
+        `statusRcsAssociatedSensors should render the kitchen sensor, got: ${renderedText}`);
+    assert.notEqual(renderedText.trim(), '2 associated sensors',
+        'statusRcsAssociatedSensors must render sensor rows, not only a count');
+
+    // Snapshot notice stays separate from the associated-sensor rows.
+    const noticeEl = document.getElementById('statusRcsSnapshotNotice');
+    const noticeText = String(noticeEl.textContent || '');
+    assert.ok(noticeText.length > 0, 'statusRcsSnapshotNotice should carry the snapshot notice');
+    assert.doesNotMatch(noticeText, /bedroom|kitchen|sensor-bedroom-1|sensor-kitchen-2/i,
+        'snapshot notice must not contain associated sensor names');
+    assert.ok(!renderedText.includes(rcs.snapshotNotice),
+        'associated-sensor rows must not embed the full snapshot-notice sentence');
+    assert.ok(!renderedText.includes(noticeText),
+        'associated-sensor rows must not duplicate the snapshot notice');
+
+    const consoleErrors = logs.filter(entry => entry.level === 'error');
+    assert.equal(consoleErrors.length, 0,
+        'snapshot-only associated-sensor upload should produce no console errors');
 });

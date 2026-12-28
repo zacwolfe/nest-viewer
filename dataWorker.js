@@ -104,12 +104,27 @@ class DataProcessor {
     }
 
     static aggregateRuntimeData(data, aggregationType, timeZone) {
+        const breakdownFields = [
+            'heatStage1Time', 'heatStage2Time', 'heatStage3Time',
+            'coolStage1Time', 'coolStage2Time', 'coolStage3Time',
+            'auxHeatTime', 'emergencyHeatTime', 'altHeat1Time', 'altHeat2Time',
+            'fanTime', 'airwaveTime', 'offModeTime', 'heatModeTime',
+            'coolModeTime', 'heatcoolModeTime'
+        ];
         if (aggregationType === '15min') {
-            return data.map(d => ({
-                x: d.x,
-                coolingTime: d.coolingTime,
-                heatingTime: d.heatingTime
-            }));
+            return data.map(d => {
+                const point = {
+                    x: d.x,
+                    coolingTime: d.coolingTime,
+                    heatingTime: d.heatingTime
+                };
+                for (const field of breakdownFields) {
+                    if (Number.isFinite(d[field])) {
+                        point[field] = d[field] / 60;
+                    }
+                }
+                return point;
+            });
         }
 
         const aggregated = new Map();
@@ -131,19 +146,47 @@ class DataProcessor {
             entry.coolingTime += d.coolingTime;
             entry.heatingTime += d.heatingTime;
             entry.count++;
+            for (const field of breakdownFields) {
+                if (Number.isFinite(d[field])) {
+                    const minutes = d[field] / 60;
+                    entry[field] = entry[field] === undefined ? minutes : entry[field] + minutes;
+                }
+            }
         });
         
         return Array.from(aggregated.values()).sort((a, b) => a.x - b.x);
     }
 
     static aggregateTemperatureData(data, aggregationType, timeZone) {
+        const optionalBreakdownFields = [
+            'heatStage1Time', 'heatStage2Time', 'heatStage3Time',
+            'coolStage1Time', 'coolStage2Time', 'coolStage3Time',
+            'auxHeatTime', 'emergencyHeatTime', 'altHeat1Time', 'altHeat2Time',
+            'fanTime', 'airwaveTime', 'offModeTime', 'heatModeTime',
+            'coolModeTime', 'heatcoolModeTime'
+        ];
+        const optionalContextFields = [
+            'indoorTemp', 'indoorHumidity', 'outdoorHumidity',
+            'weatherHumidity', 'weatherTemp'
+        ];
         if (aggregationType === '15min') {
-            return data.map(d => ({
-                x: d.x,
-                outdoorTemp: d.outdoorTemp,
-                coolingTime: d.coolingTime,
-                heatingTime: d.heatingTime
-            }));
+            return data.map(d => {
+                const point = {
+                    x: d.x,
+                    outdoorTemp: d.outdoorTemp,
+                    coolingTime: d.coolingTime,
+                    heatingTime: d.heatingTime
+                };
+                for (const field of optionalBreakdownFields) {
+                    if (Number.isFinite(d[field])) {
+                        point[field] = d[field] / 60;
+                    }
+                }
+                for (const field of optionalContextFields) {
+                    point[field] = Number.isFinite(d[field]) ? d[field] : null;
+                }
+                return point;
+            });
         }
 
         const aggregated = new Map();
@@ -170,17 +213,42 @@ class DataProcessor {
                 entry.outdoorTemp += d.outdoorTemp;
                 entry.outdoorTempCount++;
             }
+            for (const field of optionalContextFields) {
+                const value = d[field];
+                if (Number.isFinite(value)) {
+                    entry[field] = entry[field] === undefined ? value : entry[field] + value;
+                    entry[field + 'Count'] = (entry[field + 'Count'] || 0) + 1;
+                }
+            }
+            for (const field of optionalBreakdownFields) {
+                if (Number.isFinite(d[field])) {
+                    const minutes = d[field] / 60;
+                    entry[field] = entry[field] === undefined ? minutes : entry[field] + minutes;
+                }
+            }
             entry.coolingTime += d.coolingTime;
             entry.heatingTime += d.heatingTime;
             entry.count++;
         });
         
-        return Array.from(aggregated.values()).map(entry => ({
-            x: entry.x,
-            outdoorTemp: entry.outdoorTempCount > 0 ? entry.outdoorTemp / entry.outdoorTempCount : null,
-            coolingTime: entry.coolingTime,
-            heatingTime: entry.heatingTime
-        })).sort((a, b) => a.x - b.x);
+        return Array.from(aggregated.values()).map(entry => {
+            const result = {
+                x: entry.x,
+                outdoorTemp: entry.outdoorTempCount > 0 ? entry.outdoorTemp / entry.outdoorTempCount : null,
+                coolingTime: entry.coolingTime,
+                heatingTime: entry.heatingTime
+            };
+            for (const field of optionalContextFields) {
+                const count = entry[field + 'Count'] || 0;
+                result[field] = count > 0 ? entry[field] / count : null;
+            }
+            for (const field of optionalBreakdownFields) {
+                if (entry[field] !== undefined) {
+                    result[field] = entry[field];
+                }
+            }
+            return result;
+        }).sort((a, b) => a.x - b.x);
     }
 
     static convertTemperature(tempC, targetUnit) {
@@ -202,8 +270,48 @@ class DataProcessor {
             heatingTarget: this.convertTemperature(d.heating_target, temperatureUnit),
             indoorHumidity: d.indoor_humidity,
             outdoorHumidity: d.outdoor_humidity,
+            ...((() => {
+                const weather = {};
+                if (typeof d.weather_humidity === 'number' && Number.isFinite(d.weather_humidity)) {
+                    weather.weatherHumidity = d.weather_humidity;
+                }
+                if (typeof d.weather_temp === 'number' && Number.isFinite(d.weather_temp)) {
+                    weather.weatherTemp = d.weather_temp;
+                }
+                return weather;
+            })()),
             coolingTime: d.cooling_time / 60, // Convert to minutes
             heatingTime: d.heating_time / 60, // Convert to minutes
+            ...(() => {
+                const optionalBreakdown = {
+                    heatStage1Time: d.heat_stage1_time,
+                    heatStage2Time: d.heat_stage2_time,
+                    heatStage3Time: d.heat_stage3_time,
+                    coolStage1Time: d.cool_stage1_time,
+                    coolStage2Time: d.cool_stage2_time,
+                    coolStage3Time: d.cool_stage3_time,
+                    auxHeatTime: d.aux_heat_time,
+                    emergencyHeatTime: d.emergency_heat_time,
+                    altHeat1Time: d.alt_heat1_time,
+                    altHeat2Time: d.alt_heat2_time,
+                    fanTime: d.fan_time,
+                    airwaveTime: d.airwave_time,
+                    offModeTime: d.off_mode_time,
+                    heatModeTime: d.heat_mode_time,
+                    coolModeTime: d.cool_mode_time,
+                    heatcoolModeTime: d.heatcool_mode_time
+                };
+                const result = {};
+                for (const [field, value] of Object.entries(optionalBreakdown)) {
+                    if (typeof value === 'number' && Number.isFinite(value)) {
+                        result[field] = value;
+                    } else if (typeof value === 'string' && value.trim() !== '') {
+                        const parsed = Number(value);
+                        if (Number.isFinite(parsed)) result[field] = parsed;
+                    }
+                }
+                return result;
+            })(),
             autoAwayTime: (typeof d.auto_away_time === 'number' && Number.isFinite(d.auto_away_time))
                 ? d.auto_away_time : 0,
             manualAwayTime: (typeof d.manual_away_time === 'number' && Number.isFinite(d.manual_away_time))
@@ -326,24 +434,26 @@ self.onmessage = function(e) {
             }
                 
             case 'aggregateRuntime':
-                const { runtimeData, aggregationType, timeZone: runtimeTz } = data;
+                const { runtimeData, aggregationType, timeZone: runtimeTz, requestId: runtimeRequestId } = data;
                 const aggregatedData = DataProcessor.aggregateRuntimeData(runtimeData, aggregationType, runtimeTz);
                 
                 self.postMessage({
                     type: 'runtimeAggregated',
                     data: aggregatedData,
-                    aggregationType: aggregationType
+                    aggregationType: aggregationType,
+                    ...(runtimeRequestId !== undefined ? { requestId: runtimeRequestId } : {})
                 });
                 break;
                 
             case 'aggregateTemperature':
-                const { temperatureData, aggregationType: tempAggType, timeZone: tempTz } = data;
+                const { temperatureData, aggregationType: tempAggType, timeZone: tempTz, requestId: tempRequestId } = data;
                 const tempAggregatedData = DataProcessor.aggregateTemperatureData(temperatureData, tempAggType, tempTz);
                 
                 self.postMessage({
                     type: 'temperatureAggregated',
                     data: tempAggregatedData,
-                    aggregationType: tempAggType
+                    aggregationType: tempAggType,
+                    ...(tempRequestId !== undefined ? { requestId: tempRequestId } : {})
                 });
                 break;
                 

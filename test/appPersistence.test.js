@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { createAppContext } = require('./helpers/appHarness');
+const { createAppContext, makeFile, makeFileList } = require('./helpers/appHarness');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DEMO_FILE = path.join(REPO_ROOT, 'HvacRuntime_demo.jsonl');
@@ -314,3 +314,257 @@ test('loading HvacRuntime_demo.jsonl yields data with empty presence state and n
     const consoleErrors = ctx.logs.filter(entry => entry.level === 'error');
     assert.deepEqual(consoleErrors, [], `no console.error entries expected, got ${JSON.stringify(consoleErrors)}`);
 });
+
+/* ------------------------------------------------------------------ */
+/* 7) Trait snapshot persistence                                       */
+/* ------------------------------------------------------------------ */
+
+/** A parsed-snapshot entry in the shape parseTraitSnapshotWithMeta emits. */
+function snapshotEntry(traitKey, payload, overrides = {}) {
+    return Object.assign({
+        traitKey,
+        sourcePath: '',
+        available: true,
+        logTime: '2025-06-01T00:00:00Z',
+        entityResourceId: null,
+        payload,
+        actor: null,
+        actorRawMethod: null,
+        actorMethodLabel: 'Unknown',
+        stale: false
+    }, overrides);
+}
+
+/** A trait bucket in the shape collectTraitSnapshots/mergeTraitSnapshots emit. */
+function snapshotBucket(traitKey, entries) {
+    const fresh = entries.filter(e => e.available === true && e.stale !== true);
+    return {
+        traitKey,
+        group: null,
+        entries,
+        latest: entries.length ? entries[entries.length - 1] : null,
+        available: fresh.length > 0,
+        stale: fresh.length === 0,
+        sourcePaths: [],
+        entityResourceIds: [],
+        actorRawMethod: null,
+        actorMethodLabel: 'Unknown',
+        actorTimeOfAction: null,
+        logTime: entries.length ? (entries[entries.length - 1].logTime || null) : null
+    };
+}
+
+test('buildPersistPayload() writes traitSnapshots + traitSnapshotVersion while flat trait keys stay unchanged', async () => {
+    const { viewer } = makeViewer();
+
+    viewer.data = [
+        makeRecord({ interval_start: '2025-06-01T00:00:00Z' }),
+        makeRecord({ interval_start: '2025-06-01T00:15:00Z', heating_target: 21 })
+    ];
+    viewer.presenceEvents = [];
+    const flatTraits = {
+        ecoModeState: { ecoMode: 'eco', log_time: '2025-06-01T00:00:00Z' },
+        structureMode: { structure_mode: 'home', time: '2025-06-01T00:00:00Z' }
+    };
+    viewer.currentTraits = flatTraits;
+    viewer.traitSnapshots = {
+        ecoModeState: snapshotBucket('ecoModeState', [snapshotEntry('ecoModeState', flatTraits.ecoModeState)]),
+        structureMode: snapshotBucket('structureMode', [snapshotEntry('structureMode', flatTraits.structureMode)])
+    };
+    viewer.userMessages = [
+        { sourcePath: 'messageCenter.jsonl', timestamp: '2025-06-01T00:00:00Z', key: 'eco', text: 'Eco mode enabled' }
+    ];
+
+    const payloadStr = await viewer.buildPersistPayload();
+    assert.equal(typeof payloadStr, 'string');
+    const parsed = JSON.parse(payloadStr);
+    assert.equal(parsed.version, 2);
+
+    const traits = parsed.currentTraits;
+    assert.ok(traits && typeof traits === 'object' && !Array.isArray(traits),
+        'currentTraits should be an object');
+
+    // Versioned extension keys are written.
+    assert.ok(traits.traitSnapshots && typeof traits.traitSnapshots === 'object' && !Array.isArray(traits.traitSnapshots),
+        'persisted currentTraits should carry the traitSnapshots extension');
+    assert.deepEqual(Object.keys(traits.traitSnapshots).sort(), ['ecoModeState', 'structureMode'],
+        'persisted traitSnapshots should cover the collected snapshot keys');
+    assert.equal(traits.traitSnapshots.ecoModeState.entries.length, 1,
+        'persisted ecoModeState bucket should keep its single entry');
+    assert.equal(traits.traitSnapshotVersion, 1,
+        'persisted currentTraits should carry traitSnapshotVersion');
+    assert.ok(Array.isArray(traits.userMessages), 'persisted currentTraits should carry userMessages');
+    assert.equal(traits.userMessages.length, 1, 'persisted userMessages should round-trip');
+
+    // Flat trait keys are unchanged for existing consumers.
+    assert.deepEqual(traits.ecoModeState, flatTraits.ecoModeState,
+        'flat ecoModeState should be persisted unchanged');
+    assert.deepEqual(traits.structureMode, flatTraits.structureMode,
+        'flat structureMode should be persisted unchanged');
+
+    // The in-memory session state is not mutated by serialization.
+    assert.deepEqual(Object.keys(viewer.currentTraits).sort(), ['ecoModeState', 'structureMode'],
+        'viewer.currentTraits should keep only flat keys after serialization');
+    assert.equal(viewer.traitSnapshots.ecoModeState.entries.length, 1,
+        'viewer.traitSnapshots should be untouched by serialization');
+});
+
+/* ------------------------------------------------------------------ */
+/* 8) Stale/empty trait buckets survive persistence but stay unavailable */
+/* ------------------------------------------------------------------ */
+
+test('stale/empty trait buckets persist but never surface as live flat currentTraits after restore', async () => {
+    const { ctx, viewer } = makeViewer();
+
+    // A stale bucket (placeholder-era timestamp) and an empty bucket.
+    const staleEntry = snapshotEntry('ecoModeState',
+        { ecoMode: 'eco', log_time: '2022-06-01T00:00:00Z' },
+        { available: false, stale: true, logTime: '2022-06-01T00:00:00Z' });
+    const traitSnapshots = {
+        ecoModeState: snapshotBucket('ecoModeState', [staleEntry]),
+        structureMode: snapshotBucket('structureMode', [])
+    };
+
+    const payloadStr = await (async () => {
+        viewer.data = [makeRecord({ interval_start: '2025-06-01T00:00:00Z' })];
+        viewer.presenceEvents = [];
+        viewer.currentTraits = {};
+        viewer.traitSnapshots = traitSnapshots;
+        viewer.userMessages = [];
+        return viewer.buildPersistPayload();
+    })();
+
+    // Fresh viewer restores the persisted payload through the harness storage.
+    const { ctx: ctx2, viewer: freshViewer } = makeViewer();
+    installWorkerStub(ctx2);
+    installChartStub(ctx2);
+    ctx2.localStorage.setItem(freshViewer.storageKey, payloadStr);
+    await freshViewer.restorePersistedData();
+
+    // The stale/empty buckets survive persistence verbatim.
+    const restoredSnapshots = freshViewer.traitSnapshots;
+    assert.ok(restoredSnapshots && typeof restoredSnapshots === 'object' && !Array.isArray(restoredSnapshots),
+        'traitSnapshots should be restored');
+    assert.ok(restoredSnapshots.ecoModeState, 'stale ecoModeState bucket should survive persistence');
+    assert.equal(restoredSnapshots.ecoModeState.available, false,
+        'stale bucket should stay unavailable after restore');
+    assert.equal(restoredSnapshots.ecoModeState.stale, true,
+        'stale bucket should stay stale after restore');
+    assert.ok(restoredSnapshots.structureMode, 'empty structureMode bucket should survive persistence');
+    assert.equal(restoredSnapshots.structureMode.available, false,
+        'empty bucket should stay unavailable after restore');
+    assert.equal(restoredSnapshots.structureMode.entries.length, 0,
+        'empty bucket should stay empty after restore');
+
+    // They are never surfaced as live flat currentTraits values.
+    const traits = freshViewer.currentTraits;
+    assert.ok(traits && typeof traits === 'object');
+    assert.ok(!('ecoModeState' in traits),
+        'stale bucket must not become a live flat ecoModeState value');
+    assert.ok(!('structureMode' in traits),
+        'empty bucket must not become a live flat structureMode value');
+
+    // The committed deriveFlatTraits helper agrees: nothing is exposed.
+    const flat = ctx2.PresenceUtils.deriveFlatTraits(hostValue(restoredSnapshots));
+    assert.deepEqual(hostValue(flat), {}, 'deriveFlatTraits should expose nothing for stale/empty buckets');
+
+    assert.equal(ctx2.logs.filter(entry => entry.level === 'error').length, 0,
+        'stale/empty bucket restore should not log console errors');
+});
+
+/** JSON round-trip a vm-created value so host comparisons use host prototypes. */
+function hostValue(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+/* ------------------------------------------------------------------ */
+/* 9) Envelope identifier round-trip: upload -> persist -> restore     */
+/* ------------------------------------------------------------------ */
+
+test('envelope identifiers (entity/device/structure) survive upload, persist, and restore', async () => {
+    // Synthesized in-memory upload: one prefixed trait file whose single
+    // wrapped JSONL row carries the full envelope (no repository datasets,
+    // no hardcoded device ids).
+    const traitLine = JSON.stringify({
+        log_time: '2025-06-01T00:00:00Z',
+        entity_resource_id: 'ENTITY_RT',
+        device_resource_id: 'DEVICE_RT',
+        structure_resource_id: 'STRUCTURE_RT',
+        payload: { ecoMode: 'eco', mode: 'ACTIVE' }
+    });
+    const files = makeFileList([
+        makeFile('nest.trait.hvac.EcoModeStateTrait.jsonl', traitLine)
+    ]);
+
+    const { ctx, viewer } = makeViewer();
+    await viewer.handleUploadFiles(files, 'file');
+    await settleUpload();
+
+    // (a) The collected snapshot entries retain the FULL envelope.
+    const ecoBucket = viewer.traitSnapshots.ecoModeState;
+    assert.ok(ecoBucket, 'ecoModeState bucket should exist after upload');
+    assert.equal(ecoBucket.entries.length, 1, 'bucket should hold the single uploaded row');
+    const entry = ecoBucket.entries[0];
+    assert.ok(entry.envelope && typeof entry.envelope === 'object',
+        'snapshot entry should carry the full decoded envelope');
+    assert.equal(entry.envelope.entity_resource_id, 'ENTITY_RT',
+        'envelope should retain entity_resource_id');
+    assert.equal(entry.envelope.device_resource_id, 'DEVICE_RT',
+        'envelope should retain device_resource_id alongside entity_resource_id');
+    assert.equal(entry.envelope.structure_resource_id, 'STRUCTURE_RT',
+        'envelope should retain structure_resource_id alongside entity_resource_id');
+    assert.equal(entry.entityResourceId, 'ENTITY_RT',
+        'entry entityResourceId should mirror the envelope identifier');
+
+    // Flat currentTraits matches the payload.
+    assert.deepEqual(hostValue(viewer.currentTraits.ecoModeState),
+        { ecoMode: 'eco', mode: 'ACTIVE' },
+        'flat ecoModeState should match the uploaded payload');
+
+    // (b) Persistence keeps the envelope identifiers on the snapshot entry.
+    await viewer.persistCurrentData();
+    const stored = ctx.localStorage.getItem(viewer.storageKey);
+    assert.ok(stored, 'payload should be persisted under viewer.storageKey');
+    const parsed = JSON.parse(stored);
+    const persistedEntry = parsed.currentTraits.traitSnapshots.ecoModeState.entries[0];
+    assert.ok(persistedEntry.envelope && typeof persistedEntry.envelope === 'object',
+        'persisted entry should carry the envelope');
+    assert.equal(persistedEntry.envelope.entity_resource_id, 'ENTITY_RT',
+        'persisted envelope should retain entity_resource_id');
+    assert.equal(persistedEntry.envelope.device_resource_id, 'DEVICE_RT',
+        'persisted envelope should retain device_resource_id');
+    assert.equal(persistedEntry.envelope.structure_resource_id, 'STRUCTURE_RT',
+        'persisted envelope should retain structure_resource_id');
+
+    // (c) A fresh viewer restored from that payload keeps the identifiers and
+    // the flat currentTraits.
+    const { ctx: ctx2, viewer: freshViewer } = makeViewer();
+    installWorkerStub(ctx2);
+    installChartStub(ctx2);
+    ctx2.localStorage.setItem(freshViewer.storageKey, stored);
+    await freshViewer.restorePersistedData();
+
+    const restoredEntry = freshViewer.traitSnapshots.ecoModeState.entries[0];
+    assert.ok(restoredEntry.envelope && typeof restoredEntry.envelope === 'object',
+        'restored entry should carry the envelope');
+    assert.equal(restoredEntry.envelope.entity_resource_id, 'ENTITY_RT',
+        'restored envelope should retain entity_resource_id');
+    assert.equal(restoredEntry.envelope.device_resource_id, 'DEVICE_RT',
+        'restored envelope should retain device_resource_id');
+    assert.equal(restoredEntry.envelope.structure_resource_id, 'STRUCTURE_RT',
+        'restored envelope should retain structure_resource_id');
+    assert.deepEqual(hostValue(freshViewer.currentTraits.ecoModeState),
+        { ecoMode: 'eco', mode: 'ACTIVE' },
+        'restored flat ecoModeState should match the payload');
+
+    // (d) No console errors anywhere in the round-trip.
+    assert.deepEqual(ctx.logs.filter(e => e.level === 'error'), [],
+        'upload/persist should not log console errors');
+    assert.deepEqual(ctx2.logs.filter(e => e.level === 'error'), [],
+        'restore should not log console errors');
+});
+
+/** Let the metadata-only upload pipeline (setTimeout chains) finish. */
+function settleUpload() {
+    return sleep(50);
+}

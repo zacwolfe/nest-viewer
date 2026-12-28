@@ -1382,6 +1382,10 @@
                     <input type="number" id="hotThreshold" value="75" min="60" max="100" step="1" style="width: 70px; padding: 4px 8px; border: 1px solid #ddd; border-radius: 4px; margin-right: 4px;">
                     <span>°F and above</span>
                 </div>
+                <label class="toggle-label">
+                    <input type="checkbox" id="enableEcoThresholds" checked style="margin-right: 8px;">
+                    Eco thresholds (latest snapshot)
+                </label>
             </div>
             
             <div id="error" class="error"></div>
@@ -1485,6 +1489,132 @@
                 <div class="stat-value" id="presenceAwaySetpoints">-</div>
                 <div class="stat-label">Away Heating / Cooling Setpoints</div>
             </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceEcoState">-</div>
+                <div class="stat-label">Latest Snapshot: Eco State</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceEcoTargets">-</div>
+                <div class="stat-label">Latest Snapshot: Eco Targets</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceAvailabilityLabel">-</div>
+                <div class="stat-label">Latest Snapshot: Availability</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="presenceLatestSnapshotNote">Latest snapshot (not selected-range history)</div>
+            </div>
+        </section>
+
+        <section id="traitStatusPanel" class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-value" id="statusStructureMode">—</div>
+                <div class="stat-label">Latest Snapshot: Structure Mode</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusGeofencing">—</div>
+                <div class="stat-label">Latest Snapshot: Geofencing</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusRcsSensor">—</div>
+                <div class="stat-label">Latest Snapshot: RCS / Remote Sensor</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusPreconditioning">—</div>
+                <div class="stat-label">Latest Snapshot: Preconditioning</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusFan">—</div>
+                <div class="stat-label">Latest Snapshot: Fan</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusFilterReminder">—</div>
+                <div class="stat-label">Latest Snapshot: Filter Reminder</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusEcoState">—</div>
+                <div class="stat-label">Latest Snapshot: Eco State</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusEcoTargets">—</div>
+                <div class="stat-label">Latest Snapshot: Eco Targets</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" id="statusSnapshotNotice">Latest snapshot (not selected-range history)</div>
+            </div>
+        </section>
+
+        <section id="deviceHealthSection" class="device-health-section">
+            <h3 class="chart-title">Device Health</h3>
+            <p id="deviceHealthSnapshotNotice">Latest snapshot — not selected-range history</p>
+            <p id="deviceHealthCoverageNotice">Missing data coverage is not a proven device outage.</p>
+            <div id="deviceHealthStatus">
+                <div class="stat-card">
+                    <div class="stat-label">Device State</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Software Version &amp; Update Time</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Liveness / Online</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Wi-Fi / RSSI</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Firmware</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Battery</div>
+                </div>
+            </div>
+            <ul id="deviceHealthWarnings"></ul>
+
+            <section id="maintenanceSection" class="maintenance-section">
+                <h3 class="chart-title">Maintenance &amp; Hardware</h3>
+                <p id="maintenanceSnapshotNotice">Latest snapshot — not selected-range history</p>
+                <p id="maintenanceFilterStatus">Filter runtime versus threshold status is shown from the latest snapshot; runtime and threshold values are labeled separately.</p>
+                <p id="maintenanceFilterChanged">Filter replacement-needed level based on runtime versus threshold, with the last-changed date shown when available.</p>
+                <p id="maintenanceMessageCenterNote">Message center limitation: only the latest snapshot is available, not selected-range history.</p>
+                <ul id="maintenanceReminders">
+                    <li>Maintenance reminders and replacement-needed status will appear here.</li>
+                </ul>
+            </section>
+        </section>
+
+        <section id="rcsSection" class="rcs-section">
+            <h3 class="chart-title">Remote Comfort Sensing</h3>
+            <p id="statusRcsSnapshotNotice">Latest snapshot — not selected-range history</p>
+            <p class="stat-label">Remote Comfort Sensing details below reflect the latest sensor snapshot, not selected-range history.</p>
+            <div id="statusRcsActiveSensor"></div>
+            <div id="statusRcsSelectionSchedule"></div>
+            <div id="statusRcsFailsafe"></div>
+            <div id="statusRcsSensingState"></div>
+            <div id="statusRcsInsights"></div>
+            <div id="statusRcsAssociatedSensors"></div>
+            <div class="chart-container">
+                <h4 class="chart-title">Remote Comfort Sensing History</h4>
+                <p class="stat-label">Sensor history is drawn from the selected time range.</p>
+                <div class="chart-wrapper">
+                    <canvas id="rcsChart"></canvas>
+                </div>
+                <p id="rcsChartEmptyState" hidden>No sensor history in the selected range — showing latest trait snapshots only.</p>
+            </div>
+        </section>
+
+        <section id="utilityProgramSection" class="utility-program-section">
+            <h3 class="chart-title">Utility Program</h3>
+            <p id="utilityProgramSnapshotNotice">Latest snapshot — not selected-range history</p>
+            <div id="utilityProgramSettings">Latest snapshot — imported utility / seasonal-savings program enrollment and settings (not selected-range history).</div>
+            <div id="utilityProgramPanel"></div>
+            <div class="chart-container">
+                <h4 class="chart-title">Utility Program Events</h4>
+                <p class="stat-label">Utility program events are drawn from the selected time range.</p>
+                <div class="chart-wrapper">
+                    <canvas id="utilityProgramChart"></canvas>
+                </div>
+                <p id="utilityProgramChartEmptyState" hidden>No utility program events in the selected range.</p>
+            </div>
         </section>
 
         <div id="chartsSection" class="charts-section" style="display: none;">
@@ -1578,11 +1708,46 @@
             </div>
 
             <div class="chart-container">
+                <h3 class="chart-title">🗓️ Automation Timeline</h3>
+                <div class="chart-wrapper">
+                    <canvas id="automationTimelineChart"></canvas>
+                </div>
+                <div class="chart-note" id="automationTimelineEmpty" style="display: none;">No automation timeline data available.</div>
+                <p class="chart-note" id="automationTimelineProvenance">Latest snapshot (not selected-range history)</p>
+            </div>
+
+            <div class="chart-container">
+                <h3 class="chart-title">🌿 Comfort &amp; Eco</h3>
+                <div class="chart-wrapper">
+                    <canvas id="comfortEcoChart"></canvas>
+                </div>
+                <div class="chart-note" id="comfortEcoEmpty" style="display: none;">No comfort / eco data available.</div>
+                <p class="chart-note" id="comfortEcoProvenance">Latest snapshot (not selected-range history)</p>
+            </div>
+
+            <div class="chart-container">
                 <h3 class="chart-title">🏠 Presence / Away</h3>
                 <div class="chart-wrapper">
                     <canvas id="presenceChart"></canvas>
                 </div>
                 <p class="chart-note" id="presenceCoverageNote">Presence transitions come from homeaway_history, which covers only the last ~30 days of this export. Home / auto-away / manual-away time is derived from the HVAC runtime away counters.</p>
+            </div>
+
+            <div class="chart-container">
+                <div class="chart-controls" style="display: flex; align-items: center; gap: 12px;">
+                    <h3 class="chart-title" style="margin: 0;">🔧 Equipment Stage</h3>
+                    <label for="equipmentStageView">View</label>
+                    <select id="equipmentStageView">
+                        <option value="stages" selected>Stage breakdown</option>
+                        <option value="totals">Aggregate totals</option>
+                        <option value="modes">Mode timeline</option>
+                    </select>
+                </div>
+                <div class="chart-wrapper">
+                    <canvas id="equipmentStageChart"></canvas>
+                </div>
+                <div class="chart-note" id="equipmentStageEmpty" style="display: none;">No equipment stage data available.</div>
+                <p class="chart-note" id="equipmentStageProvenance">Derived from selected-range runtime records; gaps are data coverage gaps, not proven outages.</p>
             </div>
 
             <section id="setpointEventSection" class="chart-container">
@@ -1596,10 +1761,10 @@
                             <tr>
                                 <th>Time</th>
                                 <th>Field</th>
-                                <th>From → To</th>
-                                <th>Delta</th>
+                                <th id="setpointFromToHeader">From → To</th>
+                                <th id="setpointDeltaHeader">Delta</th>
                                 <th>Source</th>
-                                <th>Indoor temp</th>
+                                <th id="setpointIndoorTempHeader">Indoor temp</th>
                                 <th>Presence</th>
                                 <th>Actor</th>
                             </tr>

@@ -10,6 +10,14 @@ const PRESENCE_CADENCE_FALLBACK_CAP_MS = 60 * 60 * 1000;
 const HVAC_ACTOR_METHOD_LOCAL = 'HVAC_ACTOR_METHOD_LOCAL';
 const HVAC_ACTOR_METHOD_IOS = 'HVAC_ACTOR_METHOD_IOS';
 
+// Disable Chart.js animations globally. These charts can carry thousands of
+// points across a dozen datasets; per-frame animation of every element makes
+// initial load and filter changes block the UI and inflate memory. Static
+// charts render once and remain fully interactive (tooltips, zoom, legend).
+if (typeof Chart !== 'undefined' && Chart && Chart.defaults) {
+    Chart.defaults.animation = false;
+}
+
 // Timezone-aware helpers so charts and aggregation reflect the thermostat's
 // local time (from the data's `time_zone` field) instead of the viewer's
 // browser timezone or UTC. Uses Intl so it works in both the main thread and
@@ -59,6 +67,33 @@ function computeZonedBucket(ms, unit, timeZone) {
     return { key: wallUTC, start: wallUTC - offset };
 }
 
+// Prefix-aware Eco-reason classification shared by the presence/target
+// overlays. Raw change-reason enums produced by Nest carry a leading
+// 'ECO_MODE_CHANGE_REASON_' prefix whose bare substring 'ECO' must never be
+// mistaken for an Eco-mode trigger. Returns true only when the trimmed,
+// prefix-stripped value contains an explicit Eco marker (eco, eco_mode,
+// eco-mode, economy).
+function normalizeEcoReasonValue(value) {
+    if (typeof value !== 'string') return '';
+    let key = value.trim().toUpperCase();
+    const prefix = 'ECO_MODE_CHANGE_REASON_';
+    if (key.indexOf(prefix) === 0) key = key.slice(prefix.length);
+    return key;
+}
+
+function isExplicitEcoReason(value) {
+    const key = normalizeEcoReasonValue(value);
+    if (!key) return false;
+    const compact = key.replace(/[^A-Z0-9]+/g, '');
+    if (!compact) return false;
+    // Manual/auto away enums never imply Eco, even if a label was passed in.
+    if (compact === 'MANUAL' || compact === 'AUTO' ||
+        compact === 'MANUALAWAY' || compact === 'AUTOAWAY') {
+        return false;
+    }
+    return compact.indexOf('ECO') !== -1 || compact.indexOf('ECONOMY') !== -1;
+}
+
 class NestDataViewer {
     constructor() {
         this.data = [];
@@ -81,6 +116,7 @@ class NestDataViewer {
         this.aiKeyVisible = false;
         this.hvacAnalysisRange = '30d';
         this.showCoolingTarget = false;
+        this.showEcoThresholdLines = true;
         this.showHeatingTarget = false;
         this.showSchedCoolingTarget = false;
         this.showSchedHeatingTarget = false;
@@ -99,10 +135,14 @@ class NestDataViewer {
         // Plain serializable contract for the setpoint-event table renderer;
         // always an array, never undefined.
         this.renderedSetpointEventTable = [];
+        // Unmatched latest-snapshot context exposed separately from rows so
+        // snapshots that do not apply to any rendered row are never lost.
+        this.setpointTableLatestContext = [];
+        this.presenceTableLatestContext = [];
         this.setpointEventTableCollapsed = false;
         this.currentTraits = {};
-        this.chartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
-        this.filteredChartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {} };
+        this.chartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], setpointEventAnnotations: [], presenceEventAnnotations: [], currentTraits: {}, exactPresenceSpans: [], presenceCoverage: { regions: [], mixed: false, note: '' }, traitContext: {} };
+        this.filteredChartExtras = { setpointEvents: [], presenceSpans: [], presenceEvents: [], setpointEventAnnotations: [], presenceEventAnnotations: [], currentTraits: {}, exactPresenceSpans: [], presenceCoverage: { regions: [], mixed: false, note: '' }, traitContext: {} };
         // True while filteredChartExtras holds a derived (non-date-range) view,
         // e.g. the reset view clipped to the available HVAC record window.
         // Cleared whenever a fresh full bundle is installed.
@@ -111,6 +151,18 @@ class NestDataViewer {
         this.pendingRangeRestore = null;
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
+        this.pendingTraitSnapshots = {};
+        this.pendingUserMessages = [];
+        // Generation tokens used to cancel stale progressive-chart work and
+        // ignore stale worker aggregation replies after a range/unit change.
+        this._chartBuildToken = 0;
+        this._workerAggregationSeq = 0;
+        this._runtimeAggregationRequestId = null;
+        this._temperatureAggregationRequestId = null;
+        // Normalized trait snapshot map and message-center metadata adopted
+        // from uploads / restored sessions (see applyPendingTakeoutMetadata).
+        this.traitSnapshots = {};
+        this.userMessages = [];
         this._setpointEventsCache = null;
         this._setpointEventsSource = null;
         this.settings = this.loadSettings();
@@ -199,6 +251,22 @@ class NestDataViewer {
             }
         });
 
+        const ecoThresholdToggle = document.getElementById('enableEcoThresholds');
+        if (ecoThresholdToggle && typeof ecoThresholdToggle.addEventListener === 'function') {
+            ecoThresholdToggle.addEventListener('change', (event) => {
+                const checked = !!(event && event.target ? event.target.checked : ecoThresholdToggle.checked);
+                this.showEcoThresholdLines = checked;
+                this.saveSetting('enableEcoThresholds', checked);
+                if (this.data && this.data.length > 0) {
+                    this.debouncedUpdate(() => {
+                        this.updateTemperatureChart();
+                    });
+                } else if (typeof this.updateTemperatureChart === 'function') {
+                    this.updateTemperatureChart();
+                }
+            });
+        }
+
         document.getElementById('showHeatingTarget').addEventListener('change', (event) => {
             this.showHeatingTarget = event.target.checked;
             this.saveSetting('showHeatingTarget', event.target.checked);
@@ -241,6 +309,20 @@ class NestDataViewer {
                     }
                 } catch (err) {
                     // Never let a redraw failure break the toggle handler.
+                }
+            });
+        }
+
+        const equipmentStageViewEl = document.getElementById('equipmentStageView');
+        if (equipmentStageViewEl && typeof equipmentStageViewEl.addEventListener === 'function') {
+            equipmentStageViewEl.addEventListener('change', (event) => {
+                try {
+                    const value = (event && event.target) ? event.target.value : equipmentStageViewEl.value;
+                    if (typeof this.setEquipmentStageView === 'function') {
+                        this.setEquipmentStageView(value);
+                    }
+                } catch (err) {
+                    // Never let a view change break the control handler.
                 }
             });
         }
@@ -981,12 +1063,19 @@ class NestDataViewer {
     }
 
     // Presence background shading plugin (single shading source for all
-    // charts). Reads spans from getFilteredChartExtras().presenceSpans and
-    // shades only away spans ('auto-away' / 'manual-away'), each with its own
-    // tint; 'home' spans are never shaded. Each span is clamped to the chart's
-    // x-scale range and spans entirely outside the visible window are skipped,
-    // so shading disappears when a filter/zoom range excludes the spans.
-    // Defensive: stub charts never throw.
+    // charts). Reads spans from getFilteredChartExtras(): exact
+    // structuremode spans are drawn inside exact-provenance coverage regions
+    // and runtime-derived presenceSpans are drawn inside inferred regions
+    // (or everywhere when coverage regions are missing/empty). Only away
+    // spans are shaded; 'home' spans are never shaded. Manual-away is orange,
+    // auto-away is blue and Eco-triggered away spans use a distinct violet
+    // tint. Each span is clamped to both its coverage region and the chart's
+    // x-scale range, and spans entirely outside the visible window are
+    // skipped, so shading disappears when a filter/zoom excludes the spans.
+    // A small in-chart legend names the provenance labels that were actually
+    // drawn and, for mixed coverage, prints the coverage note. The rendered
+    // extras bundle is only read, never mutated. Defensive: stub charts and
+    // recording contexts without fillText never throw.
     createPresenceBackgroundPlugin() {
         const viewer = this;
         return {
@@ -994,9 +1083,19 @@ class NestDataViewer {
             beforeDraw(chart) {
                 try {
                     if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
-                    const extras = viewer.getFilteredChartExtras();
-                    const spans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
-                    if (!spans.length) return;
+
+                    let extras = null;
+                    try {
+                        extras = viewer.getFilteredChartExtras();
+                    } catch (err) {
+                        extras = null;
+                    }
+                    const runtimeSpans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
+                    const exactSpans = (extras && Array.isArray(extras.exactPresenceSpans)) ? extras.exactPresenceSpans : [];
+                    const coverage = (extras && extras.presenceCoverage && typeof extras.presenceCoverage === 'object')
+                        ? extras.presenceCoverage : null;
+                    const regions = (coverage && Array.isArray(coverage.regions)) ? coverage.regions : [];
+                    if (!runtimeSpans.length && !exactSpans.length && !regions.length) return;
 
                     const ctx = chart.ctx;
                     const area = chart.chartArea;
@@ -1004,41 +1103,204 @@ class NestDataViewer {
                     const viewMin = xScale.min;
                     const viewMax = xScale.max;
 
+                    const isFiniteNumber = (value) => typeof value === 'number' && isFinite(value);
+
+                    const isEcoSpan = (span) => {
+                        if (!span || typeof span !== 'object') return false;
+                        if (isExplicitEcoReason(span.changeReason)) return true;
+                        if (isExplicitEcoReason(span.changeReasonLabel)) return true;
+                        return false;
+                    };
+
+                    const isAwaySpan = (span, provenance) => {
+                        if (!span || typeof span !== 'object') return false;
+                        const state = span.state;
+                        if (provenance === 'exact') {
+                            if (typeof state === 'string' && state) {
+                                const upper = state.toUpperCase();
+                                if (upper.indexOf('AWAY') !== -1) return true;
+                                if (upper.indexOf('HOME') !== -1) return false;
+                            }
+                            if (span.awayClass === 'manual' || span.awayClass === 'auto'
+                                || span.awayClass === 'eco' || Boolean(span.awayClass)) {
+                                return true;
+                            }
+                            if (typeof state !== 'string' || !state) {
+                                const rawReason = String(span.changeReason || span.changeReasonLabel
+                                    || span.source || '');
+                                const strippedReason = rawReason.replace(/^ECO_MODE_CHANGE_REASON_/i, '');
+                                if (/away|eco/i.test(strippedReason)) return true;
+                            }
+                            return false;
+                        }
+                        return state === 'auto-away' || state === 'manual-away';
+                    };
+
+                    const fillForSpan = (span) => {
+                        // Eco-triggered away uses a distinct violet hue that never
+                        // collides with the manual orange or auto blue tints.
+                        if (isEcoSpan(span)) return 'rgba(155, 89, 182, 0.14)';
+                        if (span.state === 'manual-away' || span.awayClass === 'manual') {
+                            return 'rgba(230, 126, 34, 0.14)';
+                        }
+                        if (span.state === 'auto-away' || span.awayClass === 'auto') {
+                            return 'rgba(102, 126, 234, 0.12)';
+                        }
+                        // Unclassified away spans still paint, using a neutral hue
+                        // distinct from Eco violet, manual orange and auto blue.
+                        return 'rgba(120, 120, 128, 0.14)';
+                    };
+
+                    let drawnCount = 0;
+                    const drawnProvenances = new Set();
+
+                    const drawSpan = (span, provenance, regionStartMs, regionEndMs) => {
+                        if (!isAwaySpan(span, provenance)) return;
+                        let startMs = span.startMs;
+                        let endMs = span.endMs;
+                        if (!isFiniteNumber(startMs) || !isFiniteNumber(endMs)) return;
+                        if (isFiniteNumber(regionStartMs)) startMs = Math.max(startMs, regionStartMs);
+                        if (isFiniteNumber(regionEndMs)) endMs = Math.min(endMs, regionEndMs);
+                        if (!isFiniteNumber(startMs) || !isFiniteNumber(endMs)) return;
+                        // Skip spans entirely outside the visible window.
+                        if (isFiniteNumber(viewMin) && endMs < viewMin) return;
+                        if (isFiniteNumber(viewMax) && startMs > viewMax) return;
+
+                        const clampedStart = isFiniteNumber(viewMin) ? Math.max(startMs, viewMin) : startMs;
+                        const clampedEnd = isFiniteNumber(viewMax) ? Math.min(endMs, viewMax) : endMs;
+                        if (clampedEnd <= clampedStart) return;
+                        const drawSegments = [];
+                        if (provenance === 'exact') {
+                            const dayMs = 24 * 60 * 60 * 1000;
+                            let cursor = clampedStart;
+                            while (cursor < clampedEnd) {
+                                const nextDay = Math.floor(cursor / dayMs) * dayMs + dayMs;
+                                const segmentEnd = Math.min(clampedEnd, nextDay);
+                                drawSegments.push([cursor, segmentEnd]);
+                                cursor = segmentEnd;
+                            }
+                        } else {
+                            drawSegments.push([clampedStart, clampedEnd]);
+                        }
+                        ctx.fillStyle = fillForSpan(span);
+                        let drewAny = false;
+                        drawSegments.forEach(([segmentStart, segmentEnd]) => {
+                            if (segmentEnd <= segmentStart) return;
+                            const startPx = xScale.getPixelForValue(segmentStart);
+                            const endPx = xScale.getPixelForValue(segmentEnd);
+                            if (!isFinite(startPx) || !isFinite(endPx)) return;
+                            const left = Math.max(area.left, Math.min(startPx, endPx));
+                            const right = Math.min(area.right, Math.max(startPx, endPx));
+                            if (right <= left) return;
+                            ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
+                            drewAny = true;
+                        });
+                        if (!drewAny) return;
+                        drawnCount += 1;
+                        drawnProvenances.add(provenance);
+                    };
+
+                    // Build the draw list by coverage region. Exact-provenance
+                    // regions shade from exactPresenceSpans; inferred regions
+                    // (and the no-regions fallback) shade from runtime-derived
+                    // presenceSpans. Neither source is ever mutated.
+                    const validRegions = regions.filter((region) => region && typeof region === 'object'
+                        && (region.provenance === 'exact' || region.provenance === 'inferred'));
+
                     ctx.save();
                     ctx.beginPath();
                     ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
                     ctx.clip();
 
-                    spans.forEach((span) => {
-                        if (!span || typeof span !== 'object') return;
-                        if (span.state !== 'auto-away' && span.state !== 'manual-away') return;
-                        const startMs = span.startMs;
-                        const endMs = span.endMs;
-                        if (typeof startMs !== 'number' || !isFinite(startMs)) return;
-                        if (typeof endMs !== 'number' || !isFinite(endMs)) return;
-                        // Skip spans entirely outside the visible window.
-                        if (typeof viewMin === 'number' && isFinite(viewMin) && endMs < viewMin) return;
-                        if (typeof viewMax === 'number' && isFinite(viewMax) && startMs > viewMax) return;
+                    if (validRegions.length) {
+                        validRegions.forEach((region) => {
+                            const provenance = region.provenance;
+                            const regionStartMs = isFiniteNumber(region.startMs) ? region.startMs : undefined;
+                            const regionEndMs = isFiniteNumber(region.endMs) ? region.endMs : undefined;
+                            if (isFiniteNumber(regionStartMs) && isFiniteNumber(regionEndMs) && regionEndMs <= regionStartMs) return;
 
-                        const clampedStart = (typeof viewMin === 'number' && isFinite(viewMin))
-                            ? Math.max(startMs, viewMin) : startMs;
-                        const clampedEnd = (typeof viewMax === 'number' && isFinite(viewMax))
-                            ? Math.min(endMs, viewMax) : endMs;
-                        const startPx = xScale.getPixelForValue(clampedStart);
-                        const endPx = xScale.getPixelForValue(clampedEnd);
-                        if (!isFinite(startPx) || !isFinite(endPx)) return;
-                        const left = Math.max(area.left, Math.min(startPx, endPx));
-                        const right = Math.min(area.right, Math.max(startPx, endPx));
-                        if (right <= left) return;
-                        // Distinct hues per presence state: orange for
-                        // manual-away, blue for auto-away and home.
-                        ctx.fillStyle = span.state === 'manual-away'
-                            ? 'rgba(230, 126, 34, 0.14)'
-                            : 'rgba(102, 126, 234, 0.12)';
-                        ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
-                    });
+                            const overlapsRegion = (span) => {
+                                if (!span || typeof span !== 'object') return false;
+                                const spanStart = span.startMs;
+                                const spanEnd = span.endMs;
+                                if (!isFiniteNumber(spanStart) || !isFiniteNumber(spanEnd)) return false;
+                                if (isFiniteNumber(regionStartMs) && spanEnd <= regionStartMs) return false;
+                                if (isFiniteNumber(regionEndMs) && spanStart >= regionEndMs) return false;
+                                return true;
+                            };
+
+                            if (provenance === 'exact') {
+                                exactSpans.forEach((span) => {
+                                    if (!overlapsRegion(span)) return;
+                                    drawSpan(span, provenance, regionStartMs, regionEndMs);
+                                });
+                                return;
+                            }
+
+                            runtimeSpans.forEach((span) => {
+                                if (!overlapsRegion(span)) return;
+                                drawSpan(span, provenance, regionStartMs, regionEndMs);
+                            });
+                        });
+                    } else {
+                        runtimeSpans.forEach((span) => {
+                            drawSpan(span, 'inferred', undefined, undefined);
+                        });
+                    }
 
                     ctx.restore();
+
+                    // Visible exact-versus-inferred legend: painted only when at
+                    // least one region/span produced a rect, so charts without
+                    // away spans stay pixel-identical. fillText is feature-
+                    // detected so recording/stub contexts never throw.
+                    if (drawnCount > 0 && typeof ctx.fillText === 'function') {
+                        let labels = [];
+                        const provenanceLabels = (() => {
+                            try {
+                                const utils = (typeof viewer.getPresenceUtils === 'function')
+                                    ? viewer.getPresenceUtils() : null;
+                                const candidate = utils && utils.PROVENANCE_LABELS;
+                                return (candidate && typeof candidate === 'object') ? candidate : null;
+                            } catch (err) {
+                                return null;
+                            }
+                        })();
+                        const labelFor = (key, fallback) => {
+                            if (provenanceLabels && typeof provenanceLabels[key] === 'string' && provenanceLabels[key]) {
+                                return provenanceLabels[key];
+                            }
+                            return fallback;
+                        };
+
+                        if (validRegions.length) {
+                            if (drawnProvenances.has('exact')) {
+                                labels.push(labelFor('exact_structuremode', 'exact structuremode'));
+                            }
+                            if (drawnProvenances.has('inferred')) {
+                                labels.push(labelFor('runtime_inferred', 'runtime inferred'));
+                            }
+                        } else {
+                            labels.push(labelFor('runtime_inferred', 'runtime inferred'));
+                        }
+
+                        if (labels.length) {
+                            const legendX = area.left + 8;
+                            let legendY = area.top + 8;
+                            ctx.save();
+                            if (ctx.font !== undefined) ctx.font = '11px sans-serif';
+                            ctx.textAlign = 'left';
+                            ctx.textBaseline = 'top';
+                            ctx.fillStyle = 'rgba(60, 60, 60, 0.85)';
+                            ctx.fillText(labels.join(' · '), legendX, legendY);
+                            legendY += 14;
+                            if (coverage && coverage.mixed && typeof coverage.note === 'string' && coverage.note) {
+                                ctx.fillStyle = 'rgba(90, 90, 90, 0.8)';
+                                ctx.fillText(coverage.note, legendX, legendY);
+                            }
+                            ctx.restore();
+                        }
+                    }
                 } catch (err) {
                     // Never let a rendering hiccup break the chart.
                 }
@@ -1227,7 +1489,7 @@ class NestDataViewer {
     }
 
     handleWorkerMessage(message) {
-        const { type, data, progress, error, aggregationType, stats } = message;
+        const { type, data, progress, error, aggregationType, stats, requestId } = message;
         
         switch (type) {
             case 'progress':
@@ -1241,6 +1503,8 @@ class NestDataViewer {
                     this.mergeOnNextParse = false;
                     this.pendingPresenceEvents = [];
                     this.pendingTraits = {};
+                    this.pendingTraitSnapshots = {};
+                    this.pendingUserMessages = [];
                     this.uploadWarnings = [];
                     this.showError('No valid data found in the file');
                     this.showLoading(false);
@@ -1299,7 +1563,8 @@ class NestDataViewer {
                     setpointEvents: message.setpointEvents || [],
                     presenceSpans: message.presenceSpans || [],
                     presenceEvents: message.presenceEvents || this.presenceEvents || [],
-                    currentTraits: message.currentTraits || this.currentTraits || {}
+                    currentTraits: message.currentTraits || this.currentTraits || {},
+                    traitSnapshots: message.traitSnapshots || this.traitSnapshots || {}
                 });
 
                 // Re-apply the pending range from a unit-toggle rebuild (which
@@ -1336,6 +1601,10 @@ class NestDataViewer {
                 break;
                 
             case 'runtimeAggregated':
+                if (requestId !== undefined && requestId !== null &&
+                    requestId !== this._runtimeAggregationRequestId) {
+                    break;
+                }
                 this.updateRuntimeChartWithData(data, aggregationType);
                 // Gate-2 invariant (a): handling a worker runtimeAggregated
                 // message must never post aggregateRuntime back to the worker
@@ -1350,6 +1619,10 @@ class NestDataViewer {
                 break;
                 
             case 'temperatureAggregated':
+                if (requestId !== undefined && requestId !== null &&
+                    requestId !== this._temperatureAggregationRequestId) {
+                    break;
+                }
                 this.updateCorrelationChartWithData(data, aggregationType);
                 break;
                 
@@ -1524,13 +1797,36 @@ class NestDataViewer {
         return files;
     }
 
-    async readDirectoryHandleFiles(dirHandle) {
+    /**
+     * Recursively collect files from a File System Access API directory
+     * handle. Each collected File carries its full upload-relative path
+     * (root folder name + nested segments + file name) as a non-enumerable
+     * own `__relativePath` property, so downstream classification and trait
+     * provenance can distinguish same-named files in different folders
+     * instead of collapsing to a bare basename. The property survives the
+     * whole upload flow because the same File object references are passed
+     * through handleUploadFiles/prepareUploadInput/prepareFileListUploadInput.
+     */
+    async readDirectoryHandleFiles(dirHandle, prefix = '') {
         const files = [];
+        const dirPath = prefix ? `${prefix}/${dirHandle.name}` : dirHandle.name;
         for await (const entry of dirHandle.values()) {
             if (entry.kind === 'file') {
-                files.push(await entry.getFile());
+                const file = await entry.getFile();
+                const relativePath = `${dirPath}/${entry.name}`;
+                try {
+                    Object.defineProperty(file, '__relativePath', {
+                        value: relativePath,
+                        enumerable: false,
+                        configurable: true,
+                        writable: true
+                    });
+                } catch (err) {
+                    // Non-extensible File object: fall back to the basename label.
+                }
+                files.push(file);
             } else if (entry.kind === 'directory') {
-                const childFiles = await this.readDirectoryHandleFiles(entry);
+                const childFiles = await this.readDirectoryHandleFiles(entry, dirPath);
                 files.push(...childFiles);
             }
         }
@@ -1565,6 +1861,12 @@ class NestDataViewer {
             this.showCoolingTarget = s.showCoolingTarget;
             const el = document.getElementById('showCoolingTarget');
             if (el) el.checked = s.showCoolingTarget;
+        }
+
+        if (typeof s.enableEcoThresholds === 'boolean') {
+            this.showEcoThresholdLines = s.enableEcoThresholds;
+            const el = document.getElementById('enableEcoThresholds');
+            if (el) el.checked = s.enableEcoThresholds;
         }
 
         if (typeof s.showHeatingTarget === 'boolean') {
@@ -1627,7 +1929,9 @@ class NestDataViewer {
 
     hasSessionMetadata() {
         return (Array.isArray(this.presenceEvents) && this.presenceEvents.length > 0)
-            || (this.currentTraits && typeof this.currentTraits === 'object' && Object.keys(this.currentTraits).length > 0);
+            || (this.currentTraits && typeof this.currentTraits === 'object' && Object.keys(this.currentTraits).length > 0)
+            || (this.traitSnapshots && typeof this.traitSnapshots === 'object' && !Array.isArray(this.traitSnapshots) && Object.keys(this.traitSnapshots).length > 0)
+            || (Array.isArray(this.userMessages) && this.userMessages.length > 0);
     }
 
     async persistCurrentData() {
@@ -1661,7 +1965,9 @@ class NestDataViewer {
             basePayload = presenceUtils.serializePersistedState({
                 data: this.data,
                 presenceEvents: this.presenceEvents,
-                currentTraits: this.currentTraits
+                currentTraits: this.currentTraits,
+                traitSnapshots: this.traitSnapshots || {},
+                userMessages: this.userMessages || []
             });
         } else {
             const serialized = this.data.map(record => ({
@@ -1751,10 +2057,26 @@ class NestDataViewer {
                 // version-2 / version-1 handling.
                 if (parsed.version === 2) {
                     const restoredData = await this.restoreVersionTwoPayload(parsed);
+                    // Legacy fallback: pull the normalized snapshot/message
+                    // metadata out of the currentTraits extension keys (when
+                    // present) and keep only the flat trait keys on
+                    // this.currentTraits so the flat contract stays clean.
+                    const fallbackTraits = (parsed.currentTraits && typeof parsed.currentTraits === 'object') ? parsed.currentTraits : {};
+                    const fallbackSnapshots = (fallbackTraits.traitSnapshots && typeof fallbackTraits.traitSnapshots === 'object' && !Array.isArray(fallbackTraits.traitSnapshots))
+                        ? fallbackTraits.traitSnapshots
+                        : {};
+                    const fallbackMessages = Array.isArray(fallbackTraits.userMessages) ? fallbackTraits.userMessages : [];
+                    const flatTraits = {};
+                    Object.keys(fallbackTraits).forEach(key => {
+                        if (key === 'traitSnapshots' || key === 'userMessages' || key === 'traitSnapshotVersion') return;
+                        flatTraits[key] = fallbackTraits[key];
+                    });
                     state = {
                         data: restoredData,
                         presenceEvents: Array.isArray(parsed.presenceEvents) ? parsed.presenceEvents : [],
-                        currentTraits: (parsed.currentTraits && typeof parsed.currentTraits === 'object') ? parsed.currentTraits : {},
+                        currentTraits: flatTraits,
+                        traitSnapshots: fallbackSnapshots,
+                        userMessages: fallbackMessages,
                         migrated: false
                     };
                 } else if (parsed.version === 1 && typeof parsed.text === 'string' && parsed.text.trim()) {
@@ -1762,6 +2084,8 @@ class NestDataViewer {
                         data: this.parseJSONL(parsed.text),
                         presenceEvents: [],
                         currentTraits: {},
+                        traitSnapshots: {},
+                        userMessages: [],
                         migrated: true
                     };
                 } else {
@@ -1770,7 +2094,9 @@ class NestDataViewer {
             }
 
             const hasRestoredMetadata = (Array.isArray(state && state.presenceEvents) && state.presenceEvents.length > 0)
-                || (state && state.currentTraits && typeof state.currentTraits === 'object' && Object.keys(state.currentTraits).length > 0);
+                || (state && state.currentTraits && typeof state.currentTraits === 'object' && Object.keys(state.currentTraits).length > 0)
+                || (state && state.traitSnapshots && typeof state.traitSnapshots === 'object' && !Array.isArray(state.traitSnapshots) && Object.keys(state.traitSnapshots).length > 0)
+                || (state && Array.isArray(state.userMessages) && state.userMessages.length > 0);
 
             if (!state || !Array.isArray(state.data) || (state.data.length === 0 && !hasRestoredMetadata)) {
                 throw new Error('Saved data is empty.');
@@ -1786,6 +2112,9 @@ class NestDataViewer {
                 ? presenceUtils.mergePresenceEvents(state.presenceEvents || [], [])
                 : (Array.isArray(state.presenceEvents) ? state.presenceEvents.slice() : []);
             this.currentTraits = (state.currentTraits && typeof state.currentTraits === 'object') ? state.currentTraits : {};
+            this.traitSnapshots = (state.traitSnapshots && typeof state.traitSnapshots === 'object' && !Array.isArray(state.traitSnapshots)) ? state.traitSnapshots : {};
+            this.userMessages = Array.isArray(state.userMessages) ? state.userMessages : [];
+            this.syncChartExtrasCurrentTraits();
 
             if (state.migrated) {
                 console.info('Migrated legacy saved data to the current session format.');
@@ -1944,7 +2273,9 @@ class NestDataViewer {
             presenceEvents: Array.isArray(this.presenceEvents)
                 ? JSON.parse(JSON.stringify(this.presenceEvents))
                 : [],
-            currentTraits: JSON.parse(JSON.stringify(this.currentTraits || {}))
+            currentTraits: JSON.parse(JSON.stringify(this.currentTraits || {})),
+            traitSnapshots: JSON.parse(JSON.stringify(this.traitSnapshots || {})),
+            userMessages: JSON.parse(JSON.stringify(this.userMessages || []))
         };
 
         this.hideUploadNotice();
@@ -1967,6 +2298,10 @@ class NestDataViewer {
             this.mergeOnNextParse = false;
             this.pendingPresenceEvents = [];
             this.pendingTraits = {};
+            this.pendingTraitSnapshots = {};
+            this.pendingUserMessages = [];
+            this.traitSnapshots = {};
+            this.userMessages = [];
 
             if (this.dataWorker) {
                 this.dataWorker.postMessage({
@@ -1982,6 +2317,9 @@ class NestDataViewer {
                 // Commit the session only after the parsed records validate.
                 this.presenceEvents = [];
                 this.currentTraits = {};
+                this.traitSnapshots = {};
+                this.userMessages = [];
+                this.syncChartExtrasCurrentTraits();
                 this.invalidateSetpointEvents();
                 this.data = this.dedupeHvacRecords(records);
                 this.prepareChartDataFallback();
@@ -1991,8 +2329,13 @@ class NestDataViewer {
             // Restore the previously displayed session metadata; this.data is left untouched.
             this.presenceEvents = previous.presenceEvents;
             this.currentTraits = previous.currentTraits;
+            this.traitSnapshots = previous.traitSnapshots;
+            this.userMessages = previous.userMessages;
             this.pendingPresenceEvents = [];
             this.pendingTraits = {};
+            this.pendingTraitSnapshots = {};
+            this.pendingUserMessages = [];
+            this.syncChartExtrasCurrentTraits();
             this.invalidateSetpointEvents();
             console.error('Error loading sample data:', error);
             this.showError(`Failed to load sample data: ${error.message}`);
@@ -2018,9 +2361,14 @@ class NestDataViewer {
             this.uploadWarnings = uploadInput.warnings || [];
             this.pendingPresenceEvents = uploadInput.presenceEvents || [];
             this.pendingTraits = uploadInput.traits || {};
+            this.pendingTraitSnapshots = uploadInput.traitSnapshots || {};
+            this.pendingUserMessages = uploadInput.userMessages || [];
 
             const hasHvacText = typeof uploadInput.text === 'string' && uploadInput.text.trim().length > 0;
-            const hasMetadata = (this.pendingPresenceEvents.length > 0) || (Object.keys(this.pendingTraits).length > 0);
+            const hasMetadata = (this.pendingPresenceEvents.length > 0)
+                || (Object.keys(this.pendingTraits).length > 0)
+                || (Object.keys(this.pendingTraitSnapshots).length > 0)
+                || (this.pendingUserMessages.length > 0);
 
             if (!hasHvacText && hasMetadata) {
                 // Metadata-only upload (e.g. a standalone structuremode.jsonl or trait
@@ -2059,6 +2407,8 @@ class NestDataViewer {
             this.uploadWarnings = [];
             this.pendingPresenceEvents = [];
             this.pendingTraits = {};
+            this.pendingTraitSnapshots = {};
+            this.pendingUserMessages = [];
         }
     }
 
@@ -2126,6 +2476,9 @@ class NestDataViewer {
         const textParts = [];
         let presenceEvents = [];
         let traits = {};
+        let traitSnapshots = {};
+        let userMessages = [];
+        const traitEntries = [];
         const unknownFiles = [];
         const utils = globalThis.PresenceUtils;
 
@@ -2141,19 +2494,63 @@ class NestDataViewer {
                     presenceEvents = utils.mergePresenceEvents(presenceEvents, utils.parsePresenceEvents(text));
                 }
             } else if (role.startsWith('trait:')) {
-                if (readable && utils && typeof utils.parseTraitSnapshot === 'function') {
-                    const traitKey = role.slice('trait:'.length);
-                    const snapshot = utils.parseTraitSnapshot(text);
-                    if (snapshot && typeof snapshot === 'object') {
-                        traits = Object.assign({}, traits, { [traitKey]: snapshot });
+                // Collect trait entries for batch aggregation so multi-entity /
+                // multi-file provenance (sourcePath, logTime, entityResourceId,
+                // actor metadata) is retained instead of being collapsed by a
+                // per-file parseTraitSnapshot call.
+                if (readable) {
+                    traitEntries.push({ sourcePath: this.getUploadFileLabel(file), text });
+                }
+            } else if (role === 'messageCenter') {
+                if (readable && utils && typeof utils.parseUserMessageCenter === 'function') {
+                    const parsed = utils.parseUserMessageCenter(text, { sourcePath: this.getUploadFileLabel(file) });
+                    if (Array.isArray(parsed)) {
+                        userMessages = userMessages.concat(parsed);
                     }
+                } else if (readable) {
+                    unknownFiles.push(file);
                 }
             } else {
                 unknownFiles.push(file);
             }
         }
 
-        if (!textParts.length && !presenceEvents.length && !Object.keys(traits).length) {
+        // Aggregate all collected trait entries once (metadata-preserving path).
+        // In degraded environments where collectTraitSnapshots is unavailable,
+        // fall back to the previous per-file parseTraitSnapshot behavior.
+        // Do NOT pass a wall-clock referenceTime here: trait log_time values in
+        // real Takeout exports legitimately predate the upload by months or years
+        // (e.g. a 2024 archive, or a fresh export whose EcoModeState/Settings/
+        // StructureMode trait last changed long ago). presenceUtils.isStalePlaceholderTimestamp
+        // treats any timestamp more than one year before a supplied referenceTime
+        // as stale, so feeding Date.now() would make deriveFlatTraits drop
+        // ecoModeState, targetTemperatureSettings, setPointScheduleSettings and
+        // structureMode from currentTraits for realistic historical exports, and
+        // would make date-based test fixtures rot once the clock advances. Trait
+        // staleness is derived solely from the canonical 2022-era placeholder cutoff.
+        if (traitEntries.length > 0) {
+            if (utils && typeof utils.collectTraitSnapshots === 'function') {
+                traitSnapshots = utils.collectTraitSnapshots(traitEntries);
+                if (utils && typeof utils.deriveFlatTraits === 'function') {
+                    traits = utils.deriveFlatTraits(traitSnapshots);
+                } else {
+                    traits = this.deriveFlatTraitsFromSnapshots(traitSnapshots);
+                }
+            } else if (utils && typeof utils.parseTraitSnapshot === 'function') {
+                for (const entry of traitEntries) {
+                    const role = this.classifyTakeoutFile(entry.sourcePath);
+                    if (!role.startsWith('trait:')) continue;
+                    const traitKey = role.slice('trait:'.length);
+                    const snapshot = utils.parseTraitSnapshot(entry.text);
+                    if (snapshot && typeof snapshot === 'object') {
+                        traits = Object.assign({}, traits, { [traitKey]: snapshot });
+                    }
+                }
+            }
+        }
+
+        if (!textParts.length && !presenceEvents.length && !Object.keys(traits).length
+            && !Object.keys(traitSnapshots).length && !userMessages.length) {
             throw new Error('No readable JSONL content was found in the selected files.');
         }
 
@@ -2161,7 +2558,9 @@ class NestDataViewer {
             text: textParts.join('\n'),
             warnings: this.buildUnsupportedFileWarnings([...unsupportedFiles, ...unknownFiles]),
             presenceEvents,
-            traits
+            traits,
+            traitSnapshots,
+            userMessages
         };
     }
 
@@ -2187,6 +2586,9 @@ class NestDataViewer {
         const textParts = [];
         let presenceEvents = [];
         let traits = {};
+        let traitSnapshots = {};
+        let userMessages = [];
+        const traitEntries = [];
         const unknownEntries = [];
         const utils = globalThis.PresenceUtils;
 
@@ -2202,19 +2604,63 @@ class NestDataViewer {
                     presenceEvents = utils.mergePresenceEvents(presenceEvents, utils.parsePresenceEvents(text));
                 }
             } else if (role.startsWith('trait:')) {
-                if (readable && utils && typeof utils.parseTraitSnapshot === 'function') {
-                    const traitKey = role.slice('trait:'.length);
-                    const snapshot = utils.parseTraitSnapshot(text);
-                    if (snapshot && typeof snapshot === 'object') {
-                        traits = Object.assign({}, traits, { [traitKey]: snapshot });
+                // Collect trait entries for batch aggregation so multi-entity /
+                // multi-file provenance (sourcePath, logTime, entityResourceId,
+                // actor metadata) is retained instead of being collapsed by a
+                // per-file parseTraitSnapshot call.
+                if (readable) {
+                    traitEntries.push({ sourcePath: entry.name, text });
+                }
+            } else if (role === 'messageCenter') {
+                if (readable && utils && typeof utils.parseUserMessageCenter === 'function') {
+                    const parsed = utils.parseUserMessageCenter(text, { sourcePath: entry.name });
+                    if (Array.isArray(parsed)) {
+                        userMessages = userMessages.concat(parsed);
                     }
+                } else if (readable) {
+                    unknownEntries.push(entry);
                 }
             } else {
                 unknownEntries.push(entry);
             }
         }
 
-        if (!textParts.length && !presenceEvents.length && !Object.keys(traits).length) {
+        // Aggregate all collected trait entries once (metadata-preserving path).
+        // In degraded environments where collectTraitSnapshots is unavailable,
+        // fall back to the previous per-file parseTraitSnapshot behavior.
+        // Do NOT pass a wall-clock referenceTime here: trait log_time values in
+        // real Takeout exports legitimately predate the upload by months or years
+        // (e.g. a 2024 archive, or a fresh export whose EcoModeState/Settings/
+        // StructureMode trait last changed long ago). presenceUtils.isStalePlaceholderTimestamp
+        // treats any timestamp more than one year before a supplied referenceTime
+        // as stale, so feeding Date.now() would make deriveFlatTraits drop
+        // ecoModeState, targetTemperatureSettings, setPointScheduleSettings and
+        // structureMode from currentTraits for realistic historical exports, and
+        // would make date-based test fixtures rot once the clock advances. Trait
+        // staleness is derived solely from the canonical 2022-era placeholder cutoff.
+        if (traitEntries.length > 0) {
+            if (utils && typeof utils.collectTraitSnapshots === 'function') {
+                traitSnapshots = utils.collectTraitSnapshots(traitEntries);
+                if (utils && typeof utils.deriveFlatTraits === 'function') {
+                    traits = utils.deriveFlatTraits(traitSnapshots);
+                } else {
+                    traits = this.deriveFlatTraitsFromSnapshots(traitSnapshots);
+                }
+            } else if (utils && typeof utils.parseTraitSnapshot === 'function') {
+                for (const entry of traitEntries) {
+                    const role = this.classifyTakeoutFile(entry.sourcePath);
+                    if (!role.startsWith('trait:')) continue;
+                    const traitKey = role.slice('trait:'.length);
+                    const snapshot = utils.parseTraitSnapshot(entry.text);
+                    if (snapshot && typeof snapshot === 'object') {
+                        traits = Object.assign({}, traits, { [traitKey]: snapshot });
+                    }
+                }
+            }
+        }
+
+        if (!textParts.length && !presenceEvents.length && !Object.keys(traits).length
+            && !Object.keys(traitSnapshots).length && !userMessages.length) {
             throw new Error('No readable JSONL content was found in the zip archive.');
         }
 
@@ -2226,8 +2672,36 @@ class NestDataViewer {
             text: textParts.join('\n'),
             warnings: this.buildUnsupportedFileWarnings(unsupported.map(entry => ({ name: entry.name }))),
             presenceEvents,
-            traits
+            traits,
+            traitSnapshots,
+            userMessages
         };
+    }
+
+    /**
+     * Degraded-environment fallback for utils.deriveFlatTraits: derive the
+     * backward-compatible flat { traitKey: payload } map from a snapshot map
+     * produced by collectTraitSnapshots. Only available, non-stale buckets
+     * with a non-empty payload are exposed, so empty {} payloads and stale
+     * 2022 placeholders are never surfaced as current truth.
+     */
+    deriveFlatTraitsFromSnapshots(traitSnapshots) {
+        const flat = {};
+        if (!traitSnapshots || typeof traitSnapshots !== 'object' || Array.isArray(traitSnapshots)) {
+            return flat;
+        }
+        Object.keys(traitSnapshots).forEach(traitKey => {
+            const bucket = traitSnapshots[traitKey];
+            if (!bucket || typeof bucket !== 'object') return;
+            if (bucket.available !== true || bucket.stale === true) return;
+            const latest = bucket.latest;
+            if (!latest || typeof latest !== 'object') return;
+            const payload = latest.payload;
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+            if (Object.keys(payload).length === 0) return;
+            flat[traitKey] = payload;
+        });
+        return flat;
     }
 
     prioritizeRuntimeFiles(files) {
@@ -2242,9 +2716,53 @@ class NestDataViewer {
 
     classifyTakeoutFile(fileName) {
         if (typeof fileName !== 'string' || !fileName) return 'unknown';
+
         const normalized = fileName.replace(/\\/g, '/');
         const segments = normalized.split('/');
         const basename = (segments[segments.length - 1] || '').toLowerCase();
+
+        // Demo-style runtime exports (e.g. HvacRuntime_demo.jsonl) are HVAC
+        // data even though the shared suffix classifier only matches the
+        // exact 'hvacruntime.jsonl' suffix.
+        if (/^hvacruntime[_-][^/]*\.jsonl$/.test(basename)) return 'hvac';
+
+        // Delegate to the shared suffix classifier when available so every
+        // registry trait, folder-segment role, hvac, and presence file routes
+        // consistently with the rest of the app.
+        const utils = this.getPresenceUtils();
+        const classify = utils && typeof utils.classifyTraitFileName === 'function'
+            ? utils.classifyTraitFileName
+            : null;
+        if (classify) {
+            let classification = null;
+            try {
+                classification = classify.call(utils, fileName);
+            } catch (err) {
+                classification = null;
+            }
+            if (classification && typeof classification === 'object') {
+                switch (classification.role) {
+                    case 'trait':
+                        return classification.traitKey ? 'trait:' + classification.traitKey : 'unknown';
+                    case 'hvac':
+                        return 'hvac';
+                    case 'presence':
+                        return 'presence';
+                    case 'messageCenter':
+                        return 'messageCenter';
+                    case 'geofenceSnapshot':
+                        return 'geofenceSnapshot';
+                    case 'partnerProgramData':
+                        return 'partnerProgramData';
+                    default:
+                        return 'unknown';
+                }
+            }
+        }
+
+        // Defensive local fallback: only used when PresenceUtils (or its
+        // classifyTraitFileName helper) is unavailable, so the viewer still
+        // routes the core Takeout files if the helper module failed to load.
         const lowerPath = normalized.toLowerCase();
 
         if (basename.endsWith('hvacruntime.jsonl')) return 'hvac';
@@ -2259,7 +2777,11 @@ class NestDataViewer {
     }
 
     getUploadFileLabel(file) {
-        return file?.webkitRelativePath || file?.name || '';
+        // webkitRelativePath first (hidden webkitdirectory input path), then
+        // the directory-handle relative path attached by
+        // readDirectoryHandleFiles, then a plain relativePath record field,
+        // then the bare name (single-file uploads keep working unchanged).
+        return file?.webkitRelativePath || file?.__relativePath || file?.relativePath || file?.name || '';
     }
 
     buildUnsupportedFileWarnings(files) {
@@ -2387,6 +2909,19 @@ class NestDataViewer {
             }
         }
         const optionalTemp = (value) => (value === null || value === undefined) ? null : this.getTemperatureForDisplay(value);
+        // Optional numeric source fields: pass through only finite numbers
+        // (or non-empty numeric strings coerced to finite numbers), never
+        // fabricating a default such as 0 when the source lacks the field.
+        const optionalNumber = (value) => {
+            if (typeof value === 'number') {
+                return isFinite(value) ? value : null;
+            }
+            if (typeof value === 'string' && value.trim() !== '') {
+                const parsed = Number(value);
+                return isFinite(parsed) ? parsed : null;
+            }
+            return null;
+        };
         return {
             x: d.timestamp,
             // Preserve the raw record's own interval so prepared points keep
@@ -2409,7 +2944,25 @@ class NestDataViewer {
             schedHeatingTarget: optionalTemp(d.sched_heating_target),
             schedCoolingTarget: optionalTemp(d.sched_cooling_target),
             awayHeatingTemp: optionalTemp(d.away_heating_temp),
-            awayCoolingTemp: optionalTemp(d.away_cooling_temp)
+            awayCoolingTemp: optionalTemp(d.away_cooling_temp),
+            weatherHumidity: optionalNumber(d.weather_humidity),
+            weatherTemp: optionalNumber(d.weather_temp),
+            heatStage1Time: optionalNumber(d.heat_stage1_time),
+            heatStage2Time: optionalNumber(d.heat_stage2_time),
+            heatStage3Time: optionalNumber(d.heat_stage3_time),
+            coolStage1Time: optionalNumber(d.cool_stage1_time),
+            coolStage2Time: optionalNumber(d.cool_stage2_time),
+            coolStage3Time: optionalNumber(d.cool_stage3_time),
+            auxHeatTime: optionalNumber(d.aux_heat_time),
+            emergencyHeatTime: optionalNumber(d.emergency_heat_time),
+            altHeat1Time: optionalNumber(d.alt_heat1_time),
+            altHeat2Time: optionalNumber(d.alt_heat2_time),
+            fanTime: optionalNumber(d.fan_time),
+            airwaveTime: optionalNumber(d.airwave_time),
+            offModeTime: optionalNumber(d.off_mode_time),
+            heatModeTime: optionalNumber(d.heat_mode_time),
+            coolModeTime: optionalNumber(d.cool_mode_time),
+            heatcoolModeTime: optionalNumber(d.heatcool_mode_time)
         };
     }
 
@@ -2425,6 +2978,74 @@ class NestDataViewer {
     //  - currentTraits: passed through unchanged.
     // Missing/NaN bounds are treated as open (no filtering), and a missing
     // this.chartExtras degrades safely to empty arrays.
+    // Range-annotates the trait context without mutating the provider's
+    // object: every top-level entry object is shallow-cloned and gains an
+    // `inRange` boolean that is true only when the entry carries a finite
+    // timestamp inside the active finite range bounds. Non-entry fields
+    // (e.g. the `source` string) are preserved verbatim. Never throws.
+    _annotateTraitContextInRange(context, startMs, endMs) {
+        const annotated = {};
+        if (!context || typeof context !== 'object' || Array.isArray(context)) {
+            return annotated;
+        }
+        const hasStart = typeof startMs === 'number' && isFinite(startMs);
+        const hasEnd = typeof endMs === 'number' && isFinite(endMs);
+        let keys = [];
+        try {
+            keys = Object.keys(context);
+        } catch (err) {
+            keys = [];
+        }
+        for (const key of keys) {
+            let value;
+            try {
+                value = context[key];
+            } catch (err) {
+                continue;
+            }
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                let entryMs = null;
+                if (typeof value.timestampMs === 'number' && isFinite(value.timestampMs)) {
+                    entryMs = value.timestampMs;
+                } else if (typeof value.timestampIso === 'string' && value.timestampIso) {
+                    const parsed = Date.parse(value.timestampIso);
+                    if (!isNaN(parsed)) entryMs = parsed;
+                }
+                let inRange = false;
+                if (entryMs !== null && (hasStart || hasEnd)) {
+                    inRange = true;
+                    if (hasStart && entryMs < startMs) inRange = false;
+                    if (hasEnd && entryMs > endMs) inRange = false;
+                }
+                annotated[key] = Object.assign({}, value, { inRange });
+            } else {
+                annotated[key] = value;
+            }
+        }
+        return annotated;
+    }
+
+    // Null-safe bridge from the trait context provider to a range-annotated
+    // traitContext key. Degrades to {} when the provider is missing/throws.
+    _deriveTraitContextForRange(startMs, endMs) {
+        let context = null;
+        try {
+            context = (typeof this.getCurrentTraitContext === 'function')
+                ? this.getCurrentTraitContext()
+                : null;
+        } catch (err) {
+            context = null;
+        }
+        if (!context || typeof context !== 'object' || Array.isArray(context)) {
+            return {};
+        }
+        try {
+            return this._annotateTraitContextInRange(context, startMs, endMs);
+        } catch (err) {
+            return {};
+        }
+    }
+
     filterDerivedExtras(startMs, endMs) {
         const extras = this.chartExtras || {};
         const setpointEvents = Array.isArray(extras.setpointEvents) ? extras.setpointEvents : [];
@@ -2433,23 +3054,63 @@ class NestDataViewer {
         const currentTraits = (extras.currentTraits && typeof extras.currentTraits === 'object')
             ? extras.currentTraits
             : {};
+        const traitSnapshots = (extras.traitSnapshots && typeof extras.traitSnapshots === 'object' && !Array.isArray(extras.traitSnapshots))
+            ? extras.traitSnapshots
+            : {};
+        let messageCenterNotifications = Array.isArray(extras.messageCenterNotifications)
+            ? extras.messageCenterNotifications
+            : null;
+        if (messageCenterNotifications === null) {
+            try {
+                messageCenterNotifications = this.buildMessageCenterNotifications();
+            } catch (error) {
+                messageCenterNotifications = [];
+            }
+        }
 
         const hasStart = typeof startMs === 'number' && isFinite(startMs);
         const hasEnd = typeof endMs === 'number' && isFinite(endMs);
 
-        // Open/unbounded range: pass everything through (spans unclipped).
-        // Each array is returned as a fresh copy via slice(), so the derived
-        // view never aliases the installed chartExtras arrays (consumers may
-        // mutate it without touching the full bundle). currentTraits is
-        // passed through by reference by design (identity-preserved).
-        if (!hasStart && !hasEnd) {
-            return {
-                setpointEvents: setpointEvents.slice(),
-                presenceSpans: presenceSpans.slice(),
-                presenceEvents: presenceEvents.slice(),
-                currentTraits: currentTraits
+        // Exact presence spans are always derived from the FULL-bundle
+        // presence events (never the filtered array) and clipped to the
+        // active range. Degrades to empty/neutral on missing helpers or
+        // malformed input.
+        const neutralCoverage = () => ({ regions: [], mixed: false, note: '' });
+        const deriveExactCoverage = (clippedPresenceSpans) => {
+            const rangeOpts = {
+                rangeStart: hasStart ? startMs : undefined,
+                rangeEnd: hasEnd ? endMs : undefined
             };
-        }
+            let utils = null;
+            try {
+                utils = this.getPresenceUtils();
+            } catch (err) {
+                utils = null;
+            }
+            let exactSpans = [];
+            if (utils && typeof utils.buildExactPresenceSpans === 'function') {
+                try {
+                    const exactResult = utils.buildExactPresenceSpans(presenceEvents, rangeOpts);
+                    if (exactResult && Array.isArray(exactResult.spans)) {
+                        exactSpans = exactResult.spans;
+                    }
+                } catch (err) {
+                    exactSpans = [];
+                }
+            }
+            let coverage = neutralCoverage();
+            if (utils && typeof utils.describePresenceCoverage === 'function') {
+                try {
+                    const coverageResult = utils.describePresenceCoverage(exactSpans, clippedPresenceSpans, rangeOpts);
+                    if (coverageResult && typeof coverageResult === 'object') {
+                        coverage = coverageResult;
+                    }
+                } catch (err) {
+                    coverage = neutralCoverage();
+                }
+            }
+            return { exactPresenceSpans: exactSpans, presenceCoverage: coverage };
+        };
 
         const toEventMs = (event) => {
             if (!event || typeof event !== 'object') return null;
@@ -2465,6 +3126,201 @@ class NestDataViewer {
             }
             return null;
         };
+
+        // Out-of-band per-event provenance/actor annotations, index-aligned
+        // with the returned event arrays. Event objects themselves are never
+        // touched. Never throws; degrades to all-null annotations.
+        const buildEventAnnotations = (events) => {
+            const fallbackLabels = {
+                exact_structuremode: 'exact structuremode',
+                runtime_inferred: 'runtime inferred',
+                trait_snapshot_latest: 'trait snapshot (latest)',
+                utility_seasonal_savings: 'utility/seasonal savings',
+                app_notification: 'app notification'
+            };
+            let provenanceLabels = fallbackLabels;
+            try {
+                const utils = this.getPresenceUtils();
+                const labels = utils && utils.PROVENANCE_LABELS;
+                if (labels && typeof labels === 'object') {
+                    provenanceLabels = Object.assign({}, fallbackLabels, labels);
+                }
+            } catch (err) {
+                provenanceLabels = fallbackLabels;
+            }
+            const labelFor = (key) => {
+                const value = provenanceLabels[key];
+                return (typeof value === 'string' && value)
+                    ? value
+                    : (fallbackLabels[key] || '');
+            };
+
+            let tolerance = null;
+            try {
+                if (typeof this.traitContextMatchToleranceMs === 'number' && isFinite(this.traitContextMatchToleranceMs)) {
+                    tolerance = this.traitContextMatchToleranceMs;
+                } else if (extras && typeof extras.matchToleranceMs === 'number' && isFinite(extras.matchToleranceMs)) {
+                    tolerance = extras.matchToleranceMs;
+                } else if (typeof NestDataViewer !== 'undefined' && NestDataViewer
+                    && typeof NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS === 'number'
+                    && isFinite(NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS)) {
+                    tolerance = NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS;
+                }
+            } catch (err) {
+                tolerance = null;
+            }
+
+            const normalizeMarker = (marker) => {
+                if (typeof marker !== 'string') return null;
+                const trimmed = marker.trim();
+                if (!trimmed) return null;
+                const normalized = trimmed.toLowerCase().replace(/[\s\-/()]+/g, '_').replace(/^_+|_+$/g, '');
+                const keys = Object.keys(provenanceLabels);
+                for (const key of keys) {
+                    if (normalized === key.toLowerCase()) return key;
+                }
+                for (const key of keys) {
+                    const label = labelFor(key);
+                    if (label && label.toLowerCase() === trimmed.toLowerCase()) return key;
+                }
+                const aliases = {
+                    exact: 'exact_structuremode',
+                    exact_structuremode: 'exact_structuremode',
+                    structuremode: 'exact_structuremode',
+                    structure_mode: 'exact_structuremode',
+                    runtime: 'runtime_inferred',
+                    inferred: 'runtime_inferred',
+                    runtime_inferred: 'runtime_inferred',
+                    inferred_runtime: 'runtime_inferred',
+                    trait_snapshot: 'trait_snapshot_latest',
+                    trait_snapshot_latest: 'trait_snapshot_latest',
+                    latest_trait_snapshot: 'trait_snapshot_latest',
+                    utility_seasonal_savings: 'utility_seasonal_savings',
+                    utility_seasonal: 'utility_seasonal_savings',
+                    utility_savings: 'utility_seasonal_savings',
+                    seasonal_savings: 'utility_seasonal_savings',
+                    eco_away: 'utility_seasonal_savings',
+                    eco: 'utility_seasonal_savings',
+                    away: 'utility_seasonal_savings',
+                    app_notification: 'app_notification',
+                    app_notification_row: 'app_notification',
+                    app: 'app_notification',
+                    notification: 'app_notification'
+                };
+                return aliases[normalized] || null;
+            };
+
+            const hasStructureMode = (event) => {
+                if (!event || typeof event !== 'object') return false;
+                const candidates = [event.structureMode, event.mode, event.structure_mode];
+                for (const candidate of candidates) {
+                    if (typeof candidate === 'string' && candidate.trim()) return true;
+                    if (typeof candidate === 'number' && isFinite(candidate)) return true;
+                    if (typeof candidate === 'boolean') return true;
+                }
+                return false;
+            };
+
+            const annotate = (event) => {
+                const annotation = {
+                    provenance: null,
+                    provenanceLabel: null,
+                    actor: null,
+                    actorLabel: null,
+                    method: null,
+                    matchedTraitKey: null
+                };
+                try {
+                    if (!event || typeof event !== 'object') {
+                        return annotation;
+                    }
+                        const marker = (event.provenance !== undefined && event.provenance !== null)
+                        ? event.provenance
+                        : ((event.provenanceKey !== undefined && event.provenanceKey !== null)
+                            ? event.provenanceKey
+                            : event.source);
+                    let provenance = normalizeMarker(marker);
+                    if (!provenance) {
+                        provenance = hasStructureMode(event) ? 'exact_structuremode' : 'runtime_inferred';
+                    }
+                    annotation.provenance = provenance;
+                    annotation.provenanceLabel = labelFor(provenance);
+
+                    const ms = toEventMs(event);
+                    if (ms !== null && typeof this.matchTraitActorForTimestamp === 'function') {
+                        const descriptor = this.matchTraitActorForTimestamp(ms, tolerance);
+                        if (descriptor && typeof descriptor === 'object') {
+                            annotation.actor = (descriptor.actor !== undefined) ? descriptor.actor : null;
+                            annotation.actorLabel = (typeof descriptor.actorLabel === 'string' && descriptor.actorLabel)
+                                ? descriptor.actorLabel
+                                : null;
+                            annotation.method = (descriptor.method !== undefined) ? descriptor.method : null;
+                            const matchedKey = (typeof descriptor.traitKey === 'string' && descriptor.traitKey)
+                                ? descriptor.traitKey
+                                : ((typeof descriptor.matchedTraitKey === 'string' && descriptor.matchedTraitKey)
+                                    ? descriptor.matchedTraitKey : null);
+                            annotation.matchedTraitKey = matchedKey;
+                        }
+                    }
+                } catch (err) {
+                    // Degrade to whatever null-safe fields were already set.
+                }
+                return annotation;
+            };
+
+            const list = Array.isArray(events) ? events : [];
+            const result = [];
+            // Matching each event by recomputing trait descriptors used to
+            // be O(events × trait snapshots) and blocked initial load on full
+            // exports. Resolve descriptors once for the whole annotation pass;
+            // matchTraitActorForTimestamp() reuses this cache when present.
+            const hadDescriptorCache = Object.prototype.hasOwnProperty.call(
+                this, '_eventAnnotationTraitDescriptors');
+            const previousDescriptorCache = this._eventAnnotationTraitDescriptors;
+            try {
+                this._eventAnnotationTraitDescriptors = this.collectTraitContextDescriptors();
+            } catch (err) {
+                this._eventAnnotationTraitDescriptors = [];
+            }
+            try {
+                for (const event of list) {
+                    result.push(annotate(event));
+                }
+            } finally {
+                if (hadDescriptorCache) {
+                    this._eventAnnotationTraitDescriptors = previousDescriptorCache;
+                } else {
+                    delete this._eventAnnotationTraitDescriptors;
+                }
+            }
+            return result;
+        };
+
+        // Open/unbounded range: pass everything through (spans unclipped).
+        // Each array is returned as a fresh copy via slice(), so the derived
+        // view never aliases the installed chartExtras arrays (consumers may
+        // mutate it without touching the full bundle). currentTraits is
+        // passed through by reference by design (identity-preserved).
+        if (!hasStart && !hasEnd) {
+            const openSpans = presenceSpans.slice();
+            const openSetpoints = setpointEvents.slice();
+            const openPresenceEvents = presenceEvents.slice();
+            const openNotifications = messageCenterNotifications.slice();
+            const openExact = deriveExactCoverage(openSpans);
+            return {
+                setpointEvents: openSetpoints,
+                presenceSpans: openSpans,
+                presenceEvents: openPresenceEvents,
+                setpointEventAnnotations: buildEventAnnotations(openSetpoints),
+                presenceEventAnnotations: buildEventAnnotations(openPresenceEvents),
+                currentTraits: currentTraits,
+                traitSnapshots: traitSnapshots,
+                messageCenterNotifications: openNotifications,
+                exactPresenceSpans: openExact.exactPresenceSpans,
+                presenceCoverage: openExact.presenceCoverage,
+                traitContext: this._deriveTraitContextForRange(undefined, undefined)
+            };
+        }
 
         const inRange = (ms) => {
             if (ms === null) return false;
@@ -2495,12 +3351,26 @@ class NestDataViewer {
         }
 
         const filteredPresenceEvents = presenceEvents.filter(event => inRange(toEventMs(event)));
+        const filteredNotifications = messageCenterNotifications.filter((entry) => {
+            if (!entry || typeof entry !== 'object') return false;
+            const ms = entry.timestampMs;
+            if (typeof ms !== 'number' || !isFinite(ms)) return true;
+            return inRange(ms);
+        });
 
+        const boundedExact = deriveExactCoverage(clippedSpans);
         return {
             setpointEvents: filteredSetpoints,
             presenceSpans: clippedSpans,
             presenceEvents: filteredPresenceEvents,
-            currentTraits: currentTraits
+            setpointEventAnnotations: buildEventAnnotations(filteredSetpoints),
+            presenceEventAnnotations: buildEventAnnotations(filteredPresenceEvents),
+            currentTraits: currentTraits,
+            traitSnapshots: traitSnapshots,
+            messageCenterNotifications: filteredNotifications,
+            exactPresenceSpans: boundedExact.exactPresenceSpans,
+            presenceCoverage: boundedExact.presenceCoverage,
+            traitContext: this._deriveTraitContextForRange(startMs, endMs)
         };
     }
 
@@ -2523,14 +3393,28 @@ class NestDataViewer {
     // Consumers of the derived arrays should read this getter: the filtered
     // bundle while a date range is active, the full bundle otherwise.
     get activeChartExtras() {
-        if (this.activeDateRange || this.derivedExtrasFiltered) {
-            return this.filteredChartExtras || this.chartExtras || {
-                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
-            };
-        }
-        return this.chartExtras || {
-            setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+        const ensureTraitSnapshots = (bundle) => {
+            if (!bundle || typeof bundle !== 'object') return bundle;
+            if (!bundle.traitSnapshots || typeof bundle.traitSnapshots !== 'object' || Array.isArray(bundle.traitSnapshots)) {
+                bundle.traitSnapshots = {};
+            }
+            if (!Array.isArray(bundle.messageCenterNotifications)) {
+                try {
+                    bundle.messageCenterNotifications = this.buildMessageCenterNotifications();
+                } catch (err) {
+                    bundle.messageCenterNotifications = [];
+                }
+            }
+            return bundle;
         };
+        if (this.activeDateRange || this.derivedExtrasFiltered) {
+            return ensureTraitSnapshots(this.filteredChartExtras || this.chartExtras || {
+                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+            });
+        }
+        return ensureTraitSnapshots(this.chartExtras || {
+            setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+        });
     }
 
     // Window spanned by the available HVAC records: first/last record
@@ -2566,6 +3450,61 @@ class NestDataViewer {
         return { startMs, endMs };
     }
 
+    // Normalize imported message-center entries into the compact notification
+    // shape exposed on the chart extras bundle. Uses the already-normalized
+    // records in this.userMessages (from utils.parseUserMessageCenter) and
+    // never re-parses raw files. Untimestamped entries are preserved in the
+    // list; marker consumers drop them because their timestampMs is null.
+    buildMessageCenterNotifications(userMessages = this.userMessages) {
+        const list = Array.isArray(userMessages) ? userMessages : [];
+        const notifications = [];
+        const pickString = (obj, keys) => {
+            for (const key of keys) {
+                const value = obj && obj[key];
+                if (typeof value === 'string' && value.trim()) return value.trim();
+            }
+            return '';
+        };
+        const toMs = (value) => {
+            if (typeof value === 'number' && isFinite(value)) return value;
+            if (typeof value === 'string' && value) {
+                const parsed = Date.parse(value);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        for (const message of list) {
+            if (!message || typeof message !== 'object' || Array.isArray(message)) continue;
+            let timestampMs = (typeof message.timestampMs === 'number' && isFinite(message.timestampMs))
+                ? message.timestampMs
+                : toMs(message.timestamp);
+            if (timestampMs === null) timestampMs = null;
+            const key = (typeof message.key === 'string') ? message.key : '';
+            const title = pickString(message, ['title', 'subject', 'name']) || key || 'Message center notification';
+            const text = pickString(message, ['text', 'message', 'body']) || title;
+            const kind = pickString(message, ['kind', 'type', 'category']) || key || 'message center';
+            let timestamp = null;
+            if (timestampMs !== null) {
+                try {
+                    timestamp = new Date(timestampMs).toISOString();
+                } catch (err) {
+                    timestamp = (typeof message.timestamp === 'string') ? message.timestamp : null;
+                }
+            } else if (typeof message.timestamp === 'string' && message.timestamp) {
+                timestamp = message.timestamp;
+            }
+            notifications.push({
+                timestampMs: timestampMs,
+                timestamp: timestamp,
+                title: title,
+                text: text,
+                kind: kind,
+                source: 'message center'
+            });
+        }
+        return notifications;
+    }
+
     buildChartExtras(records = this.data) {
         let setpointEvents = [];
         let presenceSpans = [];
@@ -2587,14 +3526,101 @@ class NestDataViewer {
             setpointEvents = [];
             presenceSpans = [];
         }
+        let provenanceRows = [];
+        try {
+            const utils = this.getPresenceUtils();
+            if (utils && typeof utils.buildProvenanceEventRows === 'function') {
+                const rows = utils.buildProvenanceEventRows({
+                    traitSnapshots: this.traitSnapshots || {},
+                    presenceEvents: this.presenceEvents || [],
+                    records,
+                    rangeStart: undefined,
+                    rangeEnd: undefined
+                });
+                if (Array.isArray(rows)) {
+                    provenanceRows = rows;
+                }
+            }
+        } catch (error) {
+            provenanceRows = [];
+        }
         if (setpointEvents.length === 0 && Array.isArray(this.setpointEvents)) {
             setpointEvents = this.setpointEvents;
+        }
+        if (provenanceRows.length > 0) {
+            try {
+                const toMs = (event) => {
+                    if (!event || typeof event !== 'object') return null;
+                    if (typeof event.timestampMs === 'number' && isFinite(event.timestampMs)) {
+                        return event.timestampMs;
+                    }
+                    if (typeof event.timestamp === 'number' && isFinite(event.timestamp)) {
+                        return event.timestamp;
+                    }
+                    if (typeof event.timestamp === 'string' && event.timestamp) {
+                        const parsed = Date.parse(event.timestamp);
+                        return isNaN(parsed) ? null : parsed;
+                    }
+                    return null;
+                };
+                const rowKey = (event) => {
+                    const ms = toMs(event);
+                    if (ms === null) return null;
+                    const field = (typeof event.field === 'string') ? event.field : '';
+                    const prov = (typeof event.provenance === 'string' && event.provenance)
+                        ? event.provenance
+                        : ((typeof event.provenanceKey === 'string' && event.provenanceKey)
+                            ? event.provenanceKey : '');
+                    return ms + '|' + field + '|' + prov;
+                };
+                const merged = setpointEvents.slice();
+                const seenRows = new Set();
+                const seenKeys = new Set();
+                for (const existing of merged) {
+                    if (!existing || typeof existing !== 'object') continue;
+                    seenRows.add(existing);
+                    const key = rowKey(existing);
+                    if (key !== null) seenKeys.add(key);
+                }
+                for (const row of provenanceRows) {
+                    if (!row || typeof row !== 'object') continue;
+                    if (seenRows.has(row)) continue;
+                    const key = rowKey(row);
+                    if (key !== null && seenKeys.has(key)) continue;
+                    seenRows.add(row);
+                    if (key !== null) seenKeys.add(key);
+                    merged.push(row);
+                }
+                const decorated = merged.map((event, index) => ({
+                    event,
+                    index,
+                    ms: toMs(event)
+                }));
+                decorated.sort((a, b) => {
+                    const aHas = a.ms !== null;
+                    const bHas = b.ms !== null;
+                    if (aHas && bHas && a.ms !== b.ms) return a.ms - b.ms;
+                    if (aHas !== bHas) return aHas ? -1 : 1;
+                    return a.index - b.index;
+                });
+                setpointEvents = decorated.map((entry) => entry.event);
+            } catch (error) {
+                // Degrade to the existing derived rows only.
+            }
+        }
+        let messageCenterNotifications = [];
+        try {
+            messageCenterNotifications = this.buildMessageCenterNotifications();
+        } catch (error) {
+            messageCenterNotifications = [];
         }
         return {
             setpointEvents: setpointEvents,
             presenceSpans: presenceSpans,
             presenceEvents: this.presenceEvents || [],
-            currentTraits: this.currentTraits || {}
+            currentTraits: this.currentTraits || {},
+            traitSnapshots: this.traitSnapshots || {},
+            messageCenterNotifications: messageCenterNotifications
         };
     }
 
@@ -2644,11 +3670,163 @@ class NestDataViewer {
                 nextTraits[key] = value;
             }
         });
-        this.currentTraits = nextTraits;
+
+        // Merge the normalized trait snapshot map. Full (replace) uploads drop
+        // the previous buckets; merge uploads union them. In degraded
+        // environments without mergeTraitSnapshots, fall back to a shallow
+        // Object.assign-style merge/replace of the snapshot map.
+        const pendingTraitSnapshots = (this.pendingTraitSnapshots && typeof this.pendingTraitSnapshots === 'object' && !Array.isArray(this.pendingTraitSnapshots))
+            ? this.pendingTraitSnapshots
+            : {};
+        const existingTraitSnapshots = (this.traitSnapshots && typeof this.traitSnapshots === 'object' && !Array.isArray(this.traitSnapshots))
+            ? this.traitSnapshots
+            : {};
+        // Merge-mode uploads seed the candidate map with buckets derived from
+        // the live legacy flat traits (same prescription as the restore path);
+        // full-replace uploads keep dropping previous buckets entirely.
+        const seededTraitSnapshots = (mergeIntoExisting && utils && typeof utils.seedTraitSnapshotsWithFlatTraits === 'function')
+            ? utils.seedTraitSnapshotsWithFlatTraits(this.currentTraits, existingTraitSnapshots)
+            : existingTraitSnapshots;
+        if (utils && typeof utils.mergeTraitSnapshots === 'function') {
+            this.traitSnapshots = utils.mergeTraitSnapshots(
+                mergeIntoExisting ? seededTraitSnapshots : {},
+                pendingTraitSnapshots,
+                { mode: mergeIntoExisting ? 'merge' : 'replace' }
+            );
+        } else {
+            this.traitSnapshots = mergeIntoExisting
+                ? Object.assign({}, seededTraitSnapshots, pendingTraitSnapshots)
+                : Object.assign({}, pendingTraitSnapshots);
+        }
+
+        // Overlay bucket-derived flat values onto nextTraits so an
+        // out-of-order older upload's pending flat payload cannot win over
+        // the merged bucket's newer latest payload: every flat key that has a
+        // bucket in the merged map now equals the merged bucket's latest
+        // available payload, while flat keys with no bucket keep their
+        // base/pending value. Degraded environments without deriveFlatTraits
+        // keep the previous behavior.
+        if (utils && typeof utils.deriveFlatTraits === 'function') {
+            Object.assign(nextTraits, utils.deriveFlatTraits(this.traitSnapshots));
+        }
+
+        // Merge the message-center entries. Merge mode concatenates and
+        // de-duplicates on (sourcePath + timestamp + key), sorted by
+        // timestampMs; replace mode keeps only the freshly staged entries.
+        const pendingUserMessages = Array.isArray(this.pendingUserMessages) ? this.pendingUserMessages : [];
+        if (mergeIntoExisting) {
+            const existingUserMessages = Array.isArray(this.userMessages) ? this.userMessages : [];
+            this.userMessages = this.mergeUserMessageLists(existingUserMessages, pendingUserMessages);
+        } else {
+            this.userMessages = pendingUserMessages.slice();
+        }
+
+        // Recompute the flat trait map through the shared availability
+        // authority (resolveCurrentTraitsFromSnapshots) so live state matches
+        // the restore prescription: unavailable/stale buckets strip their flat
+        // keys, flat keys with no bucket pass through, and available buckets
+        // win. Degraded environments without the helper keep the previous
+        // Object.assign(nextTraits, derivedFlat) behavior.
+        if (mergeIntoExisting && utils && typeof utils.resolveCurrentTraitsFromSnapshots === 'function') {
+            this.currentTraits = utils.resolveCurrentTraitsFromSnapshots(nextTraits, this.traitSnapshots);
+        } else {
+            const derivedFlat = (utils && typeof utils.deriveFlatTraits === 'function')
+                ? utils.deriveFlatTraits(this.traitSnapshots)
+                : {};
+            this.currentTraits = Object.assign({}, nextTraits, derivedFlat);
+        }
+        this.syncChartExtrasCurrentTraits();
 
         this.pendingPresenceEvents = [];
         this.pendingTraits = {};
+        this.pendingTraitSnapshots = {};
+        this.pendingUserMessages = [];
         this.invalidateSetpointEvents();
+    }
+
+    /**
+     * Keep chartExtras.currentTraits / filteredChartExtras.currentTraits in
+     * sync with this.currentTraits so consumers reading the installed extras
+     * bundle see the latest trait map. Never throws.
+     */
+    syncChartExtrasCurrentTraits() {
+        const traits = (this.currentTraits && typeof this.currentTraits === 'object') ? this.currentTraits : {};
+        if (this.chartExtras && typeof this.chartExtras === 'object') {
+            this.chartExtras.currentTraits = traits;
+        }
+        if (this.filteredChartExtras && typeof this.filteredChartExtras === 'object') {
+            this.filteredChartExtras.currentTraits = traits;
+        }
+        this.syncChartExtrasMessageCenterNotifications();
+    }
+
+    /**
+     * Keep messageCenterNotifications on the installed extras bundles in sync
+     * with this.userMessages. The full bundle carries every normalized entry;
+     * the filtered bundle clips finite timestamps to the active date range
+     * (untimestamped entries stay in the raw list and are ignored by markers).
+     * Never throws.
+     */
+    syncChartExtrasMessageCenterNotifications() {
+        try {
+            const all = this.buildMessageCenterNotifications();
+            const range = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            const hasStart = range && typeof range.startMs === 'number' && isFinite(range.startMs);
+            const hasEnd = range && typeof range.endMs === 'number' && isFinite(range.endMs);
+            const filtered = (hasStart || hasEnd)
+                ? all.filter((entry) => {
+                    const ms = entry && entry.timestampMs;
+                    if (typeof ms !== 'number' || !isFinite(ms)) return true;
+                    if (hasStart && ms < range.startMs) return false;
+                    if (hasEnd && ms > range.endMs) return false;
+                    return true;
+                })
+                : all.slice();
+            if (this.chartExtras && typeof this.chartExtras === 'object') {
+                this.chartExtras.messageCenterNotifications = all.slice();
+            }
+            if (this.filteredChartExtras && typeof this.filteredChartExtras === 'object') {
+                this.filteredChartExtras.messageCenterNotifications = filtered;
+            }
+        } catch (err) {
+            // Leave existing bundles untouched on unexpected input.
+        }
+    }
+
+    /**
+     * Concatenate two message-center lists, de-duplicating on the identity
+     * (sourcePath + timestamp + key) and sorting ascending by timestampMs
+     * (untimestamped entries last, stable). Never throws.
+     */
+    mergeUserMessageLists(existing, incoming) {
+        const existingList = Array.isArray(existing) ? existing : [];
+        const incomingList = Array.isArray(incoming) ? incoming : [];
+        const seen = new Set();
+        const merged = [];
+        const identityOf = (message) => {
+            if (!message || typeof message !== 'object') return null;
+            const sourcePath = (typeof message.sourcePath === 'string') ? message.sourcePath : '';
+            const timestamp = (typeof message.timestamp === 'string') ? message.timestamp : '';
+            const key = (typeof message.key === 'string') ? message.key : '';
+            return `${sourcePath}\u0000${timestamp}\u0000${key}`;
+        };
+        const all = existingList.concat(incomingList);
+        for (const message of all) {
+            if (!message || typeof message !== 'object') continue;
+            const identity = identityOf(message);
+            if (identity !== null) {
+                if (seen.has(identity)) continue;
+                seen.add(identity);
+            }
+            merged.push(message);
+        }
+        merged.sort((a, b) => {
+            const at = (a && typeof a.timestampMs === 'number' && isFinite(a.timestampMs)) ? a.timestampMs : Infinity;
+            const bt = (b && typeof b.timestampMs === 'number' && isFinite(b.timestampMs)) ? b.timestampMs : Infinity;
+            return at - bt;
+        });
+        return merged;
     }
 
     /**
@@ -2678,14 +3856,72 @@ class NestDataViewer {
                     nextTraits[key] = value;
                 }
             });
-            this.currentTraits = nextTraits;
+
+            // Patch semantics: always merge the snapshot map and message list
+            // so unrelated buckets/messages survive, then recompute the flat
+            // trait map from the fresh snapshots (legacy flat keys without a
+            // snapshot bucket are preserved).
+            const pendingTraitSnapshots = (this.pendingTraitSnapshots && typeof this.pendingTraitSnapshots === 'object' && !Array.isArray(this.pendingTraitSnapshots))
+                ? this.pendingTraitSnapshots
+                : {};
+            const existingTraitSnapshots = (this.traitSnapshots && typeof this.traitSnapshots === 'object' && !Array.isArray(this.traitSnapshots))
+                ? this.traitSnapshots
+                : {};
+            // Seed the merge candidate map with buckets derived from the live
+            // legacy flat traits so a flat key whose bucket is absent/stale
+            // still participates in the merge exactly as it does on restore.
+            // Degraded environments without seedTraitSnapshotsWithFlatTraits
+            // fall back to the unseeded existing snapshot map.
+            const seededTraitSnapshots = (utils && typeof utils.seedTraitSnapshotsWithFlatTraits === 'function')
+                ? utils.seedTraitSnapshotsWithFlatTraits(this.currentTraits, existingTraitSnapshots)
+                : existingTraitSnapshots;
+            if (utils && typeof utils.mergeTraitSnapshots === 'function') {
+                this.traitSnapshots = utils.mergeTraitSnapshots(seededTraitSnapshots, pendingTraitSnapshots, { mode: 'merge' });
+            } else {
+                this.traitSnapshots = Object.assign({}, seededTraitSnapshots, pendingTraitSnapshots);
+            }
+
+            // Overlay bucket-derived flat values onto nextTraits so an
+            // out-of-order older upload's pending flat payload cannot win over
+            // the merged bucket's newer latest payload: every flat key that
+            // has a bucket in the merged map now equals the merged bucket's
+            // latest available payload, while flat keys with no bucket keep
+            // their base/pending value. Degraded environments without
+            // deriveFlatTraits keep the previous behavior.
+            if (utils && typeof utils.deriveFlatTraits === 'function') {
+                Object.assign(nextTraits, utils.deriveFlatTraits(this.traitSnapshots));
+            }
+
+            const pendingUserMessages = Array.isArray(this.pendingUserMessages) ? this.pendingUserMessages : [];
+            const existingUserMessages = Array.isArray(this.userMessages) ? this.userMessages : [];
+            this.userMessages = this.mergeUserMessageLists(existingUserMessages, pendingUserMessages);
+
+            // Compute the live flat trait map through the shared availability
+            // authority so a flat key whose bucket is unavailable/stale is
+            // stripped live exactly as on restore, while flat keys with no
+            // bucket pass through and available buckets win. Degraded
+            // environments without resolveCurrentTraitsFromSnapshots keep the
+            // previous Object.assign(nextTraits, derivedFlat) behavior.
+            if (utils && typeof utils.resolveCurrentTraitsFromSnapshots === 'function') {
+                this.currentTraits = utils.resolveCurrentTraitsFromSnapshots(nextTraits, this.traitSnapshots);
+            } else {
+                const derivedFlat = (utils && typeof utils.deriveFlatTraits === 'function')
+                    ? utils.deriveFlatTraits(this.traitSnapshots)
+                    : {};
+                this.currentTraits = Object.assign({}, nextTraits, derivedFlat);
+            }
+            this.syncChartExtrasCurrentTraits();
 
             this.pendingPresenceEvents = [];
             this.pendingTraits = {};
+            this.pendingTraitSnapshots = {};
+            this.pendingUserMessages = [];
             this.invalidateSetpointEvents();
         } catch (err) {
             this.pendingPresenceEvents = [];
             this.pendingTraits = {};
+            this.pendingTraitSnapshots = {};
+            this.pendingUserMessages = [];
         }
     }
 
@@ -3485,6 +4721,5276 @@ class NestDataViewer {
         }
     }
 
+    // Latest-snapshot trait status panels: structure mode/reason, geofencing,
+    // RCS sensor, preconditioning, fan, filter reminder, Eco state and Eco
+    // targets. Always populates this.traitStatusPanels with a plain
+    // serializable object (row keys + rows array) and only writes to the DOM
+    // when the elements resolve. Every value comes from the latest trait
+    // context snapshot (never recomputed from selected-range history);
+    // unavailable/stale entries surface an explicit unavailable label. Never
+    // throws.
+    renderTraitStatusPanels() {
+        const NOTICE = 'Latest snapshot — not selected-range history';
+        const emptyRow = (key, label) => ({
+            key: key,
+            label: label,
+            value: '—',
+            detail: '',
+            source: 'latest snapshot',
+            provenance: '',
+            timestampMs: null,
+            timestampIso: '',
+            actor: null,
+            actorLabel: '',
+            available: false,
+            stale: false,
+            inRange: false
+        });
+        const ROW_DEFS = [
+            ['structureMode', 'Structure Mode', 'statusStructureMode'],
+            ['geofencing', 'Geofencing', 'statusGeofencing'],
+            ['rcsSensor', 'RCS / Remote Sensor', 'statusRcsSensor'],
+            ['preconditioning', 'Preconditioning', 'statusPreconditioning'],
+            ['fan', 'Fan', 'statusFan'],
+            ['filterReminder', 'Filter Reminder', 'statusFilterReminder'],
+            ['ecoState', 'Eco State', 'statusEcoState'],
+            ['ecoTargets', 'Eco Targets', 'statusEcoTargets']
+        ];
+        const rowMap = {};
+        const rows = [];
+        for (const def of ROW_DEFS) {
+            const row = emptyRow(def[0], def[1]);
+            row.domId = def[2];
+            rowMap[row.key] = row;
+            rows.push(row);
+        }
+
+        try {
+            let utils = null;
+            try {
+                utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            } catch (err) {
+                utils = null;
+            }
+            const fallbackLabels = {
+                exact_structuremode: 'exact structuremode',
+                runtime_inferred: 'runtime inferred',
+                trait_snapshot_latest: 'trait snapshot (latest)'
+            };
+            const labels = Object.assign({}, fallbackLabels,
+                (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+                    ? utils.PROVENANCE_LABELS : {});
+            const exactLabel = (typeof labels.exact_structuremode === 'string' && labels.exact_structuremode)
+                ? labels.exact_structuremode : 'exact structuremode';
+            const inferredLabel = (typeof labels.runtime_inferred === 'string' && labels.runtime_inferred)
+                ? labels.runtime_inferred : 'runtime inferred';
+            const snapshotLabel = (typeof labels.trait_snapshot_latest === 'string' && labels.trait_snapshot_latest)
+                ? labels.trait_snapshot_latest : 'trait snapshot (latest)';
+
+            let traitContext = {};
+            try {
+                let extras = null;
+                try {
+                    extras = (typeof this.getFilteredChartExtras === 'function')
+                        ? this.getFilteredChartExtras() : null;
+                } catch (err) {
+                    extras = null;
+                }
+                const extrasContext = (extras && extras.traitContext &&
+                    typeof extras.traitContext === 'object' && !Array.isArray(extras.traitContext)
+                    && Object.keys(extras.traitContext).length > 0)
+                    ? extras.traitContext : null;
+                if (extrasContext) {
+                    traitContext = extrasContext;
+                } else {
+                    try {
+                        const current = (typeof this.getCurrentTraitContext === 'function')
+                            ? this.getCurrentTraitContext() : null;
+                        if (current && typeof current === 'object' && !Array.isArray(current)) {
+                            traitContext = current;
+                        }
+                    } catch (err) {
+                        traitContext = {};
+                    }
+                }
+            } catch (err) {
+                traitContext = {};
+            }
+
+            // Build the overlays with the committed helper when available
+            // (feature-detected; never required for the plain snapshot).
+            try {
+                if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                    let rangeStart;
+                    let rangeEnd;
+                    try {
+                        const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                            ? this.activeDateRange : null;
+                        rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                            ? activeRange.startMs : undefined;
+                        rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                            ? activeRange.endMs : undefined;
+                    } catch (err) {
+                        rangeStart = undefined;
+                        rangeEnd = undefined;
+                    }
+                    utils.buildTraitChartOverlays(traitContext, {
+                        chart: 'presence',
+                        rangeStart,
+                        rangeEnd
+                    });
+                }
+            } catch (err) {
+                // Overlay helper is optional; the snapshot rows stand alone.
+            }
+
+            const entryObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+                ? value : null;
+            const str = (value) => (typeof value === 'string') ? value : '';
+            const finiteNum = (value) => (typeof value === 'number' && isFinite(value)) ? value : null;
+            const firstValue = (entry, keys) => {
+                if (!entry) return null;
+                for (const k of keys) {
+                    const v = entry[k];
+                    if (v !== undefined && v !== null && v !== '') return v;
+                }
+                return null;
+            };
+            const usable = (entry) => !!entry && entry.available === true && entry.stale !== true;
+            const unavailableText = (entry) => {
+                if (!entry) return '—';
+                if (entry.stale === true) return 'unavailable (stale snapshot)';
+                if (entry.available !== true) return '—';
+                return null;
+            };
+            const inRangeFor = (entry, fallbackEntry) => {
+                if (entry && typeof entry.inRange === 'boolean') return entry.inRange;
+                if (fallbackEntry && typeof fallbackEntry.inRange === 'boolean') return fallbackEntry.inRange;
+                return false;
+            };
+            const isoFromMs = (ms) => {
+                if (typeof ms !== 'number' || !isFinite(ms)) return '';
+                try {
+                    return new Date(ms).toISOString();
+                } catch (err) {
+                    return '';
+                }
+            };
+            const applyMeta = (row, entry, fallbackEntry) => {
+                const e = entryObj(entry);
+                row.available = usable(e);
+                row.stale = !!(e && e.stale === true);
+                row.inRange = inRangeFor(e, fallbackEntry);
+                if (!e) return row;
+                const ts = finiteNum(e.timestampMs);
+                row.timestampMs = ts;
+                row.timestampIso = str(e.timestampIso) || isoFromMs(ts);
+                row.actor = (typeof e.actor === 'string' && e.actor) ? e.actor : null;
+                row.actorLabel = str(e.actorLabel);
+                return row;
+            };
+            const timestampDetail = (row) => {
+                const stamp = row.timestampIso || isoFromMs(row.timestampMs);
+                return stamp ? `at ${stamp}` : '';
+            };
+            const appendDetail = (row, parts) => {
+                const clean = parts.filter((p) => typeof p === 'string' && p).map(String);
+                row.detail = clean.join(' — ');
+            };
+
+            const ecoEntry = entryObj(traitContext.eco);
+            const settingsEntry = entryObj(traitContext.ecoSettings);
+            const presenceEntry = entryObj(traitContext.presenceStatus);
+            const preconditioningEntry = entryObj(traitContext.preconditioning);
+            const remoteEntry = entryObj(traitContext.remoteSensor);
+            const geofencingEntry = presenceEntry ? entryObj(presenceEntry.geofencing) : null;
+            const fanEntry = presenceEntry ? entryObj(presenceEntry.fan) : null;
+            const filterEntry = presenceEntry ? entryObj(presenceEntry.filterReminder) : null;
+            const presenceUsable = usable(presenceEntry);
+            const activeUnitSymbol = this.temperatureUnit === 'F' ? '°F' : '°C';
+
+            // 1. Structure mode + reason (explicit structuremode provenance
+            //    when a usable mode value is present, runtime inferred
+            //    otherwise).
+            {
+                const row = rowMap.structureMode;
+                applyMeta(row, presenceEntry, presenceEntry);
+                const mode = firstValue(presenceEntry, ['structureMode', 'structure_mode', 'mode']);
+                const reason = firstValue(presenceEntry, ['reason', 'changeReason', 'change_reason']);
+                const modeText = (mode !== null) ? String(mode) : '';
+                row.provenance = (row.available && modeText) ? exactLabel : inferredLabel;
+                if (row.available && modeText) {
+                    const reasonText = (reason !== null) ? String(reason) : '';
+                    row.value = reasonText ? `${modeText} (${reasonText})` : modeText;
+                    appendDetail(row, [
+                        reasonText ? `reason: ${reasonText}` : '',
+                        row.actorLabel || (row.actor || ''),
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.available = false;
+                    row.value = unavailableText(presenceEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 2. Geofencing status.
+            {
+                const row = rowMap.geofencing;
+                applyMeta(row, geofencingEntry, presenceEntry);
+                row.provenance = row.available ? exactLabel : inferredLabel;
+                const statusVal = firstValue(geofencingEntry,
+                    ['status', 'state', 'mode', 'enabled', 'displayState', 'geofencingState', 'geofencing_state']);
+                if (row.available) {
+                    row.value = (statusVal !== null) ? String(statusVal) : 'available';
+                    appendDetail(row, [
+                        row.actorLabel || (row.actor || ''),
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.value = unavailableText(geofencingEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 3. RCS / remote active sensor + status + temperature.
+            {
+                const row = rowMap.rcsSensor;
+                applyMeta(row, remoteEntry, remoteEntry);
+                row.provenance = snapshotLabel;
+                const statusVal = firstValue(remoteEntry,
+                    ['status', 'state', 'sensingStatus', 'sensing_status', 'active']);
+                const tempVal = finiteNum(remoteEntry ? remoteEntry.temperature : null);
+                const sensorVal = firstValue(remoteEntry,
+                    ['activeSensor', 'sensorName', 'deviceName', 'entityResourceId']);
+                const sensorDevice = remoteEntry ? firstValue(remoteEntry, ['deviceName']) : null;
+                const sensorEntity = remoteEntry ? firstValue(remoteEntry, ['entityResourceId']) : null;
+                if (row.available) {
+                    const parts = [];
+                    if (statusVal !== null) parts.push(String(statusVal));
+                    if (tempVal !== null) parts.push(`${tempVal.toFixed(1)}${activeUnitSymbol}`);
+                    row.value = parts.length > 0 ? parts.join(' — ') : 'available';
+                    const sensorBits = [];
+                    if (sensorVal !== null) sensorBits.push(String(sensorVal));
+                    if (sensorDevice !== null && String(sensorDevice) !== String(sensorVal)) {
+                        sensorBits.push(String(sensorDevice));
+                    }
+                    if (sensorEntity !== null
+                        && String(sensorEntity) !== String(sensorVal)
+                        && String(sensorEntity) !== String(sensorDevice)) {
+                        sensorBits.push(String(sensorEntity));
+                    }
+                    appendDetail(row, [
+                        sensorBits.length > 0 ? `active sensor: ${sensorBits.join(' / ')}` : '',
+                        row.actorLabel || (row.actor || ''),
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.value = unavailableText(remoteEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 4. Preconditioning state.
+            {
+                const row = rowMap.preconditioning;
+                applyMeta(row, preconditioningEntry, preconditioningEntry);
+                row.provenance = snapshotLabel;
+                const stateVal = firstValue(preconditioningEntry,
+                    ['state', 'preconditioningState', 'preconditioning_state', 'status']);
+                if (row.available) {
+                    row.value = (stateVal !== null) ? String(stateVal) : 'available';
+                    appendDetail(row, [
+                        row.actorLabel || (row.actor || ''),
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.value = unavailableText(preconditioningEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 5. Fan state (presenceStatus.fan snapshot context).
+            {
+                const row = rowMap.fan;
+                applyMeta(row, fanEntry, presenceEntry);
+                row.provenance = snapshotLabel;
+                const stateVal = firstValue(fanEntry,
+                    ['state', 'status', 'mode', 'speed', 'displayState', 'fanState', 'fan_state', 'enabled']);
+                if (row.available) {
+                    row.value = (stateVal !== null) ? String(stateVal) : 'available';
+                    appendDetail(row, [
+                        row.actorLabel || (row.actor || ''),
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.value = unavailableText(fanEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 6. Filter reminder status (presenceStatus.filterReminder).
+            {
+                const row = rowMap.filterReminder;
+                applyMeta(row, filterEntry, presenceEntry);
+                row.provenance = snapshotLabel;
+                const stateVal = firstValue(filterEntry,
+                    ['status', 'state', 'remaining', 'remainingDays', 'displayState', 'filterReminderStatus']);
+                if (row.available) {
+                    row.value = (stateVal !== null) ? String(stateVal) : 'available';
+                    appendDetail(row, [
+                        row.actorLabel || (row.actor || ''),
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.value = unavailableText(filterEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 7. Eco state with actor/reason/timestamp.
+            {
+                const row = rowMap.ecoState;
+                applyMeta(row, ecoEntry, ecoEntry);
+                row.provenance = snapshotLabel;
+                const stateVal = firstValue(ecoEntry, ['displayState', 'state']);
+                const reasonVal = firstValue(ecoEntry, ['reasonLabel', 'reason']);
+                if (row.available && stateVal !== null) {
+                    const stateText = String(stateVal);
+                    const reasonText = (reasonVal !== null) ? String(reasonVal) : '';
+                    const actorText = row.actorLabel || (row.actor || '');
+                    const stamp = timestampDetail(row);
+                    row.value = `Eco ${stateText}`;
+                    appendDetail(row, [
+                        reasonText ? `reason: ${reasonText}` : '',
+                        actorText ? `actor: ${actorText}` : '',
+                        stamp
+                    ]);
+                } else {
+                    row.available = false;
+                    row.value = unavailableText(ecoEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 8. Current Eco cool/heat targets in the active display unit.
+            {
+                const row = rowMap.ecoTargets;
+                applyMeta(row, settingsEntry, settingsEntry);
+                row.provenance = snapshotLabel;
+                const cool = finiteNum(settingsEntry ? settingsEntry.coolTemp : null);
+                const heat = finiteNum(settingsEntry ? settingsEntry.heatTemp : null);
+                const cfgCool = finiteNum(settingsEntry ? settingsEntry.configuredCoolTemp : null);
+                const cfgHeat = finiteNum(settingsEntry ? settingsEntry.configuredHeatTemp : null);
+                const fmt = (value) => (value !== null) ? `${value.toFixed(1)}${activeUnitSymbol}` : null;
+                if (row.available) {
+                    const parts = [];
+                    if (cool !== null || cfgCool !== null) {
+                        parts.push(`Eco cool ${fmt(cool) || '—'}` +
+                            (cfgCool !== null ? ` (configured ${fmt(cfgCool)})` : ''));
+                    }
+                    if (heat !== null || cfgHeat !== null) {
+                        parts.push(`Eco heat ${fmt(heat) || '—'}` +
+                            (cfgHeat !== null ? ` (configured ${fmt(cfgHeat)})` : ''));
+                    }
+                    row.value = parts.length > 0 ? parts.join(' / ') : '—';
+                    row.available = parts.length > 0;
+                    appendDetail(row, [
+                        (settingsEntry && settingsEntry.followStructureMode === true)
+                            ? 'follows structure mode' : '',
+                        timestampDetail(row)
+                    ]);
+                } else {
+                    row.value = unavailableText(settingsEntry) || '—';
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+        } catch (err) {
+            // Keep deterministic defaults on malformed context/helpers.
+        }
+
+        // Plain serializable snapshot for tests (no DOM required): every row
+        // is available both by key and in the ordered rows array.
+        const panels = { source: 'latest snapshot', snapshotNotice: NOTICE, rows: rows };
+        for (const row of rows) {
+            panels[row.key] = row;
+        }
+        this.traitStatusPanels = panels;
+
+        // Null-safe DOM writes: missing elements are skipped, never throw.
+        const setStatusText = (id, text) => {
+            try {
+                if (typeof document === 'undefined' || !document) return;
+                const el = document.getElementById(id);
+                if (el) el.textContent = text;
+            } catch (err) {
+                // Stub documents without these elements must not break rendering.
+            }
+        };
+        for (const row of rows) {
+            const text = row.detail ? `${row.value} — ${row.detail}` : row.value;
+            setStatusText(row.domId, text);
+        }
+        setStatusText('statusSnapshotNotice', NOTICE);
+
+        return this.traitStatusPanels;
+    }
+
+    // Orchestrates the informational panels (device health, maintenance, RCS,
+    // utility/program) in dependency order. Each panel render is individually
+    // guarded so one failure cannot block the others, and every DOM write is
+    // null-safe. Missing methods/elements/payloads are skipped silently. Never
+    // throws; returns a plain object of panel models (null for any failure).
+    refreshInformationalPanels() {
+        const result = {
+            deviceHealth: null,
+            maintenance: null,
+            rcs: null,
+            utilityProgram: null
+        };
+        const runPanel = (key, methodName) => {
+            try {
+                if (typeof this[methodName] === 'function') {
+                    result[key] = this[methodName]();
+                }
+            } catch (err) {
+                result[key] = null;
+            }
+        };
+        runPanel('deviceHealth', 'renderDeviceHealthPanel');
+        runPanel('maintenance', 'renderMaintenancePanel');
+        runPanel('rcs', 'renderRcsPanel');
+        runPanel('utilityProgram', 'renderUtilityProgramPanel');
+
+        const getDoc = () => {
+            try {
+                return (typeof document !== 'undefined' && document &&
+                    typeof document.getElementById === 'function') ? document : null;
+            } catch (err) {
+                return null;
+            }
+        };
+        const getEl = (doc, id) => {
+            try {
+                if (!doc || typeof doc.getElementById !== 'function') return null;
+                return doc.getElementById(id) || null;
+            } catch (err) {
+                return null;
+            }
+        };
+        const setTextSafe = (el, text) => {
+            try {
+                if (el) el.textContent = text;
+            } catch (err) {
+                /* read-only stub element */
+            }
+        };
+        const setEmptyStateVisibility = (id, visible) => {
+            try {
+                const doc = getDoc();
+                if (!doc) return;
+                const el = getEl(doc, id);
+                if (!el) return;
+                if (el.style) el.style.display = visible ? 'block' : 'none';
+                try {
+                    if ('hidden' in el) el.hidden = !visible;
+                } catch (hiddenErr) {
+                    /* read-only stub property */
+                }
+            } catch (err) {
+                /* DOM may be unavailable in tests */
+            }
+        };
+
+        // ---- Device health DOM writes (derived from this.deviceHealthPanel) ----
+        try {
+            const doc = getDoc();
+            if (doc) {
+                const health = result.deviceHealth || this.deviceHealthPanel;
+                const panel = (health && typeof health === 'object') ? health : {};
+                const snapshotNotice = (typeof panel.snapshotNotice === 'string' && panel.snapshotNotice)
+                    ? panel.snapshotNotice
+                    : 'Latest snapshot — not selected-range history';
+                const coverageNotice = (typeof panel.coverageNotice === 'string' && panel.coverageNotice)
+                    ? panel.coverageNotice
+                    : ((typeof panel.coverageNote === 'string' && panel.coverageNote)
+                        ? panel.coverageNote
+                        : 'Missing data coverage is not a proven device outage.');
+                setTextSafe(getEl(doc, 'deviceHealthSnapshotNotice'), snapshotNotice);
+                setTextSafe(getEl(doc, 'deviceHealthCoverageNotice'), coverageNotice);
+
+                const rows = Array.isArray(panel.rows) ? panel.rows : [];
+                const lines = [];
+                for (const row of rows) {
+                    try {
+                        if (!row || typeof row !== 'object') continue;
+                        const label = (row.label !== undefined && row.label !== null && String(row.label) !== '')
+                            ? String(row.label) : String(row.key || '');
+                        const value = (row.value !== undefined && row.value !== null && String(row.value) !== '')
+                            ? String(row.value) : '—';
+                        const detail = (row.detail !== undefined && row.detail !== null)
+                            ? String(row.detail) : '';
+                        if (!label && !detail) continue;
+                        lines.push(`${label}: ${value}${detail ? ` — ${detail}` : ''}`);
+                    } catch (rowErr) {
+                        /* skip malformed row */
+                    }
+                }
+                setTextSafe(getEl(doc, 'deviceHealthStatus'), lines.join('\n'));
+
+                const warningsEl = getEl(doc, 'deviceHealthWarnings');
+                if (warningsEl) {
+                    try {
+                        if (typeof doc.createElement === 'function' &&
+                            typeof warningsEl.appendChild === 'function') {
+                            while (warningsEl.firstChild) {
+                                warningsEl.removeChild(warningsEl.firstChild);
+                            }
+                            const warnings = Array.isArray(panel.warnings) ? panel.warnings : [];
+                            for (const warning of warnings) {
+                                try {
+                                    const message = (warning && typeof warning === 'object')
+                                        ? (warning.message !== undefined && warning.message !== null
+                                            ? String(warning.message)
+                                            : (warning.code ? String(warning.code) : ''))
+                                        : (warning !== undefined && warning !== null ? String(warning) : '');
+                                    if (!message) continue;
+                                    const li = doc.createElement('li');
+                                    if (li) {
+                                        li.textContent = message;
+                                        warningsEl.appendChild(li);
+                                    }
+                                } catch (itemErr) {
+                                    /* skip malformed warning */
+                                }
+                            }
+                        } else {
+                            const warnings = Array.isArray(panel.warnings) ? panel.warnings : [];
+                            setTextSafe(warningsEl, warnings.map((w) => {
+                                if (w && typeof w === 'object') {
+                                    return (w.message !== undefined && w.message !== null)
+                                        ? String(w.message) : String(w.code || '');
+                                }
+                                return (w !== undefined && w !== null) ? String(w) : '';
+                            }).filter((s) => s).join('\n'));
+                        }
+                    } catch (warningsErr) {
+                        /* skip warnings on read-only stub */
+                    }
+                }
+            }
+        } catch (err) {
+            /* device-health DOM writes are best-effort */
+        }
+
+        // ---- Chart empty-state visibility follows payload rendered flags ----
+        try {
+            const rcsPayload = this.rcsChartPayload;
+            if (rcsPayload && typeof rcsPayload === 'object' && 'rendered' in rcsPayload) {
+                setEmptyStateVisibility('rcsChartEmptyState', rcsPayload.rendered === false);
+            }
+        } catch (err) {
+            /* ignore malformed rcs payload */
+        }
+        try {
+            const utilPayload = this.utilityProgramChartPayload;
+            if (utilPayload && typeof utilPayload === 'object' && 'rendered' in utilPayload) {
+                setEmptyStateVisibility('utilityProgramChartEmptyState', utilPayload.rendered === false);
+            }
+        } catch (err) {
+            /* ignore malformed utility payload */
+        }
+
+        return result;
+    }
+
+    // Utility / seasonal-savings / demand-response / partner program event
+    // model. Collects recorded program events from the trait snapshot buckets
+    // (action/event traits and partner program payloads) plus latest-snapshot
+    // enrollment/settings cards from the current-state traits. Event
+    // timestamps come only from recorded timeOfAction / log_time / snapshot
+    // timestamps; current-state-only traits never become historical events.
+    // Events are restricted to the selected activeDateRange. Every helper is
+    // feature-detected and every context/partner/DOM access is null-safe;
+    // never throws.
+    renderUtilityProgramPanel() {
+        const NOTICE = 'Latest snapshot — not selected-range history';
+        const emptyCurrentSettings = () => ({
+            latestSnapshotOnly: true,
+            source: 'latest snapshot',
+            snapshotNotice: NOTICE,
+            available: false,
+            stale: false,
+            inRange: false,
+            rangeMarker: false,
+            timestampMs: null,
+            timestampIso: '',
+            provenance: '',
+            actor: null,
+            actorLabel: '',
+            state: null,
+            scheduleMode: null,
+            stopReason: null,
+            partner: null,
+            program: null,
+            eventGuid: null,
+            entries: {},
+            programs: {}
+        });
+        const panel = {
+            source: 'utility programs',
+            snapshotNotice: NOTICE,
+            events: [],
+            currentSettings: emptyCurrentSettings(),
+            hasProgramEvents: false,
+            provenanceSummary: {},
+            eventCountsByProgram: {},
+            rows: [],
+            warnings: []
+        };
+
+        try {
+            let utils = null;
+            try {
+                utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            } catch (err) {
+                utils = null;
+            }
+            const fallbackLabels = {
+                exact_structuremode: 'exact structuremode',
+                runtime_inferred: 'runtime inferred',
+                trait_snapshot_latest: 'trait snapshot (latest)',
+                utility_seasonal_savings: 'utility/seasonal savings',
+                app_notification: 'app notification'
+            };
+            const labels = Object.assign({}, fallbackLabels,
+                (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+                    ? utils.PROVENANCE_LABELS : {});
+            const snapshotLabel = (typeof labels.trait_snapshot_latest === 'string' && labels.trait_snapshot_latest)
+                ? labels.trait_snapshot_latest : 'trait snapshot (latest)';
+            const utilityLabel = (typeof labels.utility_seasonal_savings === 'string' && labels.utility_seasonal_savings)
+                ? labels.utility_seasonal_savings : 'utility/seasonal savings';
+
+            const plainObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+                ? value : null;
+            const str = (value) => (typeof value === 'string') ? value : '';
+            const safeGet = (obj, key) => {
+                try {
+                    if (!obj || typeof obj !== 'object') return undefined;
+                    return obj[key];
+                } catch (err) {
+                    return undefined;
+                }
+            };
+            const finiteNum = (value) => (typeof value === 'number' && isFinite(value)) ? value : null;
+            const isoFromMs = (ms) => {
+                if (typeof ms !== 'number' || !isFinite(ms)) return '';
+                try {
+                    return new Date(ms).toISOString();
+                } catch (err) {
+                    return '';
+                }
+            };
+            const normalizeMs = (value) => {
+                if (value === null || value === undefined || value === '') return null;
+                if (typeof value === 'number') return isFinite(value) ? value : null;
+                if (value instanceof Date) {
+                    const t = value.getTime();
+                    return isFinite(t) ? t : null;
+                }
+                if (typeof value === 'string') {
+                    const trimmed = value.trim();
+                    if (!trimmed) return null;
+                    try {
+                        if (utils && typeof utils.normalizeTimestampMs === 'function') {
+                            const parsed = utils.normalizeTimestampMs(trimmed);
+                            if (typeof parsed === 'number' && isFinite(parsed)) return parsed;
+                        }
+                    } catch (err) {
+                        // Fall through to the local parser.
+                    }
+                    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+                    const withZone = Date.parse(hasZone ? trimmed : trimmed + 'Z');
+                    if (!isNaN(withZone)) return withZone;
+                    const bare = Date.parse(trimmed);
+                    return isNaN(bare) ? null : bare;
+                }
+                if (typeof value === 'object') {
+                    const ms = finiteNum(value.timestampMs);
+                    if (ms !== null) return ms;
+                    if (typeof value.seconds === 'number' && isFinite(value.seconds)) return value.seconds * 1000;
+                    if (value.timestamp !== undefined) return normalizeMs(value.timestamp);
+                    if (value.time !== undefined && typeof value.time === 'string') return normalizeMs(value.time);
+                }
+                return null;
+            };
+            const actorLabelFor = (raw, fallbackLabel) => {
+                if (typeof raw === 'string' && raw) {
+                    try {
+                        if (utils && typeof utils.normalizeActorMethodLabel === 'function') {
+                            const label = utils.normalizeActorMethodLabel(raw);
+                            if (typeof label === 'string' && label) return label;
+                        }
+                    } catch (err) {
+                        // Fall through to the inline vocabulary.
+                    }
+                    const key = raw.toUpperCase();
+                    if (key.indexOf('SCHEDULE_LEARNING') !== -1) return 'Schedule learning';
+                    if (key.indexOf('MOBILE_APP') !== -1 || key.indexOf('PHONE') !== -1 ||
+                        key.indexOf('IOS') !== -1 || key === 'APP' || key.indexOf('_APP') !== -1) {
+                        return 'Mobile app';
+                    }
+                    if (key.indexOf('LOCAL') !== -1) return 'Local';
+                    if (key.indexOf('STRUCTURE_OR_UTILITY') !== -1 || key.indexOf('SYSTEM') !== -1 ||
+                        key.indexOf('UTILITY') !== -1 || key.indexOf('NOBODY') !== -1) {
+                        return 'System/Utility';
+                    }
+                    return 'Unknown';
+                }
+                if (typeof fallbackLabel === 'string' && fallbackLabel) return fallbackLabel;
+                return 'Unknown';
+            };
+
+            const firstValue = (sources, keys) => {
+                for (const source of sources) {
+                    const obj = plainObj(source);
+                    if (!obj) continue;
+                    for (const key of keys) {
+                        try {
+                            const value = obj[key];
+                            if (value !== undefined && value !== null && value !== '') return value;
+                        } catch (err) {
+                            // Ignore throwing getters on malformed payloads.
+                        }
+                    }
+                }
+                return null;
+            };
+            const firstString = (sources, keys) => {
+                const value = firstValue(sources, keys);
+                if (value === null || value === undefined) return null;
+                if (typeof value === 'string') return value;
+                if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+                return null;
+            };
+            const identityText = (value) => {
+                if (value === null || value === undefined) return null;
+                if (typeof value === 'string') {
+                    const trimmed = value.trim();
+                    return trimmed || null;
+                }
+                if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+                return null;
+            };
+            // Entity identity for a utility row is derived only from that row's own
+            // data. `fallbackSources` is reserved for an explicit bucket-level
+            // single-entity identifier; it never carries scalar identity fields.
+            const resolveEntityIdentity = (sources, fallbackSources) => {
+                const pick = (keys) => {
+                    for (const source of sources) {
+                        const obj = plainObj(source);
+                        if (!obj) continue;
+                        for (const key of keys) {
+                            const value = identityText(safeGet(obj, key));
+                            if (value) return value;
+                        }
+                    }
+                    return null;
+                };
+                // Resolve every row-local field from this row's own sources first.
+                // Entity and device resource ids stay distinct so a device-only row
+                // never loses its own identity to a bucket or sibling row.
+                let entityResourceId = pick(['entityResourceId', 'entity_resource_id',
+                    'resourceId', 'resource_id']);
+                const deviceResourceId = pick(['deviceResourceId', 'device_resource_id']);
+                // A plain device id is kept separate from the location id so two
+                // rows sharing a location but differing by device stay distinct.
+                const deviceId = pick(['deviceId', 'device_id']);
+                const deviceName = pick(['deviceName', 'device_name', 'sensorName', 'sensor_name']);
+                const whereId = pick(['whereId', 'where_id', 'deviceId', 'device_id']);
+                // Only a row with no local identity at all may inherit the bucket's
+                // single-entity id; fallbackSources is never consulted to fill one
+                // field when the row already has any local identity.
+                if (!entityResourceId && !deviceResourceId && !deviceId && !deviceName && !whereId &&
+                    Array.isArray(fallbackSources)) {
+                    for (const source of fallbackSources) {
+                        const obj = plainObj(source);
+                        if (!obj) continue;
+                        const ids = safeGet(obj, 'entityResourceIds') || safeGet(obj, 'entity_resource_ids');
+                        if (Array.isArray(ids) && ids.length === 1) {
+                            const value = identityText(ids[0]);
+                            if (value) {
+                                entityResourceId = value;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // The parsed envelope exposes device identity as `device_resource_id`
+                // (or camelCase `deviceResourceId`). When a row has no entity id,
+                // expose its own device resource id as the entity resource id so
+                // envelope-only rows remain attributable.
+                if (!entityResourceId && deviceResourceId) {
+                    entityResourceId = deviceResourceId;
+                }
+                return {
+                    entityResourceId: entityResourceId,
+                    deviceResourceId: deviceResourceId,
+                    deviceId: deviceId,
+                    deviceName: deviceName,
+                    whereId: whereId
+                };
+            };
+
+            // Single source of truth for the identity precedence used when keying
+            // events: entity resource id, device resource id, device id, location
+            // id, then device name.
+            const entityKeyFor = (id) => {
+                const o = plainObj(id) || {};
+                return identityText(o.entityResourceId) || identityText(o.deviceResourceId) ||
+                    identityText(o.deviceId) || identityText(o.whereId) ||
+                    identityText(o.deviceName) || '';
+            };
+
+            // Active range resolution (finite startMs/endMs only).
+            let activeRange = null;
+            try {
+                activeRange = plainObj(this.activeDateRange);
+            } catch (err) {
+                activeRange = null;
+            }
+            const rangeStart = activeRange ? finiteNum(activeRange.startMs) : null;
+            const rangeEnd = activeRange ? finiteNum(activeRange.endMs) : null;
+            const hasStart = rangeStart !== null;
+            const hasEnd = rangeEnd !== null;
+            const hasRange = hasStart || hasEnd;
+            const inRangeForMs = (ms) => {
+                if (ms === null || ms === undefined || !isFinite(ms)) return !hasRange;
+                if (hasStart && ms < rangeStart) return false;
+                if (hasEnd && ms > rangeEnd) return false;
+                return true;
+            };
+
+            // Trait context resolution chain (same as renderTraitStatusPanels).
+            let extras = null;
+            try {
+                extras = (typeof this.getFilteredChartExtras === 'function')
+                    ? this.getFilteredChartExtras() : null;
+            } catch (err) {
+                extras = null;
+            }
+            let traitContext = {};
+            try {
+                const extrasContext = (extras && extras.traitContext &&
+                    typeof extras.traitContext === 'object' && !Array.isArray(extras.traitContext) &&
+                    Object.keys(extras.traitContext).length > 0)
+                    ? extras.traitContext : null;
+                if (extrasContext) {
+                    traitContext = extrasContext;
+                } else {
+                    try {
+                        const current = (typeof this.getCurrentTraitContext === 'function')
+                            ? this.getCurrentTraitContext() : null;
+                        if (current && typeof current === 'object' && !Array.isArray(current)) {
+                            traitContext = current;
+                        }
+                    } catch (err) {
+                        traitContext = {};
+                    }
+                }
+            } catch (err) {
+                traitContext = {};
+            }
+            if (!plainObj(traitContext)) traitContext = {};
+
+            let snapshotMap = {};
+            try {
+                const map = this.traitSnapshots;
+                if (map && typeof map === 'object' && !Array.isArray(map)) snapshotMap = map;
+            } catch (err) {
+                snapshotMap = {};
+            }
+
+            const normalizeKey = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const classifyTraitKey = (rawKey) => {
+                const key = normalizeKey(rawKey);
+                if (!key) return null;
+                if (key.indexOf('seasonal') !== -1 || key.indexOf('savings') !== -1) {
+                    if (key.indexOf('action') !== -1 || key.indexOf('event') !== -1) {
+                        return { program: 'seasonal-savings', kind: 'action' };
+                    }
+                    if (key.indexOf('settings') !== -1 || key.indexOf('setting') !== -1) {
+                        return { program: 'seasonal-savings', kind: 'settings' };
+                    }
+                    return { program: 'seasonal-savings', kind: 'state' };
+                }
+                if (key.indexOf('demand') !== -1) {
+                    if (key.indexOf('action') !== -1 || key.indexOf('event') !== -1) {
+                        return { program: 'demand-response', kind: 'action' };
+                    }
+                    if (key.indexOf('settings') !== -1 || key.indexOf('setting') !== -1) {
+                        return { program: 'demand-response', kind: 'settings' };
+                    }
+                    return { program: 'demand-response', kind: 'state' };
+                }
+                if (key.indexOf('partner') !== -1 || key.indexOf('deltaforce') !== -1 ||
+                    key.indexOf('programdata') !== -1) {
+                    return { program: 'partner', kind: 'partner-program' };
+                }
+                if (key === 'action' || key === 'actiontrait' ||
+                    key.indexOf('utilityaction') !== -1 || key.indexOf('utilityevent') !== -1) {
+                    return { program: 'utility', kind: 'action' };
+                }
+                if (key.indexOf('utility') !== -1) {
+                    if (key.indexOf('action') !== -1 || key.indexOf('event') !== -1) {
+                        return { program: 'utility', kind: 'action' };
+                    }
+                    if (key.indexOf('settings') !== -1 || key.indexOf('setting') !== -1) {
+                        return { program: 'utility', kind: 'settings' };
+                    }
+                    return { program: 'utility', kind: 'state' };
+                }
+                return null;
+            };
+            const RELEVANT_TRAITS = [
+                ['seasonalSavings', 'Seasonal savings'],
+                ['seasonalSavingsAction', 'Seasonal savings action'],
+                ['seasonalSavingsSettings', 'Seasonal savings settings'],
+                ['demandResponse', 'Demand response'],
+                ['demandResponseAction', 'Demand response action'],
+                ['utilitySettings', 'Utility settings'],
+                ['utilityAction', 'Utility action']
+            ];
+            const relevantNormalized = new Set(RELEVANT_TRAITS.map((pair) => normalizeKey(pair[0])));
+
+            const warningSet = new Set();
+            const warn = (text) => {
+                if (typeof text === 'string' && text) warningSet.add(text);
+            };
+
+            const payloadOf = (entry) => {
+                const direct = plainObj(safeGet(entry, 'payload'));
+                if (direct) return direct;
+                return plainObj(entry);
+            };
+            const entryIsStale = (entry) => !!(entry && typeof entry === 'object' && (entry.stale === true));
+            const entryIsAvailable = (entry) => {
+                if (!entry || typeof entry !== 'object') return false;
+                if (entry.stale === true) return false;
+                if (entry.available === false) return false;
+                return true;
+            };
+            const getEntries = (bucket) => {
+                if (!bucket || typeof bucket !== 'object') return [];
+                const entries = Array.isArray(bucket.entries) ? bucket.entries.filter((e) => plainObj(e)) : [];
+                if (entries.length > 0) return entries;
+                const latest = plainObj(bucket.latest);
+                if (latest) return [latest];
+                // Raw payload/bucket fallback.
+                if (plainObj(bucket.payload) || plainObj(bucket)) return [bucket];
+                return [];
+            };
+            const bucketUsable = (bucket) => {
+                if (!bucket || typeof bucket !== 'object') return false;
+                if (bucket.stale === true) return false;
+                if (bucket.available === false) return false;
+                return true;
+            };
+
+            const extractActorRaw = (payload, entry) => {
+                if (utils && typeof utils.extractTraitActors === 'function') {
+                    try {
+                        const actors = utils.extractTraitActors(payload);
+                        if (Array.isArray(actors) && actors.length > 0 && actors[0] && actors[0].method) {
+                            return actors[0].method;
+                        }
+                    } catch (err) {
+                        // Fall through to the field scan.
+                    }
+                }
+                const fields = ['currentActorInfo', 'originatedBy', 'lastUpdatedBy', 'initiatedBy',
+                    'ecoModeActor', 'hvacActor', 'actor'];
+                for (const source of [payload, entry]) {
+                    const obj = plainObj(source);
+                    if (!obj) continue;
+                    let direct = firstValue([obj], ['actorMethod', 'actor_method', 'actorRawMethod', 'method']);
+                    if (typeof direct === 'string' && direct) return direct;
+                    for (const field of fields) {
+                        let value;
+                        try { value = obj[field]; } catch (err) { value = undefined; }
+                        if (value === undefined || value === null) continue;
+                        if (typeof value === 'string' && value) return value;
+                        const valueObj = plainObj(value);
+                        if (valueObj) {
+                            const method = firstValue([valueObj], ['method', 'actorMethod', 'actor_method']);
+                            if (typeof method === 'string' && method) return method;
+                        }
+                    }
+                    const actorObj = plainObj(obj.actor);
+                    if (actorObj) {
+                        const method = firstValue([actorObj], ['method', 'actorMethod', 'actor_method']);
+                        if (typeof method === 'string' && method) return method;
+                    }
+                }
+                return null;
+            };
+
+            const resolveEventTimestampMs = (entry, payload, bucket) => {
+                // 1. Explicit recorded timeOfAction (payload or actor object).
+                for (const source of [payload, entry]) {
+                    const obj = plainObj(source);
+                    if (!obj) continue;
+                    let ms = normalizeMs(firstValue([obj], ['timeOfAction', 'time_of_action']));
+                    if (ms !== null) return ms;
+                    const actorObj = plainObj(obj.actor);
+                    if (actorObj) {
+                        ms = normalizeMs(firstValue([actorObj], ['timeOfAction', 'time_of_action']));
+                        if (ms !== null) return ms;
+                    }
+                }
+                // 2. Feature-detected shared event timestamp resolver.
+                try {
+                    if (utils && typeof utils.resolveEventTimestampMs === 'function') {
+                        const ms = utils.resolveEventTimestampMs(entry);
+                        if (typeof ms === 'number' && isFinite(ms)) return ms;
+                    }
+                } catch (err) {
+                    // Fall through to the local resolution chain.
+                }
+                // 3. Recorded log_time / logTime snapshot timestamps.
+                for (const source of [entry, payload, bucket]) {
+                    const obj = plainObj(source);
+                    if (!obj) continue;
+                    let ms = normalizeMs(firstValue([obj], ['logTime', 'log_time', 'loggedTime']));
+                    if (ms !== null) return ms;
+                    const latest = plainObj(obj.latest);
+                    if (latest) {
+                        ms = normalizeMs(firstValue([latest], ['logTime', 'log_time']));
+                        if (ms !== null) return ms;
+                    }
+                }
+                // 4. Snapshot/event timestamp fields.
+                const tsKeys = ['eventTimestamp', 'event_timestamp', 'actionTime', 'action_time',
+                    'timestamp', 'timestampMs', 'eventTime', 'event_time', 'startTime',
+                    'start_time', 'startMs', 'startTimestamp', 'lastUpdateTime', 'last_update_time',
+                    'effectiveTime', 'effective_time'];
+                for (const source of [payload, entry]) {
+                    const obj = plainObj(source);
+                    if (!obj) continue;
+                    const ms = normalizeMs(firstValue([obj], tsKeys));
+                    if (ms !== null) return ms;
+                }
+                // 5. Parsed-entry internal timestamp marker (recorded, never wall clock).
+                if (entry && typeof entry === 'object') {
+                    const ms = finiteNum(entry._timeMs);
+                    if (ms !== null && entry._hasTime !== false) return ms;
+                }
+                return null;
+            };
+            const hasExplicitPayloadEventTime = (payload, entry) => {
+                for (const source of [payload, entry]) {
+                    const obj = plainObj(source);
+                    if (!obj) continue;
+                    if (normalizeMs(firstValue([obj], ['timeOfAction', 'time_of_action'])) !== null) return true;
+                    const actorObj = plainObj(obj.actor);
+                    if (actorObj && normalizeMs(firstValue([actorObj], ['timeOfAction', 'time_of_action'])) !== null) {
+                        return true;
+                    }
+                    if (normalizeMs(firstValue([obj], ['eventTimestamp', 'event_timestamp',
+                        'actionTime', 'action_time', 'eventTime', 'event_time'])) !== null) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            const eventMap = new Map();
+            const addEvent = (partial) => {
+                if (!partial || typeof partial !== 'object') return;
+                const timestampMs = finiteNum(partial.timestampMs);
+                if (timestampMs === null) return;
+                const program = str(partial.program) || 'utility';
+                const kind = str(partial.kind) || 'event';
+                const eventGuid = (partial.eventGuid === null || partial.eventGuid === undefined || partial.eventGuid === '')
+                    ? null : String(partial.eventGuid);
+                const state = (partial.state === null || partial.state === undefined) ? null : String(partial.state);
+                const scheduleMode = (partial.scheduleMode === null || partial.scheduleMode === undefined)
+                    ? null : String(partial.scheduleMode);
+                const stopReason = (partial.stopReason === null || partial.stopReason === undefined)
+                    ? null : String(partial.stopReason);
+                const actor = (typeof partial.actor === 'string' && partial.actor) ? partial.actor : null;
+                const actorLabel = actorLabelFor(actor, partial.actorLabel);
+                const isNobody = !!(actor && actor.toUpperCase().indexOf('NOBODY') !== -1);
+                const startMs = finiteNum(partial.startMs) !== null ? finiteNum(partial.startMs) : timestampMs;
+                const endMs = finiteNum(partial.endMs);
+                const inRange = inRangeForMs(timestampMs);
+                const entityResourceId = identityText(partial.entityResourceId);
+                const deviceResourceId = identityText(partial.deviceResourceId);
+                const deviceId = identityText(partial.deviceId);
+                const deviceName = identityText(partial.deviceName);
+                const whereId = identityText(partial.whereId);
+                const entityKey = entityKeyFor({
+                    entityResourceId: entityResourceId,
+                    deviceResourceId: deviceResourceId,
+                    deviceId: deviceId,
+                    whereId: whereId,
+                    deviceName: deviceName
+                }) || identityText(partial.entityKey) || '';
+                // Deduplicate the same recorded event surfacing through both the
+                // trait snapshot buckets and the derived trait context. Merge
+                // missing metadata into the first-seen (richer) record.
+                const dedupeKey = eventGuid
+                    ? `${program}|${eventGuid}|${timestampMs}|${entityKey}`
+                    : `${program}|${kind}|${timestampMs}|${state || ''}|${scheduleMode || ''}|${stopReason || ''}|${actor || ''}|${entityKey}`;
+                const existing = eventMap.get(dedupeKey);
+                if (existing) {
+                    const fill = (field, value) => {
+                        if ((existing[field] === null || existing[field] === undefined || existing[field] === '') &&
+                            value !== null && value !== undefined && value !== '') {
+                            existing[field] = value;
+                        }
+                    };
+                    fill('eventGuid', eventGuid);
+                    fill('state', state);
+                    fill('scheduleMode', scheduleMode);
+                    fill('stopReason', stopReason);
+                    fill('actor', actor);
+                    fill('entityResourceId', entityResourceId);
+                    fill('deviceResourceId', deviceResourceId);
+                    fill('deviceId', deviceId);
+                    fill('deviceName', deviceName);
+                    fill('whereId', whereId);
+                    fill('entityKey', entityKey);
+                    fill('partner', (partial.partner === null || partial.partner === undefined || partial.partner === '')
+                        ? null : String(partial.partner));
+                    if (existing.actor === actor && actor) existing.actorLabel = actorLabel;
+                    if (!existing.source || /^traitContext\./.test(existing.source)) {
+                        if (partial.source && !/^traitContext\./.test(String(partial.source))) {
+                            existing.source = String(partial.source);
+                        }
+                    }
+                    if (existing.actor && existing.actor.toUpperCase().indexOf('NOBODY') !== -1) {
+                        existing.actorNoBody = true;
+                    }
+                    return;
+                }
+                const baseId = `${program}:${eventGuid || kind}:${timestampMs}`;
+                const usedIds = new Set();
+                for (const seen of eventMap.values()) {
+                    if (seen && seen.id) usedIds.add(seen.id);
+                }
+                let id = baseId;
+                let suffix = 1;
+                while (usedIds.has(id)) {
+                    suffix += 1;
+                    id = `${baseId}#${suffix}`;
+                }
+                // The map is keyed by the dedupe key so the same event seen
+                // again is merged; ids stay deterministic for consumers.
+                const mapKey = dedupeKey;
+                const event = {
+                    id: id,
+                    program: program,
+                    kind: kind,
+                    eventGuid: eventGuid,
+                    state: state,
+                    scheduleMode: scheduleMode,
+                    stopReason: stopReason,
+                    actor: actor,
+                    actorLabel: actorLabel,
+                    partner: (partial.partner === null || partial.partner === undefined || partial.partner === '')
+                        ? null : String(partial.partner),
+                    entityResourceId: entityResourceId,
+                    deviceResourceId: deviceResourceId,
+                    deviceId: deviceId,
+                    deviceName: deviceName,
+                    whereId: whereId,
+                    entityKey: entityKey,
+                    startMs: startMs,
+                    endMs: endMs,
+                    timestampMs: timestampMs,
+                    timestampIso: isoFromMs(timestampMs),
+                    provenance: str(partial.provenance) || utilityLabel,
+                    source: str(partial.source) || 'latest snapshot',
+                    inRange: inRange,
+                    actorNoBody: isNobody,
+                    latestSnapshotOnly: false
+                };
+                eventMap.set(mapKey, event);
+            };
+
+            const buildEventFromRecord = (record, entry, bucket, classification, sourceLabel, opts) => {
+                const payload = plainObj(record) || {};
+                const entryObj = plainObj(entry) || payload;
+                const options = opts || {};
+                const kind = classification.kind;
+                const program = classification.program;
+                const isAction = kind === 'action' || kind === 'partner-program';
+                const isSettings = kind === 'settings';
+                const eventGuid = firstString([payload, entryObj],
+                    ['eventGuid', 'event_guid', 'eventId', 'event_id', 'programEventId',
+                        'program_event_id', 'actionId', 'action_id', 'activityId', 'activity_id']);
+                const state = firstString([payload, entryObj],
+                    ['state', 'status', 'actionState', 'action_state', 'programState',
+                        'program_state', 'enrollmentState', 'enrollment_state', 'displayState',
+                        'display_state', 'eventState', 'event_state']);
+                const scheduleMode = firstString([payload, entryObj],
+                    ['scheduleMode', 'schedule_mode', 'savingsMode', 'savings_mode',
+                        'programMode', 'program_mode', 'demandResponseMode', 'demand_response_mode', 'mode']);
+                const stopReason = firstString([payload, entryObj],
+                    ['stopReason', 'stop_reason', 'stopReasonType', 'stop_reason_type',
+                        'actionReason', 'action_reason', 'terminationReason', 'termination_reason', 'reason']);
+                const partner = firstString([payload, entryObj],
+                    ['partner', 'partnerName', 'partner_name', 'partnerId', 'partner_id',
+                        'provider', 'providerName', 'provider_name', 'utilityName', 'utility_name',
+                        'programName', 'program_name']);
+                const timestampMs = resolveEventTimestampMs(entryObj, payload, bucket);
+                if (timestampMs === null) return null;
+                const explicitEventTime = hasExplicitPayloadEventTime(payload, entryObj);
+                const meaningful = !!(eventGuid || state || scheduleMode || stopReason || partner);
+                if (!meaningful && !isAction) return null;
+                if (!isAction) {
+                    // Current-state-only traits must never become historical events.
+                    if (!explicitEventTime) return null;
+                    if (isSettings && !eventGuid) return null;
+                    if (!eventGuid && !state && !scheduleMode && !stopReason) return null;
+                }
+                if (entryObj && entryObj.available === false && entryObj.stale !== false) return null;
+                if (entryObj && entryObj.stale === true) return null;
+                const actorRaw = extractActorRaw(payload, entryObj);
+                const actorFallback = firstString([payload, entryObj], ['actorLabel', 'actor_label']);
+                const startRaw = firstValue([payload, entryObj],
+                    ['startMs', 'startTime', 'start_time', 'startTimestamp', 'start_timestamp',
+                        'eventStartMs', 'event_start_ms', 'effectiveStartMs']);
+                const endRaw = firstValue([payload, entryObj],
+                    ['endMs', 'endTime', 'end_time', 'endTimestamp', 'end_timestamp',
+                        'eventEndMs', 'event_end_ms', 'effectiveEndMs', 'expiresAt', 'expires_at']);
+                const provenance = (options && options.provenance)
+                    ? options.provenance
+                    : ((program === 'seasonal-savings' || program === 'utility' || program === 'demand-response')
+                        ? utilityLabel : snapshotLabel);
+                const identitySources = [];
+                const pushIdentitySource = (value) => {
+                    const obj = plainObj(value);
+                    if (!obj) return;
+                    if (identitySources.indexOf(obj) === -1) identitySources.push(obj);
+                };
+                if (payload !== entryObj) pushIdentitySource(payload);
+                pushIdentitySource(entryObj);
+                pushIdentitySource(safeGet(entryObj, 'envelope'));
+                pushIdentitySource(safeGet(options, 'envelope'));
+                // A bucket that names a single entity may still label an otherwise
+                // anonymous row, but only through its single-element id array; no
+                // bucket scalar fields or sibling row data are consulted.
+                let fallbackIdentitySources = null;
+                const bucketObj = plainObj(bucket);
+                if (bucketObj) {
+                    const rawIds = safeGet(bucketObj, 'entityResourceIds');
+                    const rawSnakeIds = safeGet(bucketObj, 'entity_resource_ids');
+                    const bucketIds = Array.isArray(rawIds) ? rawIds
+                        : (Array.isArray(rawSnakeIds) ? rawSnakeIds : null);
+                    if (bucketIds && bucketIds.length === 1) {
+                        fallbackIdentitySources = [{ entityResourceIds: bucketIds }];
+                    }
+                }
+                const identity = resolveEntityIdentity(identitySources, fallbackIdentitySources);
+                return {
+                    program: program,
+                    kind: kind,
+                    eventGuid: eventGuid,
+                    state: state,
+                    scheduleMode: scheduleMode,
+                    stopReason: stopReason,
+                    actor: actorRaw,
+                    actorLabel: actorLabelFor(actorRaw, actorFallback),
+                    partner: partner,
+                    entityResourceId: identity.entityResourceId,
+                    deviceResourceId: identity.deviceResourceId,
+                    deviceId: identity.deviceId,
+                    deviceName: identity.deviceName,
+                    whereId: identity.whereId,
+                    entityKey: entityKeyFor(identity),
+                    startMs: normalizeMs(startRaw),
+                    endMs: normalizeMs(endRaw),
+                    timestampMs: timestampMs,
+                    provenance: provenance,
+                    source: sourceLabel || 'latest snapshot'
+                };
+            };
+
+            const settingsByTrait = {};
+            const programSettings = {};
+            const latestRecord = { ms: null, record: null };
+            const recordCurrentSettings = (rec, traitKeys) => {
+                if (!rec || typeof rec !== 'object') return;
+                if (traitKeys) {
+                    for (const key of traitKeys) {
+                        if (key && !settingsByTrait[key]) settingsByTrait[key] = rec;
+                    }
+                }
+                const program = rec.program;
+                if (program) {
+                    const existing = programSettings[program];
+                    if (!existing || ((rec.timestampMs !== null && (existing.timestampMs === null ||
+                        rec.timestampMs > existing.timestampMs)) || (rec.available && !existing.available))) {
+                        programSettings[program] = rec;
+                    }
+                }
+                const ms = rec.timestampMs;
+                if (ms !== null && (latestRecord.ms === null || ms > latestRecord.ms)) {
+                    latestRecord.ms = ms;
+                    latestRecord.record = rec;
+                } else if (latestRecord.record === null && rec.available) {
+                    latestRecord.record = rec;
+                }
+            };
+
+            const buildSettingsRecord = (classification, traitKey, entry, bucket, sourceLabel) => {
+                const payload = plainObj(safeGet(entry, 'payload')) || plainObj(entry) || {};
+                const entryObj = plainObj(entry) || {};
+                const stale = entryIsStale(entryObj) || (bucket && bucket.stale === true && !entryIsAvailable(entryObj));
+                const available = entryIsAvailable(entryObj) && !stale;
+                let timestampMs = resolveEventTimestampMs(entryObj, payload, bucket);
+                if (timestampMs === null && bucket) {
+                    timestampMs = normalizeMs(firstValue([bucket], ['logTime', 'log_time']));
+                    if (timestampMs === null) {
+                        const latest = plainObj(bucket.latest);
+                        if (latest) timestampMs = normalizeMs(firstValue([latest], ['logTime', 'log_time']));
+                    }
+                }
+                const actorRaw = extractActorRaw(payload, entryObj);
+                const actorFallback = firstString([payload, entryObj], ['actorLabel', 'actor_label']);
+                const inRange = timestampMs === null
+                    ? (!hasRange && available)
+                    : inRangeForMs(timestampMs);
+                return {
+                    latestSnapshotOnly: true,
+                    source: 'latest snapshot',
+                    snapshotNotice: NOTICE,
+                    available: available,
+                    stale: stale,
+                    inRange: inRange,
+                    rangeMarker: inRange,
+                    timestampMs: timestampMs,
+                    timestampIso: isoFromMs(timestampMs),
+                    provenance: snapshotLabel,
+                    actor: actorRaw,
+                    actorLabel: actorLabelFor(actorRaw, actorFallback),
+                    state: firstString([payload, entryObj],
+                        ['state', 'status', 'actionState', 'action_state', 'programState',
+                            'program_state', 'enrollmentState', 'enrollment_state', 'displayState', 'display_state']),
+                    scheduleMode: firstString([payload, entryObj],
+                        ['scheduleMode', 'schedule_mode', 'savingsMode', 'savings_mode',
+                            'programMode', 'program_mode', 'demandResponseMode', 'demand_response_mode', 'mode']),
+                    stopReason: firstString([payload, entryObj],
+                        ['stopReason', 'stop_reason', 'stopReasonType', 'stop_reason_type',
+                            'actionReason', 'action_reason', 'reason']),
+                    partner: firstString([payload, entryObj],
+                        ['partner', 'partnerName', 'partner_name', 'partnerId', 'partner_id',
+                            'provider', 'providerName', 'provider_name', 'utilityName', 'utility_name',
+                            'programName', 'program_name']),
+                    program: classification.program,
+                    kind: classification.kind,
+                    traitKey: traitKey,
+                    eventGuid: firstString([payload, entryObj],
+                        ['eventGuid', 'event_guid', 'eventId', 'event_id', 'actionId', 'action_id']),
+                    sourcePath: str(entryObj.sourcePath) || str(safeGet(bucket, 'sourcePaths')) || sourceLabel || '',
+                    enrollment: {
+                        state: firstString([payload, entryObj],
+                            ['enrollmentState', 'enrollment_state', 'enrolled', 'enrollment', 'state', 'status']),
+                        scheduleMode: firstString([payload, entryObj],
+                            ['scheduleMode', 'schedule_mode', 'savingsMode', 'savings_mode', 'mode']),
+                        partner: firstString([payload, entryObj],
+                            ['partner', 'partnerName', 'partner_name', 'provider', 'utilityName', 'programName'])
+                    }
+                };
+            };
+
+            // 1. Trait snapshot buckets: events from recorded entries plus
+            //    latest-snapshot settings cards.
+            const presentTraitKeys = new Set();
+            for (const key of Object.keys(snapshotMap)) {
+                let bucket;
+                try { bucket = snapshotMap[key]; } catch (err) { bucket = null; }
+                if (!plainObj(bucket)) continue;
+                const traitKey = firstString([bucket, plainObj(bucket.latest)], ['traitKey']) || key;
+                const classification = classifyTraitKey(traitKey) || classifyTraitKey(key);
+                if (!classification) continue;
+                presentTraitKeys.add(normalizeKey(traitKey));
+                presentTraitKeys.add(normalizeKey(key));
+                const relevant = relevantNormalized.has(normalizeKey(traitKey)) ||
+                    relevantNormalized.has(normalizeKey(key));
+                const labelFor = traitKey;
+                if (bucket.stale === true || bucket.available === false) {
+                    if (relevant) warn(`${labelFor} snapshot is stale or unavailable`);
+                    continue;
+                }
+                const entries = getEntries(bucket);
+                for (const entry of entries) {
+                    if (!plainObj(entry)) continue;
+                    if (entry.stale === true) {
+                        if (relevant) warn(`${labelFor} contains a stale snapshot entry`);
+                        continue;
+                    }
+                    if (entry.available === false) continue;
+                    const payload = payloadOf(entry);
+                    const sourceLabel = str(entry.sourcePath) || firstString([bucket], ['sourcePaths']) ||
+                        `trait:${traitKey}`;
+                    const isPartnerLike = classification.program === 'partner';
+                    if (classification.kind === 'action' || isPartnerLike) {
+                        const ev = buildEventFromRecord(payload, entry, bucket, classification,
+                            sourceLabel, { provenance: isPartnerLike ? utilityLabel : utilityLabel });
+                        if (ev) addEvent(ev);
+                    } else {
+                        // Non-action traits only become events when they carry an
+                        // explicit recorded event (explicit payload event time
+                        // plus event metadata); snapshot-only traits never do.
+                        const ev = buildEventFromRecord(payload, entry, bucket, classification,
+                            sourceLabel, { provenance: utilityLabel });
+                        if (ev) addEvent(ev);
+                    }
+                }
+                const latestEntry = plainObj(bucket.latest) || entries[entries.length - 1] || bucket;
+                const settingsRecord = buildSettingsRecord(classification, traitKey, latestEntry, bucket,
+                    `trait:${traitKey}`);
+                if (relevant && settingsRecord.stale) warn(`${labelFor} snapshot is stale`);
+                recordCurrentSettings(settingsRecord, [key, traitKey]);
+            }
+
+            // 2. Trait context entries (latest-snapshot view; used for settings
+            //    cards, stale/absent warnings, and action events that carry an
+            //    explicit recorded event identity).
+            const contextKeys = Object.keys(traitContext);
+            for (const key of contextKeys) {
+                let rawEntry;
+                try { rawEntry = traitContext[key]; } catch (err) { rawEntry = null; }
+                const entry = plainObj(rawEntry);
+                if (!entry) continue;
+                const traitKey = firstString([entry], ['traitKey']) || key;
+                const classification = classifyTraitKey(traitKey) || classifyTraitKey(key);
+                if (!classification) continue;
+                presentTraitKeys.add(normalizeKey(traitKey));
+                presentTraitKeys.add(normalizeKey(key));
+                const relevant = relevantNormalized.has(normalizeKey(traitKey)) ||
+                    relevantNormalized.has(normalizeKey(key));
+                if (entry.stale === true || entry.available === false) {
+                    if (relevant) warn(`${traitKey} snapshot is stale or unavailable`);
+                    continue;
+                }
+                const payload = plainObj(entry.payload) || entry;
+                const settingsRecord = buildSettingsRecord(classification, traitKey, entry, null, `traitContext.${key}`);
+                recordCurrentSettings(settingsRecord, [key, traitKey]);
+                if (classification.kind === 'action' || classification.kind === 'partner-program') {
+                    const ev = buildEventFromRecord(payload, entry, null, classification,
+                        `traitContext.${key}`, { provenance: utilityLabel });
+                    if (ev) addEvent(ev);
+                } else {
+                    const ev = buildEventFromRecord(payload, entry, null, classification,
+                        `traitContext.${key}`, { provenance: utilityLabel });
+                    if (ev) addEvent(ev);
+                }
+            }
+
+            // 3. Partner program payloads (partner_programs/deltaforce buckets
+            //    or injected partner program data available to the viewer).
+            const partnerSources = [];
+            const addPartnerSource = (value, sourceLabel, depth) => {
+                if (value === null || value === undefined) return;
+                if (partnerSources.length > 64) return;
+                if (typeof value === 'string') {
+                    partnerSources.push({ value: value, source: sourceLabel });
+                    return;
+                }
+                if (Array.isArray(value)) {
+                    for (const item of value) addPartnerSource(item, sourceLabel, (depth || 0) + 1);
+                    return;
+                }
+                if (plainObj(value)) {
+                    partnerSources.push({ value: value, source: sourceLabel });
+                }
+            };
+            const partnerFieldNames = ['partnerProgramData', 'partnerPrograms', 'partnerProgramPayloads',
+                'partnerProgramEvents', 'partner_programs', 'deltaforce', 'deltaforceBucket',
+                'partnerProgramDataPayloads'];
+            const scanContainerForPartner = (container, label) => {
+                if (!plainObj(container) && !Array.isArray(container)) return;
+                for (const field of partnerFieldNames) {
+                    try {
+                        if (container[field] !== undefined) {
+                            addPartnerSource(container[field], `${label}.${field}`, 0);
+                        }
+                    } catch (err) {
+                        // Ignore throwing getters.
+                    }
+                }
+            };
+            scanContainerForPartner(this, 'viewer');
+            scanContainerForPartner(extras, 'filteredChartExtras');
+            try { scanContainerForPartner(this.chartExtras, 'chartExtras'); } catch (err) { /* ignore */ }
+            try { scanContainerForPartner(this.filteredChartExtras, 'filteredChartExtras'); } catch (err) { /* ignore */ }
+            scanContainerForPartner(traitContext, 'traitContext');
+            for (const key of Object.keys(snapshotMap)) {
+                if (/partner|deltaforce|programdata/i.test(key)) {
+                    let bucket;
+                    try { bucket = snapshotMap[key]; } catch (err) { bucket = null; }
+                    addPartnerSource(bucket, `traitSnapshots.${key}`, 0);
+                }
+            }
+            try {
+                if (this.currentTraits && typeof this.currentTraits === 'object') {
+                    scanContainerForPartner(this.currentTraits, 'currentTraits');
+                }
+            } catch (err) {
+                // Ignore malformed currentTraits.
+            }
+
+            const looksLikeProgramRecord = (obj) => {
+                if (!plainObj(obj)) return false;
+                const keys = ['eventGuid', 'event_guid', 'eventId', 'event_id', 'state', 'status',
+                    'scheduleMode', 'schedule_mode', 'stopReason', 'stop_reason', 'program',
+                    'programName', 'partner', 'partnerName', 'partner_name', 'eventType',
+                    'actionType', 'enrollment', 'timeOfAction', 'time_of_action',
+                    'eventTimestamp', 'event_timestamp'];
+                for (const k of keys) {
+                    try {
+                        if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return true;
+                    } catch (err) {
+                        // ignore
+                    }
+                }
+                return false;
+            };
+            const parseMaybeJsonText = (text) => {
+                const out = [];
+                if (typeof text !== 'string' || !text.trim()) return out;
+                const lines = text.split(/\r?\n/);
+                for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (!trimmed) continue;
+                    let parsed = null;
+                    try {
+                        if (utils && typeof utils.decodeJsonLine === 'function') {
+                            parsed = utils.decodeJsonLine(trimmed);
+                        }
+                    } catch (err) {
+                        parsed = null;
+                    }
+                    if (!parsed) {
+                        try { parsed = JSON.parse(trimmed); } catch (err) { parsed = null; }
+                    }
+                    if (parsed !== null && parsed !== undefined) out.push(parsed);
+                }
+                return out;
+            };
+            const collectPartnerRecords = (node, sourceLabel, depth, out) => {
+                if (node === null || node === undefined || (depth || 0) > 8) return;
+                if (typeof node === 'string') {
+                    const parsed = parseMaybeJsonText(node);
+                    for (const item of parsed) collectPartnerRecords(item, sourceLabel, (depth || 0) + 1, out);
+                    return;
+                }
+                if (Array.isArray(node)) {
+                    for (const item of node) collectPartnerRecords(item, sourceLabel, (depth || 0) + 1, out);
+                    return;
+                }
+                if (!plainObj(node)) return;
+                // Snapshot bucket / wrapper containers.
+                const containerKeys = ['entries', 'records', 'events', 'items', 'buckets', 'rows',
+                    'programs', 'payloads', 'data', 'latest', 'payload'];
+                let descended = false;
+                for (const key of containerKeys) {
+                    let child;
+                    try { child = node[key]; } catch (err) { child = undefined; }
+                    if (child === undefined || child === null) continue;
+                    if (Array.isArray(child) || plainObj(child) || typeof child === 'string') {
+                        if (key === 'latest' || key === 'payload') {
+                            // Only descend when the wrapper does not itself look
+                            // like a record; otherwise the same record is added twice.
+                            if (!looksLikeProgramRecord(node)) {
+                                collectPartnerRecords(child, sourceLabel, (depth || 0) + 1, out);
+                                descended = true;
+                            }
+                        } else {
+                            collectPartnerRecords(child, sourceLabel, (depth || 0) + 1, out);
+                            descended = true;
+                        }
+                    }
+                }
+                if (looksLikeProgramRecord(node) && !descended) {
+                    out.push({ record: node, source: sourceLabel });
+                } else if (looksLikeProgramRecord(node) && descended) {
+                    // Record may carry both a wrapper and own fields; keep it
+                    // only when it has a recorded timestamp of its own.
+                    if (resolveEventTimestampMs(node, node, null) !== null) {
+                        out.push({ record: node, source: sourceLabel });
+                    }
+                }
+            };
+            for (const sourceEntry of partnerSources) {
+                const records = [];
+                collectPartnerRecords(sourceEntry.value, sourceEntry.source, 0, records);
+                for (const item of records) {
+                    const record = plainObj(item.record);
+                    if (!record) continue;
+                    const programText = firstString([record],
+                        ['program', 'programType', 'program_type', 'programName', 'program_name',
+                            'partnerProgramType']);
+                    let classification = null;
+                    const normProgram = normalizeKey(programText);
+                    if (normProgram.indexOf('seasonal') !== -1 || normProgram.indexOf('saving') !== -1) {
+                        classification = { program: 'seasonal-savings', kind: 'action' };
+                    } else if (normProgram.indexOf('demand') !== -1) {
+                        classification = { program: 'demand-response', kind: 'action' };
+                    } else {
+                        classification = { program: 'partner', kind: 'partner-program' };
+                    }
+                    const ev = buildEventFromRecord(record, record, null, classification,
+                        item.source, { provenance: utilityLabel });
+                    if (ev) {
+                        if (!ev.partner) ev.partner = programText || null;
+                        addEvent(ev);
+                    }
+                    // Partner records also contribute a latest-snapshot card only
+                    // when they carry a recorded timestamp.
+                    const recordTs = resolveEventTimestampMs(record, record, null);
+                    if (recordTs !== null) {
+                        const rec = buildSettingsRecord(classification, 'partnerProgramData', record, null, item.source);
+                        rec.eventGuid = firstString([record], ['eventGuid', 'event_guid', 'eventId', 'event_id']);
+                        recordCurrentSettings(rec, ['partnerProgramData']);
+                    }
+                }
+            }
+
+            // 4. Absent/stale warnings for the known utility trait families.
+            for (const pair of RELEVANT_TRAITS) {
+                const normalized = normalizeKey(pair[0]);
+                if (!presentTraitKeys.has(normalized)) {
+                    // Check for an equivalent context/bucket alias with the same
+                    // normalized trait key before declaring it absent.
+                    let found = false;
+                    for (const present of presentTraitKeys) {
+                        if (present === normalized || present.indexOf(normalized) !== -1 ||
+                            normalized.indexOf(present) !== -1) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) warn(`${pair[1]} trait is absent`);
+                }
+            }
+
+            const events = Array.from(eventMap.values())
+                .filter((ev) => ev.inRange === true)
+                .sort((a, b) => {
+                    if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs;
+                    return String(a.id).localeCompare(String(b.id));
+                });
+
+            const provenanceSummary = {};
+            const eventCountsByProgram = {};
+            for (const ev of events) {
+                const prov = ev.provenance || snapshotLabel;
+                provenanceSummary[prov] = (provenanceSummary[prov] || 0) + 1;
+                eventCountsByProgram[ev.program] = (eventCountsByProgram[ev.program] || 0) + 1;
+            }
+
+            const rows = events.map((ev) => {
+                const detailParts = [];
+                if (ev.eventGuid) detailParts.push(`event ${ev.eventGuid}`);
+                if (ev.entityResourceId) detailParts.push(`entity: ${ev.entityResourceId}`);
+                if (ev.deviceName) detailParts.push(`device: ${ev.deviceName}`);
+                if (ev.whereId) detailParts.push(`where: ${ev.whereId}`);
+                if (ev.scheduleMode) detailParts.push(`schedule: ${ev.scheduleMode}`);
+                if (ev.stopReason) detailParts.push(`stop: ${ev.stopReason}`);
+                if (ev.partner) detailParts.push(`partner: ${ev.partner}`);
+                if (ev.actorLabel) detailParts.push(`actor: ${ev.actorLabel}`);
+                if (ev.timestampIso) detailParts.push(`at ${ev.timestampIso}`);
+                if (ev.inRange === false) detailParts.push('outside selected range');
+                const valueParts = [];
+                if (ev.state) valueParts.push(ev.state);
+                if (ev.scheduleMode) valueParts.push(ev.scheduleMode);
+                const identityParts = [];
+                if (ev.entityResourceId) identityParts.push(ev.entityResourceId);
+                if (ev.deviceName) identityParts.push(ev.deviceName);
+                if (ev.whereId) identityParts.push(ev.whereId);
+                const baseLabel = `${ev.program} — ${ev.kind}`;
+                const row = Object.assign({}, ev, {
+                    key: ev.id,
+                    label: identityParts.length > 0
+                        ? `${baseLabel} — ${identityParts.join(' — ')}` : baseLabel,
+                    value: valueParts.length > 0 ? valueParts.join(' — ') : (ev.state || ev.kind || '—'),
+                    detail: detailParts.join(' — '),
+                    domId: `utilityProgram_${ev.id}`
+                });
+                return row;
+            });
+
+            // Latest-snapshot currentSettings card. Range marker is false when
+            // the snapshot timestamp lies outside the selected range.
+            const currentSettings = emptyCurrentSettings();
+            currentSettings.entries = settingsByTrait;
+            currentSettings.programs = programSettings;
+            const latest = latestRecord.record;
+            if (latest) {
+                Object.assign(currentSettings, {
+                    available: latest.available === true,
+                    stale: latest.stale === true,
+                    inRange: latest.inRange === true,
+                    rangeMarker: latest.inRange === true,
+                    timestampMs: latest.timestampMs,
+                    timestampIso: latest.timestampIso,
+                    provenance: latest.provenance || snapshotLabel,
+                    actor: latest.actor,
+                    actorLabel: latest.actorLabel,
+                    state: latest.state,
+                    scheduleMode: latest.scheduleMode,
+                    stopReason: latest.stopReason,
+                    partner: latest.partner,
+                    program: latest.program,
+                    eventGuid: latest.eventGuid
+                });
+            } else {
+                // No timestamped latest snapshot: preserve a usable settings card
+                // when an untimestamped available entry exists.
+                const fallbackKey = Object.keys(settingsByTrait)[0];
+                const fallback = fallbackKey ? settingsByTrait[fallbackKey] : null;
+                if (fallback) {
+                    Object.assign(currentSettings, {
+                        available: fallback.available === true,
+                        stale: fallback.stale === true,
+                        inRange: fallback.inRange === true,
+                        rangeMarker: fallback.inRange === true,
+                        timestampMs: fallback.timestampMs,
+                        timestampIso: fallback.timestampIso,
+                        provenance: fallback.provenance || snapshotLabel,
+                        actor: fallback.actor,
+                        actorLabel: fallback.actorLabel,
+                        state: fallback.state,
+                        scheduleMode: fallback.scheduleMode,
+                        stopReason: fallback.stopReason,
+                        partner: fallback.partner,
+                        program: fallback.program,
+                        eventGuid: fallback.eventGuid
+                    });
+                }
+            }
+            currentSettings.latestSnapshotOnly = true;
+            // Alias program entries at the top level for convenient access.
+            for (const programName of Object.keys(programSettings)) {
+                currentSettings[programName] = programSettings[programName];
+            }
+            for (const traitKey of Object.keys(settingsByTrait)) {
+                if (currentSettings[traitKey] === undefined) {
+                    currentSettings[traitKey] = settingsByTrait[traitKey];
+                }
+            }
+
+            panel.source = partnerSources.length > 0
+                ? 'utility / seasonal savings / demand response / partner programs'
+                : 'utility / seasonal savings / demand response';
+            panel.events = events;
+            panel.currentSettings = currentSettings;
+            panel.hasProgramEvents = events.length > 0;
+            panel.provenanceSummary = provenanceSummary;
+            panel.eventCountsByProgram = eventCountsByProgram;
+            panel.rows = rows;
+            panel.warnings = Array.from(warningSet);
+            for (const row of rows) {
+                panel[row.key] = row;
+            }
+        } catch (err) {
+            // Keep deterministic plain defaults on malformed inputs.
+        }
+
+        // Build a plain-text summary of the latest-snapshot settings,
+        // independent of whether any events exist in the selected range.
+        {
+            const settings = (panel.currentSettings && typeof panel.currentSettings === 'object')
+                ? panel.currentSettings : {};
+            const scalarText = (value) => {
+                if (value === null || value === undefined) return '';
+                if (typeof value === 'string') return value.trim();
+                if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+                return '';
+            };
+            const safeObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+                ? value : null;
+            const fieldOf = (record, key) => {
+                try { return record ? record[key] : undefined; } catch (err) { return undefined; }
+            };
+            const recordFields = (record) => {
+                const enrollment = safeObj(fieldOf(record, 'enrollment')) || {};
+                return {
+                    program: scalarText(fieldOf(record, 'program')),
+                    traitKey: scalarText(fieldOf(record, 'traitKey')),
+                    state: scalarText(fieldOf(record, 'state')) || scalarText(enrollment.state),
+                    enrollmentState: scalarText(enrollment.state),
+                    scheduleMode: scalarText(fieldOf(record, 'scheduleMode')) || scalarText(enrollment.scheduleMode),
+                    actorLabel: scalarText(fieldOf(record, 'actorLabel')) || scalarText(fieldOf(record, 'actor')),
+                    partner: scalarText(fieldOf(record, 'partner')) || scalarText(enrollment.partner),
+                    stopReason: scalarText(fieldOf(record, 'stopReason')),
+                    available: fieldOf(record, 'available') === true,
+                    timestampMs: fieldOf(record, 'timestampMs'),
+                    timestampIso: scalarText(fieldOf(record, 'timestampIso'))
+                };
+            };
+            const hasRecognizable = (fields) => !!(
+                fields.program || fields.traitKey || fields.state || fields.enrollmentState ||
+                fields.scheduleMode || fields.actorLabel || fields.partner || fields.stopReason ||
+                fields.available ||
+                (typeof fields.timestampMs === 'number' && isFinite(fields.timestampMs)) ||
+                fields.timestampIso
+            );
+            const formatFields = (fields) => {
+                const parts = [];
+                if (fields.state) parts.push(`state: ${fields.state}`);
+                if (fields.scheduleMode) parts.push(`scheduleMode: ${fields.scheduleMode}`);
+                if (fields.actorLabel) parts.push(`actor: ${fields.actorLabel}`);
+                if (fields.partner) parts.push(`partner: ${fields.partner}`);
+                if (fields.stopReason) parts.push(`stopReason: ${fields.stopReason}`);
+                if (fields.available) parts.push('available');
+                return parts.join('; ');
+            };
+            const lines = [
+                'Latest snapshot — imported utility / seasonal-savings program enrollment and settings (not selected-range history).'
+            ];
+            const snapshotMs = fieldOf(settings, 'timestampMs');
+            const snapshotIso = scalarText(fieldOf(settings, 'timestampIso')) ||
+                (typeof snapshotMs === 'number' && isFinite(snapshotMs)
+                    ? (() => { try { return new Date(snapshotMs).toISOString(); } catch (err) { return ''; } })()
+                    : '');
+            const snapshotWhen = snapshotIso ||
+                (typeof snapshotMs === 'number' && isFinite(snapshotMs) ? String(snapshotMs) : 'unknown');
+            lines.push(`Latest snapshot timestamp: ${snapshotWhen} — latestSnapshotOnly: ${settings.latestSnapshotOnly === true ? 'true' : 'false'}`);
+
+            const seenRecords = [];
+            const seenSet = typeof Set === 'function' ? new Set() : null;
+            const addLine = (label, key, record) => {
+                if (!record || typeof record !== 'object') return;
+                if (seenSet) {
+                    if (seenSet.has(record)) return;
+                    seenSet.add(record);
+                } else if (seenRecords.indexOf(record) !== -1) {
+                    return;
+                } else {
+                    seenRecords.push(record);
+                }
+                const fields = recordFields(record);
+                if (!hasRecognizable(fields)) return;
+                const descriptor = fields.program || fields.traitKey || key;
+                const detail = formatFields(fields);
+                lines.push(`- ${label} ${descriptor}${detail ? ` — ${detail}` : ''}`);
+            };
+            const programs = safeObj(fieldOf(settings, 'programs')) || {};
+            for (const programKey of Object.keys(programs)) {
+                addLine('program', programKey, fieldOf(programs, programKey));
+            }
+            const entries = safeObj(fieldOf(settings, 'entries')) || {};
+            for (const traitKey of Object.keys(entries)) {
+                addLine('trait', traitKey, fieldOf(entries, traitKey));
+            }
+            const hasSettings = lines.length > 2;
+            if (!hasSettings) {
+                lines.push('No program settings in latest snapshot.');
+            }
+            const summaryText = lines.join('\n');
+            panel.currentSettingsText = summaryText;
+            panel.hasCurrentSettings = hasSettings;
+        }
+
+        this.utilityProgramPanel = panel;
+
+        // Null-safe DOM writes: missing elements are skipped, never throw.
+        const setText = (id, text) => {
+            try {
+                if (typeof document === 'undefined' || !document) return;
+                const el = document.getElementById(id);
+                if (el) el.textContent = text;
+            } catch (err) {
+                // Stub documents without these elements must not break rendering.
+            }
+        };
+        setText('utilityProgramSnapshotNotice', NOTICE);
+        setText('utilityProgramSettings', panel.currentSettingsText || '');
+        try {
+            if (typeof document !== 'undefined' && document) {
+                const el = document.getElementById('utilityProgramPanel');
+                if (el) {
+                    el.textContent = panel.events.length > 0
+                        ? panel.events.map((ev) => `${ev.program}: ${ev.state || ev.kind}`).join(' | ')
+                        : 'No utility program events in selected range';
+                }
+            }
+        } catch (err) {
+            // Ignore DOM failures.
+        }
+
+        return this.utilityProgramPanel;
+    }
+
+    // Device health snapshot + data coverage gap model. Builds a plain
+    // serializable object from the latest trait context (never recomputed from
+    // selected-range history for trait values) and exposes the selected-range
+    // record coverage gaps as missing data coverage, explicitly NOT a proven
+    // device outage. Every helper is feature-detected and every context/DOM
+    // access is null-safe; never throws.
+    // Remote Comfort Sensing (RCS) snapshot model: active sensor identity,
+    // selection schedule, failsafe status, sensing enabled/state, sensor
+    // insights/data recency and associated sensors with multi-entity
+    // metadata. Every value is a latest trait snapshot (never recomputed from
+    // selected-range history); single-value snapshots are explicitly labelled
+    // via snapshotOnly/snapshotNotice, and hasSensorHistory is true only when
+    // real recorded sensor samples with timestamps exist in the selected
+    // range. Helper/context/DOM access is defensive and never throws.
+    renderRcsPanel() {
+        const SNAPSHOT_SOURCE = 'latest snapshot';
+        const SNAPSHOT_NOTICE = 'Latest snapshot — not selected-range history';
+        const SNAPSHOT_ONLY_NOTICE = 'Values are single trait snapshots (latest recorded values) and must not be read as historical sensor curves.';
+        const HISTORY_PRESENT_NOTICE = 'Recorded sensor samples exist in the selected range; latest values remain trait snapshots.';
+        const NO_VALUE = '—';
+
+        const plainObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+            ? value : null;
+        const safeGet = (obj, key) => {
+            try {
+                if (!obj || typeof obj !== 'object') return undefined;
+                return obj[key];
+            } catch (err) {
+                return undefined;
+            }
+        };
+        const safeKeys = (obj) => {
+            try {
+                if (!obj || typeof obj !== 'object') return [];
+                return Object.keys(obj);
+            } catch (err) {
+                return [];
+            }
+        };
+        const normKey = (key) => String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const str = (value) => (typeof value === 'string') ? value : '';
+        const scalarText = (value) => {
+            if (value === null || value === undefined) return '';
+            if (typeof value === 'string') return value;
+            if (typeof value === 'number' && isFinite(value)) return String(value);
+            if (typeof value === 'boolean') return value ? 'true' : 'false';
+            return '';
+        };
+        const finiteNum = (value) => {
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value.trim() !== '') {
+                const parsed = Number(value);
+                return isFinite(parsed) ? parsed : null;
+            }
+            return null;
+        };
+        const isoFromMs = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return '';
+            try {
+                return new Date(ms).toISOString();
+            } catch (err) {
+                return '';
+            }
+        };
+        const msFromValue = (value) => {
+            if (value instanceof Date) {
+                const t = value.getTime();
+                return isFinite(t) ? t : null;
+            }
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value.trim() !== '') {
+                const trimmed = value.trim();
+                if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+                    const n = Number(trimmed);
+                    if (isFinite(n)) return n;
+                }
+                const parsed = Date.parse(trimmed);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        const parseBool = (value) => {
+            if (typeof value === 'boolean') return value;
+            if (typeof value === 'number') return value === 1 ? true : (value === 0 ? false : null);
+            if (typeof value === 'string') {
+                const v = value.trim().toLowerCase();
+                if (['true', 'yes', '1', 'on', 'active', 'enabled'].includes(v)) return true;
+                if (['false', 'no', '0', 'off', 'inactive', 'disabled'].includes(v)) return false;
+            }
+            return null;
+        };
+        const sourcesFor = (entry) => {
+            const out = [];
+            const e = plainObj(entry);
+            if (!e) return out;
+            out.push(e);
+            const payload = plainObj(safeGet(e, 'payload'));
+            if (payload) out.push(payload);
+            const val = plainObj(safeGet(e, 'value'));
+            if (val) out.push(val);
+            const latest = plainObj(safeGet(e, 'latest'));
+            if (latest) {
+                out.push(latest);
+                const latestPayload = plainObj(safeGet(latest, 'payload'));
+                if (latestPayload) out.push(latestPayload);
+            }
+            const data = plainObj(safeGet(e, 'data'));
+            if (data) out.push(data);
+            return out;
+        };
+        const firstValue = (entry, keys) => {
+            const sources = sourcesFor(entry);
+            if (sources.length === 0 || !Array.isArray(keys)) return null;
+            for (const source of sources) {
+                for (const key of keys) {
+                    const v = safeGet(source, key);
+                    if (v !== undefined && v !== null && v !== '') return v;
+                }
+            }
+            const wanted = new Set(keys.map(normKey));
+            for (const source of sources) {
+                for (const k of safeKeys(source)) {
+                    if (!wanted.has(normKey(k))) continue;
+                    const v = safeGet(source, k);
+                    if (v !== undefined && v !== null && v !== '') return v;
+                }
+            }
+            return null;
+        };
+        const firstValueFrom = (entries, keys) => {
+            if (!Array.isArray(entries)) return null;
+            for (const entry of entries) {
+                const v = firstValue(entry, keys);
+                if (v !== null) return v;
+            }
+            return null;
+        };
+        const toDisplayTemp = (value) => {
+            const n = finiteNum(value);
+            if (n === null) return null;
+            try {
+                if (typeof this.getTemperatureForDisplay === 'function') {
+                    const converted = this.getTemperatureForDisplay(n);
+                    if (typeof converted === 'number' && isFinite(converted)) return converted;
+                }
+            } catch (err) {
+                /* fall through to raw value */
+            }
+            return n;
+        };
+
+        const nowMs = Date.now();
+        const recencyLabelFor = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return '';
+            const diff = Math.max(0, nowMs - ms);
+            if (diff < 60000) return 'just now';
+            const mins = Math.floor(diff / 60000);
+            if (mins < 60) return `${mins}m ago`;
+            const hrs = Math.floor(mins / 60);
+            if (hrs < 24) return `${hrs}h ago`;
+            const days = Math.floor(hrs / 24);
+            return `${days}d ago`;
+        };
+
+        // Selected-range window (null-safe; null means unbounded).
+        let rangeStartMs = null;
+        let rangeEndMs = null;
+        try {
+            const active = plainObj(this.activeDateRange);
+            if (active) {
+                if (typeof active.startMs === 'number' && isFinite(active.startMs)) rangeStartMs = active.startMs;
+                if (typeof active.endMs === 'number' && isFinite(active.endMs)) rangeEndMs = active.endMs;
+            }
+        } catch (err) {
+            rangeStartMs = null;
+            rangeEndMs = null;
+        }
+        const inRangeMs = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return false;
+            if (rangeStartMs !== null && ms < rangeStartMs) return false;
+            if (rangeEndMs !== null && ms > rangeEndMs) return false;
+            return true;
+        };
+
+        // Provenance labels via feature-detected presenceUtils.
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
+        }
+        let snapshotLabel = 'trait snapshot (latest)';
+        try {
+            const labels = (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+                ? utils.PROVENANCE_LABELS : null;
+            if (labels && typeof labels.trait_snapshot_latest === 'string' && labels.trait_snapshot_latest) {
+                snapshotLabel = labels.trait_snapshot_latest;
+            }
+        } catch (err) {
+            snapshotLabel = 'trait snapshot (latest)';
+        }
+
+        // Trait context resolution chain (same as renderTraitStatusPanels).
+        let traitContext = {};
+        let extras = null;
+        try {
+            extras = (typeof this.getFilteredChartExtras === 'function')
+                ? this.getFilteredChartExtras() : null;
+        } catch (err) {
+            extras = null;
+        }
+        try {
+            const extrasContext = (extras && extras.traitContext &&
+                typeof extras.traitContext === 'object' && !Array.isArray(extras.traitContext)
+                && Object.keys(extras.traitContext).length > 0)
+                ? extras.traitContext : null;
+            if (extrasContext) {
+                traitContext = extrasContext;
+            } else {
+                try {
+                    const current = (typeof this.getCurrentTraitContext === 'function')
+                        ? this.getCurrentTraitContext() : null;
+                    if (current && typeof current === 'object' && !Array.isArray(current)) {
+                        traitContext = current;
+                    }
+                } catch (err) {
+                    traitContext = {};
+                }
+            }
+        } catch (err) {
+            traitContext = {};
+        }
+        if (!plainObj(traitContext)) traitContext = {};
+
+        let currentTraits = {};
+        try {
+            if (plainObj(this.currentTraits)) currentTraits = this.currentTraits;
+        } catch (err) {
+            currentTraits = {};
+        }
+        try {
+            const extrasTraits = extras ? plainObj(extras.currentTraits) : null;
+            if (extrasTraits && safeKeys(extrasTraits).length > 0) {
+                currentTraits = Object.assign({}, currentTraits, extrasTraits);
+            }
+        } catch (err) {
+            /* keep this.currentTraits */
+        }
+
+        let snapshotMap = {};
+        try {
+            if (plainObj(this.traitSnapshots)) snapshotMap = this.traitSnapshots;
+        } catch (err) {
+            snapshotMap = {};
+        }
+
+        const STATE_ALIASES = new Set([
+            'remotecomfortsensingstate', 'remotecomfortsensingstatetrait',
+            'rcsstate', 'rcsstatetrait', 'remotesensor', 'remotesensortrait',
+            'rcssensor', 'rcssensortrait', 'remotecomfortsensing',
+            'comfortsensingstate', 'remotesensingstate', 'rcs'
+        ]);
+        const SETTINGS_ALIASES = new Set([
+            'remotecomfortsensingsettings', 'remotecomfortsensingsettingtrait',
+            'remotecomfortsensingsetting', 'rcssettings', 'rcssettingsttrait',
+            'rcsselectionschedule', 'selectionschedule', 'sensorschedule',
+            'selectionschedulesettings', 'sensorschedulesettings', 'comfortsensingsettings'
+        ]);
+        const REMOTE_ALIASES = new Set([
+            'remotesensor', 'rcs', 'rcssensor', 'remotecomfortsensingstate',
+            'remotecomfortsensing', 'comfortsensing', 'rcsstate', 'remotesensing'
+        ]);
+        const CONTAINER_HINTS = ['rcs', 'remotecomfort', 'comfortsensing', 'remotesensor',
+            'sensors', 'sensortraits', 'traitcontext', 'thermostatstate', 'settings', 'state'];
+
+        const findEntries = (root, aliasSet) => {
+            const results = [];
+            const seen = new Set();
+            const visit = (node, level) => {
+                if (level > 3 || !node || typeof node !== 'object') return;
+                let o;
+                try { o = node; } catch (err) { return; }
+                if (seen.has(o)) return;
+                seen.add(o);
+                if (Array.isArray(o)) {
+                    for (const item of o) visit(item, level + 1);
+                    return;
+                }
+                const keys = safeKeys(o);
+                for (const k of keys) {
+                    const v = safeGet(o, k);
+                    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+                    if (aliasSet.has(normKey(k))) results.push(v);
+                }
+                for (const k of keys) {
+                    const v = safeGet(o, k);
+                    const p = plainObj(v);
+                    if (!p) continue;
+                    const tk = safeGet(p, 'traitKey');
+                    if (typeof tk === 'string' && aliasSet.has(normKey(tk))) results.push(p);
+                }
+                if (level >= 2) return;
+                for (const k of keys) {
+                    const v = safeGet(o, k);
+                    if (!v || typeof v !== 'object') continue;
+                    const nk = normKey(k);
+                    if (aliasSet.has(nk)) continue;
+                    if (Array.isArray(v)) {
+                        for (const item of v) {
+                            if (item && typeof item === 'object') visit(item, level + 1);
+                        }
+                        continue;
+                    }
+                    if (!plainObj(v)) continue;
+                    if (CONTAINER_HINTS.some((hint) => nk.includes(hint))) visit(v, level + 1);
+                }
+            };
+            visit(root, 0);
+            return results;
+        };
+
+        const entryMs = (entry) => {
+            if (!entry) return null;
+            let ms = msFromValue(firstValue(entry, ['timestampMs', 'timestamp_ms', 'timestamp',
+                'timestampIso', 'timestamp_iso', 'logTime', 'log_time', 'logTimeMs',
+                'eventTimestamp', 'event_timestamp', 'timeOfAction', 'time_of_action',
+                'lastUpdateTime', 'last_update_time', 'recordedAt', 'recorded_at', 'time']));
+            if (ms !== null) return ms;
+            const payload = plainObj(safeGet(entry, 'payload'));
+            if (payload) {
+                ms = msFromValue(firstValue(payload, ['timestampMs', 'timestamp_ms', 'timestamp',
+                    'timestampIso', 'logTime', 'log_time', 'timeOfAction', 'time_of_action',
+                    'lastUpdateTime', 'last_update_time', 'recordedAt', 'recorded_at', 'time']));
+            }
+            return ms;
+        };
+
+        const entryUsable = (entry) => {
+            if (!entry) return false;
+            if (entry.stale === true) return false;
+            if (entry.available === true) return true;
+            if (entry.available === false) return false;
+            return firstValue(entry, ['activeSensor', 'active_sensor', 'sensorName', 'sensor_name',
+                'deviceName', 'device_name', 'status', 'state', 'sensingState', 'sensing_state',
+                'sensingEnabled', 'sensing_enabled', 'selectionSchedule', 'schedule', 'failsafe',
+                'failsafeStatus', 'failsafe_status', 'temperature', 'humidity']) !== null;
+        };
+
+        const entryFromBucket = (bucket, fallbackKey) => {
+            if (!plainObj(bucket)) return null;
+            const latest = plainObj(safeGet(bucket, 'latest')) || bucket;
+            const payload = plainObj(safeGet(latest, 'payload')) || plainObj(safeGet(bucket, 'payload')) || {};
+            const logRaw = (safeGet(latest, 'logTime') !== undefined && safeGet(latest, 'logTime') !== null)
+                ? safeGet(latest, 'logTime')
+                : ((safeGet(bucket, 'logTime') !== undefined && safeGet(bucket, 'logTime') !== null)
+                    ? safeGet(bucket, 'logTime') : null);
+            const ts = msFromValue(logRaw);
+            let entityId = safeGet(latest, 'entityResourceId');
+            if (entityId === undefined || entityId === null) {
+                const ids = safeGet(bucket, 'entityResourceIds');
+                entityId = (Array.isArray(ids) && ids.length > 0) ? ids[0] : safeGet(bucket, 'entityResourceId');
+            }
+            return Object.assign({}, payload, {
+                traitKey: str(safeGet(bucket, 'traitKey')) || str(fallbackKey),
+                source: SNAPSHOT_SOURCE,
+                available: safeGet(bucket, 'available') === true && safeGet(bucket, 'stale') !== true,
+                stale: safeGet(bucket, 'stale') === true,
+                timestampMs: ts,
+                timestampIso: isoFromMs(ts),
+                entityResourceId: (entityId !== undefined && entityId !== null && typeof entityId !== 'object')
+                    ? String(entityId) : null,
+                entityResourceIds: Array.isArray(safeGet(bucket, 'entityResourceIds'))
+                    ? safeGet(bucket, 'entityResourceIds').slice() : [],
+                sourcePaths: Array.isArray(safeGet(bucket, 'sourcePaths'))
+                    ? safeGet(bucket, 'sourcePaths').slice() : []
+            });
+        };
+
+        const bucketDerivedEntries = new Set();
+        const bucketEntriesForKeys = (aliasSet) => {
+            const out = [];
+            for (const key of safeKeys(snapshotMap)) {
+                const bucket = plainObj(safeGet(snapshotMap, key));
+                if (!bucket) continue;
+                const tk = str(safeGet(bucket, 'traitKey')) || key;
+                if (!aliasSet.has(normKey(tk)) && !aliasSet.has(normKey(key))) continue;
+                const entry = entryFromBucket(bucket, key);
+                if (entry) {
+                    bucketDerivedEntries.add(entry);
+                    out.push(entry);
+                }
+            }
+            return out;
+        };
+
+        const stateEntries = findEntries(traitContext, STATE_ALIASES);
+        const settingsEntries = findEntries(traitContext, SETTINGS_ALIASES);
+        const currentStateEntries = findEntries(currentTraits, STATE_ALIASES);
+        const currentSettingsEntries = findEntries(currentTraits, SETTINGS_ALIASES);
+        const bucketStateEntries = bucketEntriesForKeys(STATE_ALIASES);
+        const bucketSettingsEntries = bucketEntriesForKeys(SETTINGS_ALIASES);
+        const remoteEntry = plainObj(traitContext.remoteSensor)
+            || plainObj(currentTraits.remoteSensor)
+            || findEntries(traitContext, REMOTE_ALIASES).find((e) => plainObj(e))
+            || bucketStateEntries.find((e) => REMOTE_ALIASES.has(normKey(e.traitKey)))
+            || null;
+
+        const seenEntries = new Set();
+        const rcsSources = [];
+        const pushSource = (entry) => {
+            const e = plainObj(entry);
+            if (!e || seenEntries.has(e)) return;
+            seenEntries.add(e);
+            rcsSources.push(e);
+        };
+        pushSource(remoteEntry);
+        for (const e of stateEntries) pushSource(e);
+        for (const e of settingsEntries) pushSource(e);
+        for (const e of currentStateEntries) pushSource(e);
+        for (const e of currentSettingsEntries) pushSource(e);
+        for (const e of bucketStateEntries) pushSource(e);
+        for (const e of bucketSettingsEntries) pushSource(e);
+
+        const stateEntry = stateEntries[0] || currentStateEntries[0] || bucketStateEntries[0]
+            || remoteEntry || null;
+        const settingsEntry = settingsEntries[0] || currentSettingsEntries[0]
+            || bucketSettingsEntries[0] || null;
+
+        // ---- Active sensor identity ------------------------------------
+        let activeNameRaw = firstValueFrom(rcsSources, ['activeSensor', 'active_sensor',
+            'activeSensorName', 'active_sensor_name', 'sensorName', 'sensor_name',
+            'deviceName', 'device_name', 'entityName', 'entity_name',
+            'selectedSensor', 'selected_sensor', 'sensor']);
+        let activeName = '';
+        let activeEntityFromObj = null;
+        const activeNameObj = plainObj(activeNameRaw);
+        if (activeNameObj) {
+            const objName = firstValue(activeNameObj, ['name', 'deviceName', 'device_name',
+                'sensorName', 'sensor_name', 'label', 'displayName', 'entityName']);
+            const objEntity = firstValue(activeNameObj, ['entityResourceId', 'entity_resource_id',
+                'id', 'resourceId', 'resource_id', 'sensorId', 'sensor_id']);
+            activeName = scalarText(objName);
+            activeEntityFromObj = scalarText(objEntity) || null;
+        } else {
+            activeName = scalarText(activeNameRaw);
+        }
+        let activeEntity = firstValueFrom(rcsSources, ['entityResourceId', 'entity_resource_id',
+            'activeSensorEntityResourceId', 'sensorId', 'sensor_id', 'deviceId', 'device_id',
+            'resourceId', 'resource_id']);
+        let activeEntityId = activeEntityFromObj || scalarText(activeEntity) || null;
+        if (!activeEntityId) {
+            const remoteEntity = remoteEntry ? firstValue(remoteEntry,
+                ['entityResourceId', 'entity_resource_id']) : null;
+            activeEntityId = scalarText(remoteEntity) || null;
+        }
+        if (!activeName) {
+            activeName = scalarText(firstValueFrom(rcsSources, ['activeSensor', 'deviceName',
+                'device_name', 'sensorName', 'sensor_name', 'entityName'])) || activeEntityId || '';
+        }
+
+        // ---- Selection schedule ----------------------------------------
+        const schedule = [];
+        const scheduleSeen = new Set();
+        const pushScheduleItem = (item, fallbackDay) => {
+            if (item === null || item === undefined) return;
+            if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+                const text = String(item);
+                if (!text) return;
+                const dedupe = 'scalar:' + text + '|' + (fallbackDay || '');
+                if (scheduleSeen.has(dedupe)) return;
+                scheduleSeen.add(dedupe);
+                schedule.push({
+                    label: text,
+                    text: text,
+                    day: fallbackDay || '',
+                    days: fallbackDay ? [fallbackDay] : [],
+                    startTime: '',
+                    endTime: '',
+                    time: '',
+                    sensor: '',
+                    entityResourceId: null,
+                    active: null
+                });
+                return;
+            }
+            const obj = plainObj(item);
+            if (!obj) return;
+            const sensorVal = firstValue(obj, ['sensor', 'sensorName', 'sensor_name',
+                'activeSensor', 'active_sensor', 'deviceName', 'device_name', 'entityName']);
+            const startVal = firstValue(obj, ['startTime', 'start_time', 'start', 'from',
+                'begin', 'startMs', 'start_ms']);
+            const endVal = firstValue(obj, ['endTime', 'end_time', 'end', 'to', 'until',
+                'endMs', 'end_ms']);
+            const timeVal = firstValue(obj, ['time', 'timeOfDay', 'time_of_day', 'hour',
+                'at', 'timestamp', 'timestampMs']);
+            const dayVal = firstValue(obj, ['day', 'dayOfWeek', 'day_of_week', 'weekday']);
+            let daysVal = firstValue(obj, ['days', 'daysOfWeek', 'days_of_week', 'weekdays']);
+            if (daysVal === null && fallbackDay) daysVal = fallbackDay;
+            let days = [];
+            if (Array.isArray(daysVal)) {
+                days = daysVal.map((d) => scalarText(d)).filter(Boolean);
+            } else if (typeof daysVal === 'string' && daysVal) {
+                days = daysVal.split(/[,\s]+/).filter(Boolean);
+            } else if (dayVal !== null) {
+                const dv = scalarText(dayVal);
+                if (dv) days = [dv];
+            }
+            const sensor = scalarText(sensorVal);
+            const entity = firstValue(obj, ['entityResourceId', 'entity_resource_id',
+                'sensorId', 'sensor_id', 'deviceId', 'device_id']);
+            const labelBits = [];
+            if (days.length) labelBits.push(days.join('/'));
+            if (startVal !== null && endVal !== null) {
+                labelBits.push(`${scalarText(startVal)}-${scalarText(endVal)}`);
+            } else if (timeVal !== null) {
+                labelBits.push(scalarText(timeVal));
+            }
+            if (sensor) labelBits.push(sensor);
+            const explicitLabel = scalarText(firstValue(obj, ['label', 'name', 'description', 'text']));
+            const label = labelBits.length > 0 ? labelBits.join(' ') : (explicitLabel || 'schedule entry');
+            const activeVal = firstValue(obj, ['active', 'enabled', 'isActive', 'is_active']);
+            const dedupe = 'obj:' + label + '|' + sensor + '|' + scalarText(entity);
+            if (scheduleSeen.has(dedupe)) return;
+            scheduleSeen.add(dedupe);
+            schedule.push({
+                label: label,
+                text: label,
+                days: days,
+                startTime: startVal !== null ? scalarText(startVal) : '',
+                endTime: endVal !== null ? scalarText(endVal) : '',
+                time: timeVal !== null ? scalarText(timeVal) : '',
+                sensor: sensor,
+                entityResourceId: scalarText(entity) || null,
+                active: parseBool(activeVal)
+            });
+        };
+        const addScheduleValue = (value) => {
+            if (value === null || value === undefined) return;
+            if (Array.isArray(value)) {
+                for (const item of value) pushScheduleItem(item, '');
+                return;
+            }
+            const obj = plainObj(value);
+            if (!obj) {
+                pushScheduleItem(value, '');
+                return;
+            }
+            let handled = false;
+            const listKeys = ['entries', 'times', 'schedule', 'windows', 'slots', 'periods',
+                'items', 'rules', 'events', 'ranges', 'intervals'];
+            for (const k of safeKeys(obj)) {
+                const v = safeGet(obj, k);
+                if (Array.isArray(v)) {
+                    handled = true;
+                    const nk = normKey(k);
+                    const isDayKey = !listKeys.includes(nk);
+                    for (const item of v) pushScheduleItem(item, isDayKey ? k : '');
+                } else if (plainObj(v)) {
+                    handled = true;
+                    for (const dk of safeKeys(v)) {
+                        const dv = safeGet(v, dk);
+                        if (Array.isArray(dv)) {
+                            for (const item of dv) pushScheduleItem(item, dk);
+                        } else if (plainObj(dv)) {
+                            pushScheduleItem(dv, dk);
+                        } else if (typeof dv === 'string' || typeof dv === 'number') {
+                            pushScheduleItem(dv, dk);
+                        }
+                    }
+                }
+            }
+            if (!handled) pushScheduleItem(obj, '');
+        };
+        const SCHEDULE_KEYS = ['selectionSchedule', 'selection_schedule', 'sensorSchedule',
+            'sensor_schedule', 'schedule', 'scheduleEntries', 'schedule_entries',
+            'selectionScheduleEntries', 'selection_schedule_entries', 'selectionTimes',
+            'selection_times', 'selectedTimes', 'selected_times', 'times', 'timeWindows',
+            'time_windows', 'windows', 'periods', 'sensorSelection', 'sensor_selection',
+            'selectedSensors', 'selected_sensors'];
+        for (const entry of rcsSources) {
+            const rawSchedule = firstValue(entry, SCHEDULE_KEYS);
+            if (rawSchedule !== null) addScheduleValue(rawSchedule);
+        }
+
+        // ---- Failsafe status -------------------------------------------
+        let failsafeStatus = '';
+        let failsafeActive = null;
+        let failsafeReason = '';
+        let failsafeTsMs = null;
+        let failsafeEntryRef = null;
+        const applyFailsafeValue = (val, entryRef) => {
+            if (val === null || val === undefined) return;
+            if (!failsafeEntryRef && entryRef) failsafeEntryRef = entryRef;
+            if (typeof val === 'boolean') {
+                if (failsafeActive === null) failsafeActive = val;
+                if (!failsafeStatus) failsafeStatus = val ? 'active' : 'inactive';
+                return;
+            }
+            if (typeof val === 'string' || typeof val === 'number') {
+                const text = scalarText(val);
+                if (text && !failsafeStatus) failsafeStatus = text;
+                return;
+            }
+            const obj = plainObj(val);
+            if (!obj) return;
+            const st = firstValue(obj, ['status', 'state', 'mode', 'label', 'value',
+                'failsafeStatus', 'failsafe_status']);
+            if (st !== null && !failsafeStatus) failsafeStatus = scalarText(st);
+            const act = firstValue(obj, ['active', 'enabled', 'isActive', 'is_active',
+                'triggered', 'failsafeActive', 'failsafe_active']);
+            if (act !== null && failsafeActive === null) failsafeActive = parseBool(act);
+            const rs = firstValue(obj, ['reason', 'reasonLabel', 'reason_label', 'message',
+                'note', 'detail', 'description']);
+            if (rs !== null && !failsafeReason) failsafeReason = scalarText(rs);
+            const objMs = entryMs(obj);
+            if (objMs !== null && failsafeTsMs === null) failsafeTsMs = objMs;
+        };
+        const FAILSAFE_VALUE_KEYS = ['failsafe', 'failsafeStatus', 'failsafe_status',
+            'failsafeState', 'failsafe_state', 'failsafeMode', 'failsafe_mode',
+            'failsafeCondition', 'failsafe_condition', 'failsafeReason', 'failsafe_reason'];
+        const FAILSAFE_BOOL_KEYS = ['failsafeActive', 'failsafe_active', 'failsafeEnabled',
+            'failsafe_enabled', 'isFailsafe', 'is_failsafe', 'failsafeTriggered'];
+        for (const entry of rcsSources) {
+            for (const key of FAILSAFE_VALUE_KEYS) {
+                const val = firstValue(entry, [key]);
+                if (val !== null) applyFailsafeValue(val, entry);
+            }
+            for (const key of FAILSAFE_BOOL_KEYS) {
+                const val = firstValue(entry, [key]);
+                if (val !== null) {
+                    const boolVal = parseBool(val);
+                    if (boolVal !== null && failsafeActive === null) failsafeActive = boolVal;
+                    if (failsafeEntryRef === null) failsafeEntryRef = entry;
+                }
+            }
+            const reasonVal = firstValue(entry, ['reason', 'reasonLabel', 'reason_label']);
+            if (reasonVal !== null && !failsafeReason && !failsafeStatus) {
+                // generic reason is only attributed when a failsafe status exists
+            }
+        }
+        const failsafeAvailable = !!failsafeStatus || failsafeActive !== null;
+        const failsafeStatusText = failsafeStatus
+            || (failsafeActive === true ? 'active' : (failsafeActive === false ? 'inactive' : ''));
+        const failsafeMs = failsafeTsMs !== null ? failsafeTsMs : (failsafeEntryRef ? entryMs(failsafeEntryRef) : null);
+        const failsafe = {
+            status: failsafeStatusText,
+            label: failsafeStatusText || 'Unavailable',
+            active: failsafeActive,
+            reason: failsafeReason,
+            available: failsafeAvailable,
+            stale: failsafeEntryRef ? failsafeEntryRef.stale === true : !failsafeAvailable,
+            inRange: inRangeMs(failsafeMs),
+            timestampMs: failsafeMs,
+            timestampIso: isoFromMs(failsafeMs),
+            source: SNAPSHOT_SOURCE,
+            provenance: snapshotLabel
+        };
+
+        // ---- Sensing enabled/state -------------------------------------
+        const sensingEnabledRaw = firstValueFrom(rcsSources, ['sensingEnabled', 'sensing_enabled',
+            'remoteSensingEnabled', 'remote_sensing_enabled', 'isSensingEnabled',
+            'is_sensing_enabled', 'enabled', 'isEnabled', 'is_enabled']);
+        let sensingEnabled = parseBool(sensingEnabledRaw);
+        const sensingStateRaw = firstValueFrom(rcsSources, ['sensingState', 'sensing_state',
+            'remoteSensingState', 'remote_sensing_state', 'sensingStatus', 'sensing_status',
+            'sensingMode', 'sensing_mode', 'state', 'mode', 'status']);
+        if (typeof sensingStateRaw === 'boolean' && sensingEnabled === null) {
+            sensingEnabled = sensingStateRaw;
+        }
+        const sensingState = scalarText(sensingStateRaw);
+
+        // ================= Associated sensors ============================
+        const METRIC_SPECIFIC_KEYS = {
+            temperature: ['temperature', 'currentTemperature', 'current_temperature',
+                'ambientTemperature', 'ambient_temperature', 'sensorTemperature',
+                'sensor_temperature', 'sensedTemperature', 'sensed_temperature',
+                'measuredTemperature', 'measured_temperature', 'remoteTemperature',
+                'remote_temperature'],
+            humidity: ['humidity', 'relativeHumidity', 'relative_humidity',
+                'currentHumidity', 'current_humidity', 'sensorHumidity',
+                'sensor_humidity', 'sensedHumidity', 'sensed_humidity',
+                'measuredHumidity', 'measured_humidity', 'remoteHumidity',
+                'remote_humidity'],
+            battery: ['batteryVoltage', 'battery_voltage', 'voltage', 'batteryLevel',
+                'battery_level', 'batteryPercent', 'battery_percent',
+                'batteryPercentage', 'battery_percentage', 'battery',
+                'percent', 'level']
+        };
+        const METRIC_GENERIC_KEYS = ['value', 'measurement', 'reading'];
+        const metricValueKeys = (metric, opts) => {
+            const base = METRIC_SPECIFIC_KEYS[metric] || [];
+            return opts && opts.includeGeneric === true
+                ? base.concat(METRIC_GENERIC_KEYS)
+                : base.slice();
+        };
+        const METRIC_KEYS = {
+            temperature: metricValueKeys('temperature', { includeGeneric: true }),
+            humidity: metricValueKeys('humidity', { includeGeneric: true }),
+            battery: metricValueKeys('battery', { includeGeneric: true })
+        };
+        const metricForTraitKey = (traitKey) => {
+            const n = normKey(traitKey);
+            if (!n) return null;
+            if (n.includes('battery')) return 'battery';
+            if (n.includes('humidity')) return 'humidity';
+            if (n.includes('temperature')) {
+                if (n.includes('target') || n.includes('setpoint') || n.includes('schedule')
+                    || n.includes('precondition') || n.includes('leaf') || n.includes('comfortband')) {
+                    return null;
+                }
+                return 'temperature';
+            }
+            return null;
+        };
+        const isLocationTraitKey = (traitKey) => {
+            const n = normKey(traitKey);
+            if (!n) return false;
+            return n.includes('structurelocation') || n.includes('locatedannotation')
+                || n.includes('roomlabel') || n.includes('roomname')
+                || n === 'location' || n === 'locations' || n === 'room' || n === 'rooms';
+        };
+
+        const roomLabels = new Map();
+        const assignRoomLabel = (targetId, label) => {
+            const id = scalarText(targetId);
+            const lb = scalarText(label);
+            if (!id || !lb) return;
+            roomLabels.set('entity:' + id.toLowerCase(), lb);
+            roomLabels.set(id.toLowerCase(), lb);
+            roomLabels.set('name:' + id.toLowerCase(), lb);
+        };
+        const ROOM_LABEL_KEYS = ['roomLabel', 'room_label', 'roomName', 'room_name',
+            'room', 'locationName', 'location_name', 'location', 'zoneName', 'zone_name',
+            'zone', 'label', 'displayName', 'display_name', 'name'];
+        const ROOM_TARGET_KEYS = ['entityResourceId', 'entity_resource_id', 'deviceName',
+            'device_name', 'sensorId', 'sensor_id', 'whereId', 'where_id', 'deviceId',
+            'device_id', 'id'];
+        const applyLocationPayload = (payload, depth) => {
+            const obj = plainObj(payload);
+            if (!obj || (typeof depth === 'number' && depth > 3)) return;
+            const level = typeof depth === 'number' ? depth : 0;
+            const label = firstValue(obj, ROOM_LABEL_KEYS);
+            const labelText = scalarText(label);
+            let target = firstValue(obj, ROOM_TARGET_KEYS);
+            const targetText = scalarText(target);
+            if (targetText && labelText) assignRoomLabel(targetText, labelText);
+            for (const k of safeKeys(obj)) {
+                const v = safeGet(obj, k);
+                const nk = normKey(k);
+                if (Array.isArray(v)) {
+                    if (['sensors', 'devices', 'rooms', 'locations', 'annotations',
+                        'placements', 'entities', 'items', 'entries', 'assignments'].includes(nk)
+                        || level === 0) {
+                        for (const item of v) {
+                            if (plainObj(item)) applyLocationPayload(item, level + 1);
+                        }
+                    }
+                    continue;
+                }
+                const child = plainObj(v);
+                if (child) {
+                    const childLabel = scalarText(firstValue(child, ROOM_LABEL_KEYS));
+                    if (['sensors', 'devices', 'rooms', 'locations', 'annotations',
+                        'placements', 'entities', 'items', 'entries', 'assignments', 'byId', 'byEntity'].includes(nk)
+                        || level === 0) {
+                        applyLocationPayload(child, level + 1);
+                    }
+                    // Map form: { <entityId>: { roomLabel } } or { <entityId>: 'Room' }
+                    if (!ROOM_LABEL_KEYS.some((rk) => normKey(rk) === nk) && nk) {
+                        if (childLabel) assignRoomLabel(k, childLabel);
+                    }
+                    continue;
+                }
+                if (typeof v === 'string' && v) {
+                    if (!ROOM_LABEL_KEYS.some((rk) => normKey(rk) === nk
+                        || normKey(rk).includes(nk))) {
+                        assignRoomLabel(k, v);
+                    }
+                }
+            }
+        };
+
+        const sensors = [];
+        const sensorByKey = new Map();
+        const metricLatest = new Map();
+        const sensorTimestamps = new Map();
+        const sensorInRange = new Map();
+        const sensorStale = new Map();
+        const sensorExplicitHistory = new Map();
+        const sensorSamples = new Map();
+        const recordSensorSample = (key, sensor, ms, metric, value, traitKey, source, provenance) => {
+            try {
+                if (!key || typeof ms !== 'number' || !isFinite(ms)) return;
+                if (metric !== 'temperature' && metric !== 'humidity') return;
+                const v = finiteNum(value);
+                if (v === null) return;
+                if (!inRangeMs(ms)) return;
+                const record = {
+                    timestampMs: ms,
+                    timestampIso: isoFromMs(ms) || '',
+                    metric: metric,
+                    value: v,
+                    traitKey: scalarText(traitKey) || '',
+                    entityResourceId: sensor ? (scalarText(sensor.entityResourceId) || null) : null,
+                    deviceName: sensor ? (scalarText(sensor.deviceName) || null) : null,
+                    sensorName: sensor ? (scalarText(sensor.name) || scalarText(sensor.id) || '') : '',
+                    source: scalarText(source) || SNAPSHOT_SOURCE,
+                    provenance: scalarText(provenance) || snapshotLabel,
+                    recorded: true,
+                    synthetic: false
+                };
+                let bucket = sensorSamples.get(key);
+                if (!bucket) {
+                    bucket = new Map();
+                    sensorSamples.set(key, bucket);
+                }
+                const dedupeKey = metric + '|' + ms + '|' + v;
+                if (!bucket.has(dedupeKey)) bucket.set(dedupeKey, record);
+            } catch (err) {
+                /* Malformed entries must never break rendering. */
+            }
+        };
+        const sensorKeyFor = (entityResourceId, deviceName, name, id) => {
+            const erid = scalarText(entityResourceId);
+            if (erid) return 'entity:' + erid.toLowerCase();
+            const nm = scalarText(name || deviceName).toLowerCase().replace(/\s+/g, ' ').trim();
+            if (nm) return 'name:' + nm;
+            const i = scalarText(id);
+            return i ? 'id:' + i.toLowerCase() : 'sensor:unknown';
+        };
+        const ensureSensor = (seed) => {
+            const info = seed || {};
+            const key = sensorKeyFor(info.entityResourceId, info.deviceName, info.name, info.id);
+            let sensor = sensorByKey.get(key);
+            if (!sensor) {
+                sensor = {
+                    id: scalarText(info.id) || scalarText(info.entityResourceId) || scalarText(info.name) || 'sensor',
+                    name: scalarText(info.name) || '',
+                    entityResourceId: scalarText(info.entityResourceId) || null,
+                    entityResourceIds: [],
+                    deviceName: scalarText(info.deviceName) || null,
+                    whereId: null,
+                    roomLabel: '',
+                    temperature: null,
+                    humidity: null,
+                    battery: null,
+                    status: '',
+                    insights: null,
+                    recencyMs: null,
+                    recencyLabel: '',
+                    timestampMs: null,
+                    timestampIso: '',
+                    source: SNAPSHOT_SOURCE,
+                    provenance: snapshotLabel,
+                    traitKey: scalarText(info.traitKey) || '',
+                    traitKeys: [],
+                    sourcePaths: [],
+                    sampleCount: 0,
+                    available: false,
+                    stale: false,
+                    inRange: false,
+                    latestSnapshotOnly: true
+                };
+                sensorByKey.set(key, sensor);
+                sensors.push(sensor);
+                metricLatest.set(key, {});
+                sensorTimestamps.set(key, new Set());
+                sensorInRange.set(key, false);
+                sensorStale.set(key, false);
+                sensorExplicitHistory.set(key, false);
+            }
+            const erid = scalarText(info.entityResourceId);
+            if (erid) {
+                if (!sensor.entityResourceId) sensor.entityResourceId = erid;
+                if (!sensor.entityResourceIds.includes(erid)) sensor.entityResourceIds.push(erid);
+                if (!sensor.id || sensor.id === 'sensor') sensor.id = erid;
+            }
+            const dev = scalarText(info.deviceName);
+            if (dev) {
+                if (!sensor.deviceName) sensor.deviceName = dev;
+                if (!sensor.name) sensor.name = dev;
+            }
+            const nm = scalarText(info.name);
+            if (nm && (!sensor.name || sensor.name === sensor.entityResourceId)) sensor.name = nm;
+            const tk = scalarText(info.traitKey);
+            if (tk && !sensor.traitKeys.includes(tk)) sensor.traitKeys.push(tk);
+            return sensor;
+        };
+
+        const applySensorEntry = (entry, metric, traitKey, sourceLabel, options) => {
+            const opts = options || {};
+            if (!plainObj(entry) || !metric) return;
+            const snapshot = opts.snapshot || entry;
+            const idEntity = firstValue(snapshot, ['entityResourceId', 'entity_resource_id',
+                'resourceId', 'resource_id', 'sensorId', 'sensor_id', 'deviceId', 'device_id']);
+            const idName = firstValue(snapshot, ['deviceName', 'device_name', 'sensorName',
+                'sensor_name', 'activeSensor', 'active_sensor', 'entityName', 'entity_name',
+                'name', 'label']);
+            const fallbackEntity = opts.fallbackEntity;
+            const erid = scalarText(idEntity) || scalarText(fallbackEntity) || null;
+            const deviceName = scalarText(idName) || null;
+            const whereId = scalarText(firstValue(snapshot, ['whereId', 'where_id'])) || null;
+            const name = deviceName || scalarText(firstValue(snapshot, ['name', 'label'])) || erid || scalarText(traitKey);
+            const sensor = ensureSensor({
+                id: erid || name || traitKey,
+                name: name,
+                entityResourceId: erid,
+                deviceName: deviceName,
+                traitKey: traitKey
+            });
+            const key = sensorKeyFor(sensor.entityResourceId, sensor.deviceName, sensor.name, sensor.id);
+            if (whereId && !sensor.whereId) sensor.whereId = whereId;
+            if (opts.sourcePaths) {
+                for (const sp of opts.sourcePaths) {
+                    if (typeof sp === 'string' && sp && !sensor.sourcePaths.includes(sp)) sensor.sourcePaths.push(sp);
+                }
+            }
+            if (opts.entityResourceIds) {
+                for (const eid of opts.entityResourceIds) {
+                    const s = scalarText(eid);
+                    if (s && !sensor.entityResourceIds.includes(s)) sensor.entityResourceIds.push(s);
+                }
+            }
+            if (opts.source) sensor.source = opts.source;
+            if (opts.provenance) sensor.provenance = opts.provenance;
+            const roomFromEntry = scalarText(firstValue(snapshot, ROOM_LABEL_KEYS));
+            if (roomFromEntry && !sensor.roomLabel) sensor.roomLabel = roomFromEntry;
+            const statusFromEntry = scalarText(firstValue(snapshot, ['status', 'state',
+                'sensorStatus', 'sensor_status', 'displayState', 'display_state',
+                'batteryStatus', 'battery_status']));
+            const ms = opts.timestampMs !== undefined && opts.timestampMs !== null
+                ? opts.timestampMs : (entryMs(entry) !== null ? entryMs(entry) : entryMs(snapshot));
+            const stale = entry && entry.stale === true
+                ? true
+                : (snapshot && snapshot.stale === true ? true : !!opts.stale);
+            if (stale) sensorStale.set(key, true);
+            const ml = metricLatest.get(key) || {};
+            let value = null;
+            const rawMetricValue = finiteNum(firstValue(snapshot, METRIC_KEYS[metric]));
+            if (opts.overrideValues && Object.prototype.hasOwnProperty.call(opts.overrideValues, metric)) {
+                value = finiteNum(opts.overrideValues[metric]);
+            } else {
+                value = rawMetricValue;
+            }
+            if (value !== null && metric === 'temperature' && opts.convertTemperature === true) {
+                value = toDisplayTemp(value);
+            }
+            if (ms !== null) {
+                const sampleTrait = scalarText(traitKey) || metric;
+                const sampleSource = opts.source || sensor.source;
+                const sampleProvenance = opts.provenance || sensor.provenance;
+                if (metric === 'temperature' || metric === 'humidity') {
+                    recordSensorSample(key, sensor, ms, metric,
+                        rawMetricValue !== null ? rawMetricValue : value, sampleTrait,
+                        sampleSource, sampleProvenance);
+                }
+                for (const otherMetric of ['temperature', 'humidity']) {
+                    if (otherMetric === metric) continue;
+                    const otherVal = finiteNum(firstValue(snapshot, metricValueKeys(otherMetric, { includeGeneric: false })));
+                    if (otherVal === null) continue;
+                    recordSensorSample(key, sensor, ms, otherMetric, otherVal, sampleTrait,
+                        sampleSource, sampleProvenance);
+                }
+            }
+            if (value !== null) {
+                const prevMs = (typeof ml[metric] === 'number') ? ml[metric] : null;
+                if (sensor[metric] === null || ms === null || prevMs === null || ms >= prevMs) {
+                    sensor[metric] = value;
+                    if (ms !== null && (prevMs === null || ms >= prevMs)) ml[metric] = ms;
+                }
+            }
+            metricLatest.set(key, ml);
+            if (ms !== null) {
+                if (sensor.timestampMs === null || ms >= sensor.timestampMs) {
+                    sensor.timestampMs = ms;
+                    sensor.timestampIso = isoFromMs(ms);
+                }
+                if (inRangeMs(ms)) {
+                    sensorInRange.set(key, true);
+                    const set = sensorTimestamps.get(key) || new Set();
+                    set.add(ms);
+                    sensorTimestamps.set(key, set);
+                    if (opts.explicitHistory === true) sensorExplicitHistory.set(key, true);
+                }
+            }
+            if (statusFromEntry) {
+                if (ms === null || sensor.timestampMs === null || ms >= sensor.timestampMs
+                    || !sensor.status) {
+                    sensor.status = statusFromEntry;
+                }
+            }
+        };
+
+        // Ingest traitSnapshots buckets (multi-entity buckets) for sensor
+        // Temperature/Humidity/Battery traits and room labels.
+        const bucketRecords = (bucket) => {
+            const records = [];
+            if (!plainObj(bucket)) return records;
+            const pushList = (list, explicit) => {
+                if (!Array.isArray(list)) return;
+                for (const item of list) {
+                    if (plainObj(item)) records.push({ entry: item, explicitHistory: explicit });
+                }
+            };
+            pushList(safeGet(bucket, 'entries'), false);
+            pushList(safeGet(bucket, 'samples'), true);
+            pushList(safeGet(bucket, 'history'), true);
+            pushList(safeGet(bucket, 'series'), true);
+            pushList(safeGet(bucket, 'records'), true);
+            pushList(safeGet(bucket, 'points'), true);
+            pushList(safeGet(bucket, 'measurements'), true);
+            if (records.length === 0) {
+                const latest = plainObj(safeGet(bucket, 'latest'));
+                if (latest) records.push({ entry: latest, explicitHistory: false });
+                else records.push({ entry: bucket, explicitHistory: false });
+            }
+            return records;
+        };
+        for (const key of safeKeys(snapshotMap)) {
+            const bucket = plainObj(safeGet(snapshotMap, key));
+            if (!bucket) continue;
+            const traitKey = str(safeGet(bucket, 'traitKey')) || key;
+            const metric = metricForTraitKey(traitKey) || metricForTraitKey(key);
+            if (metric) {
+                const records = bucketRecords(bucket);
+                const fallbackEntities = Array.isArray(safeGet(bucket, 'entityResourceIds'))
+                    ? safeGet(bucket, 'entityResourceIds') : [];
+                const bucketSourcePaths = Array.isArray(safeGet(bucket, 'sourcePaths'))
+                    ? safeGet(bucket, 'sourcePaths') : [];
+                for (const rec of records) {
+                    const snapshot = rec.entry;
+                    const payload = plainObj(safeGet(snapshot, 'payload')) || {};
+                    const recEntity = firstValue(snapshot, ['entityResourceId', 'entity_resource_id']);
+                    const fallbackEntity = scalarText(recEntity)
+                        || scalarText(fallbackEntities[0]) || scalarText(safeGet(bucket, 'entityResourceId'))
+                        || scalarText(safeGet(snapshot, 'entityResourceId'));
+                    const sourcePaths = bucketSourcePaths.slice();
+                    const sp = scalarText(firstValue(snapshot, ['sourcePath', 'source_path']));
+                    if (sp && !sourcePaths.includes(sp)) sourcePaths.push(sp);
+                    applySensorEntry(snapshot, metric, traitKey, SNAPSHOT_SOURCE, {
+                        snapshot: snapshot,
+                        fallbackEntity: fallbackEntity,
+                        entityResourceIds: fallbackEntities,
+                        sourcePaths: sourcePaths,
+                        source: 'trait snapshot ' + traitKey,
+                        convertTemperature: metric === 'temperature',
+                        explicitHistory: rec.explicitHistory,
+                        stale: safeGet(bucket, 'stale') === true
+                    });
+                    void payload;
+                }
+            } else if (isLocationTraitKey(traitKey) || isLocationTraitKey(key)) {
+                const records = bucketRecords(bucket);
+                for (const rec of records) {
+                    const snapshot = rec.entry;
+                    const payload = plainObj(safeGet(snapshot, 'payload'));
+                    if (payload) applyLocationPayload(payload, 0);
+                    applyLocationPayload(snapshot, 0);
+                }
+                const bucketPayload = plainObj(safeGet(bucket, 'payload'));
+                if (bucketPayload) applyLocationPayload(bucketPayload, 0);
+            }
+        }
+
+        // Ingest context/currentTraits sensor and location entries when present.
+        const ingestContextContainer = (container, sourceLabel, convertTemps) => {
+            const ctx = plainObj(container);
+            if (!ctx) return;
+            for (const k of safeKeys(ctx)) {
+                const v = safeGet(ctx, k);
+                const metric = metricForTraitKey(k);
+                if (metric) {
+                    if (plainObj(v)) {
+                        applySensorEntry(v, metric, k, sourceLabel, {
+                            source: sourceLabel,
+                            convertTemperature: convertTemps && metric === 'temperature'
+                        });
+                    } else if (Array.isArray(v)) {
+                        for (const item of v) {
+                            if (!plainObj(item)) continue;
+                            const itemTrait = str(firstValue(item, ['traitKey', 'metric', 'type'])) || k;
+                            applySensorEntry(item, metricForTraitKey(itemTrait) || metric, itemTrait,
+                                sourceLabel, {
+                                    source: sourceLabel,
+                                    convertTemperature: convertTemps && metric === 'temperature'
+                                });
+                        }
+                    }
+                    continue;
+                }
+                if (isLocationTraitKey(k)) {
+                    applyLocationPayload(plainObj(v) || {}, 0);
+                    continue;
+                }
+                const nk = normKey(k);
+                if (['sensors', 'associatedsensors', 'sensortraits', 'sensordata',
+                    'sensorreadings', 'sensorentries'].includes(nk) && Array.isArray(v)) {
+                    for (const item of v) {
+                        if (!plainObj(item)) continue;
+                        const itemTrait = str(firstValue(item, ['traitKey', 'metric', 'type', 'kind']))
+                            || str(firstValue(item, ['name', 'sensorName'])) || '';
+                        const itemMetric = metricForTraitKey(itemTrait)
+                            || metricForTraitKey(firstValue(item, ['metric', 'type', 'kind']))
+                            || (firstValue(item, ['humidity']) !== null ? 'humidity' : null)
+                            || (firstValue(item, ['temperature']) !== null ? 'temperature' : null)
+                            || (firstValue(item, ['battery', 'batteryVoltage', 'batteryLevel']) !== null ? 'battery' : null);
+                        if (itemMetric) {
+                            applySensorEntry(item, itemMetric, itemTrait || itemMetric, sourceLabel, {
+                                source: sourceLabel,
+                                convertTemperature: convertTemps && itemMetric === 'temperature'
+                            });
+                        }
+                    }
+                }
+            }
+        };
+        ingestContextContainer(traitContext, 'latest snapshot', true);
+        ingestContextContainer(currentTraits, 'currentTraits snapshot', true);
+
+        // Merge the canonical remoteSensor entry (already display-converted by
+        // the trait context builder, so no double conversion here). Empty
+        // unavailable placeholders never fabricate an associated sensor.
+        const remoteHasData = !!remoteEntry && (
+            entryUsable(remoteEntry)
+            || firstValue(remoteEntry, ['activeSensor', 'active_sensor', 'sensorName',
+                'sensor_name', 'deviceName', 'device_name', 'entityName', 'entity_name',
+                'entityResourceId', 'entity_resource_id', 'temperature', 'humidity',
+                'status', 'state', 'sensingStatus', 'sensing_status']) !== null
+        );
+        if (remoteHasData) {
+            const remoteTemp = finiteNum(firstValue(remoteEntry, ['temperature',
+                'remoteTemperature', 'remote_temperature', 'sensedTemperature', 'sensed_temperature']));
+            const remoteHumidity = finiteNum(firstValue(remoteEntry, ['humidity',
+                'remoteHumidity', 'remote_humidity', 'currentHumidity', 'current_humidity',
+                'sensedHumidity', 'sensed_humidity']));
+            const remoteBattery = finiteNum(firstValue(remoteEntry, ['battery', 'batteryVoltage',
+                'batteryLevel', 'batteryPercent', 'battery_voltage', 'battery_level']));
+            const remoteIdentity = {
+                id: activeEntityId || activeName || 'rcs',
+                name: activeName || activeEntityId || 'Remote sensor',
+                entityResourceId: activeEntityId || scalarText(firstValue(remoteEntry,
+                    ['entityResourceId', 'entity_resource_id'])) || null,
+                deviceName: scalarText(firstValue(remoteEntry, ['deviceName', 'device_name']))
+                    || activeName || null,
+                traitKey: str(firstValue(remoteEntry, ['traitKey'])) || 'remoteComfortSensingState'
+            };
+            const remoteSensor = ensureSensor(remoteIdentity);
+            const remoteKey = sensorKeyFor(remoteSensor.entityResourceId, remoteSensor.deviceName,
+                remoteSensor.name, remoteSensor.id);
+            const isBucketDerived = bucketDerivedEntries.has(remoteEntry);
+            const remoteMs = entryMs(remoteEntry);
+            const remoteStale = remoteEntry.stale === true;
+            if (remoteStale) sensorStale.set(remoteKey, true);
+            if (remoteMs !== null) {
+                if (remoteSensor.timestampMs === null || remoteMs >= remoteSensor.timestampMs) {
+                    remoteSensor.timestampMs = remoteMs;
+                    remoteSensor.timestampIso = isoFromMs(remoteMs);
+                }
+                if (inRangeMs(remoteMs)) {
+                    sensorInRange.set(remoteKey, true);
+                    const set = sensorTimestamps.get(remoteKey) || new Set();
+                    set.add(remoteMs);
+                    sensorTimestamps.set(remoteKey, set);
+                }
+            }
+            const setIfNewer = (metric, value) => {
+                if (value === null) return;
+                const ml = metricLatest.get(remoteKey) || {};
+                const prevMs = typeof ml[metric] === 'number' ? ml[metric] : null;
+                const cur = remoteSensor[metric];
+                if (cur === null || remoteMs === null || prevMs === null || remoteMs >= prevMs) {
+                    remoteSensor[metric] = value;
+                    if (remoteMs !== null && (prevMs === null || remoteMs >= prevMs)) ml[metric] = remoteMs;
+                }
+                metricLatest.set(remoteKey, ml);
+            };
+            const remoteTempDisplay = remoteTemp !== null && isBucketDerived
+                ? toDisplayTemp(remoteTemp) : remoteTemp;
+            setIfNewer('temperature', remoteTempDisplay);
+            setIfNewer('humidity', remoteHumidity);
+            setIfNewer('battery', remoteBattery);
+            const remoteStatus = scalarText(firstValue(remoteEntry, ['status', 'state',
+                'sensingStatus', 'sensing_status', 'displayState']));
+            if (remoteStatus && !remoteSensor.status) remoteSensor.status = remoteStatus;
+            const remoteRoom = scalarText(firstValue(remoteEntry, ROOM_LABEL_KEYS));
+            if (remoteRoom && !remoteSensor.roomLabel) remoteSensor.roomLabel = remoteRoom;
+            if (!remoteSensor.source || remoteSensor.source === SNAPSHOT_SOURCE) {
+                remoteSensor.source = 'remoteComfortSensingState';
+            }
+            remoteSensor.provenance = snapshotLabel;
+            if (!remoteSensor.traitKeys.includes('remoteComfortSensingState')) {
+                remoteSensor.traitKeys.push('remoteComfortSensingState');
+            }
+        }
+
+        // ---- Finalize sensors ------------------------------------------
+        let anySensorHistory = false;
+        let latestSensorMs = null;
+        for (const sensor of sensors) {
+            const key = sensorKeyFor(sensor.entityResourceId, sensor.deviceName, sensor.name, sensor.id);
+            if (!sensor.roomLabel) {
+                const tries = [];
+                if (sensor.entityResourceId) tries.push('entity:' + sensor.entityResourceId.toLowerCase());
+                for (const eid of sensor.entityResourceIds) tries.push('entity:' + eid.toLowerCase());
+                if (sensor.deviceName) tries.push('name:' + sensor.deviceName.toLowerCase());
+                if (sensor.name) tries.push('name:' + sensor.name.toLowerCase());
+                for (const t of tries) {
+                    if (roomLabels.has(t)) {
+                        sensor.roomLabel = roomLabels.get(t);
+                        break;
+                    }
+                }
+                if (!sensor.roomLabel && sensor.entityResourceId && roomLabels.has(sensor.entityResourceId.toLowerCase())) {
+                    sensor.roomLabel = roomLabels.get(sensor.entityResourceId.toLowerCase());
+                }
+                if (!sensor.roomLabel && sensor.deviceName && roomLabels.has(sensor.deviceName.toLowerCase())) {
+                    sensor.roomLabel = roomLabels.get(sensor.deviceName.toLowerCase());
+                }
+            }
+            const stampSet = sensorTimestamps.get(key) || new Set();
+            const explicitHist = sensorExplicitHistory.get(key) === true;
+            const sensorHasHistory = explicitHist || stampSet.size >= 2;
+            if (sensorHasHistory) anySensorHistory = true;
+            const sampleList = [];
+            try {
+                const sampleBucket = sensorSamples.get(key);
+                if (sampleBucket && typeof sampleBucket.forEach === 'function') {
+                    sampleBucket.forEach((rec) => {
+                        if (rec && typeof rec.timestampMs === 'number' && isFinite(rec.timestampMs)) {
+                            sampleList.push(rec);
+                        }
+                    });
+                }
+            } catch (err) {
+                sampleList.length = 0;
+            }
+            sampleList.sort((a, b) => {
+                if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs;
+                const am = a.metric || '';
+                const bm = b.metric || '';
+                return am < bm ? -1 : (am > bm ? 1 : 0);
+            });
+            sensor.samples = sampleList;
+            sensor.sampleCount = sampleList.length > 0
+                ? sampleList.length
+                : (stampSet.size > 0 ? stampSet.size : (sensor.timestampMs !== null ? 1 : 0));
+            sensor.latestSnapshotOnly = !sensorHasHistory;
+            sensor.timestampIso = isoFromMs(sensor.timestampMs) || sensor.timestampIso || '';
+            sensor.recencyMs = typeof sensor.timestampMs === 'number' && isFinite(sensor.timestampMs)
+                ? Math.max(0, nowMs - sensor.timestampMs) : null;
+            sensor.recencyLabel = recencyLabelFor(sensor.timestampMs);
+            sensor.stale = sensorStale.get(key) === true;
+            sensor.inRange = sensorInRange.get(key) === true;
+            sensor.available = sensor.temperature !== null || sensor.humidity !== null
+                || sensor.battery !== null || !!sensor.status;
+            if (!sensor.provenance) sensor.provenance = snapshotLabel;
+            if (!sensor.source) sensor.source = SNAPSHOT_SOURCE;
+            if (typeof sensor.timestampMs === 'number' && (latestSensorMs === null || sensor.timestampMs > latestSensorMs)) {
+                latestSensorMs = sensor.timestampMs;
+            }
+            const mlFinal = metricLatest.get(key) || {};
+            const metricTs = (metric) => {
+                const ms = mlFinal[metric];
+                return (typeof ms === 'number' && isFinite(ms)) ? ms : null;
+            };
+            sensor.metricTimestamps = {
+                temperature: metricTs('temperature'),
+                humidity: metricTs('humidity'),
+                battery: metricTs('battery')
+            };
+            const latestByMetric = {};
+            for (const metric of ['temperature', 'humidity', 'battery']) {
+                const tsMs = sensor.metricTimestamps[metric];
+                latestByMetric[metric] = {
+                    value: sensor[metric],
+                    timestampMs: tsMs,
+                    timestampIso: isoFromMs(tsMs)
+                };
+            }
+            sensor.latestByMetric = latestByMetric;
+            sensor.insights = {
+                source: SNAPSHOT_SOURCE,
+                temperature: sensor.temperature,
+                humidity: sensor.humidity,
+                battery: sensor.battery,
+                status: sensor.status,
+                timestampMs: sensor.timestampMs,
+                timestampIso: sensor.timestampIso,
+                recencyMs: sensor.recencyMs,
+                recencyLabel: sensor.recencyLabel,
+                sampleCount: sensor.sampleCount,
+                latestSnapshotOnly: sensor.latestSnapshotOnly,
+                provenance: sensor.provenance,
+                available: sensor.available,
+                stale: sensor.stale,
+                inRange: sensor.inRange
+            };
+        }
+
+        // ---- Sensor history / snapshot-only labeling -------------------
+        let explicitHistoryInRange = false;
+        try {
+            for (const key of sensorExplicitHistory.keys()) {
+                if (sensorExplicitHistory.get(key) === true) {
+                    const set = sensorTimestamps.get(key);
+                    if (set && set.size > 0) explicitHistoryInRange = true;
+                }
+            }
+        } catch (err) {
+            explicitHistoryInRange = false;
+        }
+        const hasSensorHistory = anySensorHistory || explicitHistoryInRange;
+        const snapshotOnly = !hasSensorHistory;
+        const snapshotNotice = snapshotOnly
+            ? `${SNAPSHOT_ONLY_NOTICE} ${SNAPSHOT_NOTICE}`
+            : `Latest sensor values are trait snapshots — not selected-range history. ${HISTORY_PRESENT_NOTICE}`;
+
+        // ---- Active sensor materialization -----------------------------
+        let matched = null;
+        if (activeEntityId) {
+            const want = activeEntityId.toLowerCase();
+            matched = sensors.find((s) => (s.entityResourceId && s.entityResourceId.toLowerCase() === want)
+                || s.entityResourceIds.some((id) => id.toLowerCase() === want)) || null;
+        }
+        if (!matched && activeName) {
+            const want = activeName.toLowerCase();
+            matched = sensors.find((s) => (s.name && s.name.toLowerCase() === want)
+                || (s.deviceName && s.deviceName.toLowerCase() === want)) || null;
+        }
+        const activeRemoteStatus = scalarText(firstValueFrom(rcsSources,
+            ['status', 'state', 'sensingStatus', 'sensing_status', 'displayState']));
+        const activeSensor = {
+            id: matched ? matched.id : (activeEntityId || activeName || null),
+            name: (matched && matched.name) || activeName || '',
+            entityResourceId: (matched && matched.entityResourceId) || activeEntityId || null,
+            entityResourceIds: matched ? matched.entityResourceIds.slice()
+                : (activeEntityId ? [activeEntityId] : []),
+            deviceName: (matched && matched.deviceName) || null,
+            roomLabel: (matched && matched.roomLabel) || '',
+            temperature: matched ? matched.temperature : null,
+            humidity: matched ? matched.humidity : null,
+            battery: matched ? matched.battery : null,
+            status: (matched && matched.status) || activeRemoteStatus || '',
+            timestampMs: matched ? matched.timestampMs : null,
+            timestampIso: matched ? matched.timestampIso : '',
+            recencyMs: matched ? matched.recencyMs : null,
+            recencyLabel: matched ? matched.recencyLabel : '',
+            available: matched ? matched.available : false,
+            stale: matched ? matched.stale : true,
+            inRange: matched ? matched.inRange : false,
+            latestSnapshotOnly: matched ? matched.latestSnapshotOnly : true,
+            source: SNAPSHOT_SOURCE,
+            provenance: matched ? matched.provenance : snapshotLabel
+        };
+
+        // ---- Panel-level insights --------------------------------------
+        const insightsTemperature = activeSensor.temperature !== null
+            ? activeSensor.temperature
+            : (sensors.find((s) => s.temperature !== null) || {}).temperature;
+        const insightsHumidity = activeSensor.humidity !== null
+            ? activeSensor.humidity
+            : (sensors.find((s) => s.humidity !== null) || {}).humidity;
+        const insightsBattery = activeSensor.battery !== null
+            ? activeSensor.battery
+            : (sensors.find((s) => s.battery !== null) || {}).battery;
+        const insightsStatus = activeSensor.status
+            || (sensors.find((s) => s.status) || {}).status || '';
+        const insightsTimestampMs = latestSensorMs !== null ? latestSensorMs
+            : (entryMs(remoteEntry) !== null ? entryMs(remoteEntry) : entryMs(stateEntry));
+        const insightsRecencyMs = typeof insightsTimestampMs === 'number' && isFinite(insightsTimestampMs)
+            ? Math.max(0, nowMs - insightsTimestampMs) : null;
+        const insightsRecencyLabel = recencyLabelFor(insightsTimestampMs);
+        const insights = {
+            source: SNAPSHOT_SOURCE,
+            temperature: (typeof insightsTemperature === 'number') ? insightsTemperature : null,
+            humidity: (typeof insightsHumidity === 'number') ? insightsHumidity : null,
+            battery: (typeof insightsBattery === 'number') ? insightsBattery : null,
+            status: insightsStatus,
+            timestampMs: typeof insightsTimestampMs === 'number' ? insightsTimestampMs : null,
+            timestampIso: isoFromMs(insightsTimestampMs),
+            recencyMs: insightsRecencyMs,
+            recencyLabel: insightsRecencyLabel,
+            sensorCount: sensors.length,
+            hasHistory: hasSensorHistory,
+            snapshotOnly: snapshotOnly,
+            latestSnapshotOnly: snapshotOnly,
+            available: sensors.length > 0 && sensors.some((s) => s.available),
+            stale: sensors.length > 0 ? sensors.every((s) => s.stale) : true,
+            inRange: inRangeMs(insightsTimestampMs),
+            provenance: snapshotLabel
+        };
+
+        // ---- Notes + warnings ------------------------------------------
+        const selectionScheduleNote = schedule.length > 0
+            ? `Selection schedule from the latest snapshot (${schedule.length} entr${schedule.length === 1 ? 'y' : 'ies'}).`
+            : 'No selection schedule available in the latest Remote Comfort Sensing snapshot.';
+        const failsafeNote = failsafeAvailable
+            ? (failsafe.reason ? `Failsafe: ${failsafe.status || 'reported'} — ${failsafe.reason}` : '')
+            : 'No failsafe status available in the latest Remote Comfort Sensing snapshot.';
+        const associatedSensorsNote = sensors.length > 0
+            ? (snapshotOnly
+                ? 'Associated sensor values are single latest snapshots — no recorded sensor history in the selected range.'
+                : '')
+            : 'No associated sensor Temperature/Humidity/Battery trait snapshots are available.';
+
+        const warnings = [];
+        const hasRcsEntry = rcsSources.length > 0 && rcsSources.some((e) => entryUsable(e));
+        if (rcsSources.length === 0) {
+            warnings.push('Remote Comfort Sensing trait snapshot is absent.');
+        } else if (!hasRcsEntry) {
+            warnings.push('Remote Comfort Sensing trait snapshot is unavailable or stale.');
+        }
+        const anyStaleRcs = rcsSources.some((e) => e.stale === true);
+        if (anyStaleRcs && hasRcsEntry) {
+            warnings.push('Remote Comfort Sensing trait snapshot is stale.');
+        }
+        if (sensors.length === 0) {
+            warnings.push('No associated sensor trait snapshots are available.');
+        }
+        if (schedule.length === 0) {
+            warnings.push('Selection schedule is not present in the latest snapshot.');
+        }
+        if (!failsafeAvailable) {
+            warnings.push('Failsafe status is not present in the latest snapshot.');
+        }
+        if (snapshotOnly) {
+            warnings.push('Sensor values are single snapshots only; no recorded sensor history exists in the selected range.');
+        }
+
+        // ---- Rows -------------------------------------------------------
+        const makeRow = (key, label) => ({
+            key: key,
+            label: label,
+            value: NO_VALUE,
+            detail: '',
+            source: SNAPSHOT_SOURCE,
+            provenance: snapshotLabel,
+            timestampMs: null,
+            timestampIso: '',
+            entityResourceId: null,
+            entityResourceIds: [],
+            available: false,
+            stale: false,
+            inRange: false
+        });
+        // Row keys are suffixed so they never clobber the model fields
+        // (panel.activeSensor, panel.failsafe, panel.sensingState, ...).
+        const rowDefs = [
+            ['activeSensorRow', 'Active Sensor'],
+            ['selectionScheduleRow', 'Selection Schedule'],
+            ['failsafeRow', 'Failsafe'],
+            ['sensingStateRow', 'Sensing State'],
+            ['sensorInsightsRow', 'Sensor Insights / Data Recency']
+        ];
+        const rows = [];
+        const rowMap = {};
+        for (const def of rowDefs) {
+            const row = makeRow(def[0], def[1]);
+            rowMap[row.key] = row;
+            rows.push(row);
+        }
+        const appendDetail = (row, parts) => {
+            row.detail = parts.filter((p) => typeof p === 'string' && p).join(' — ');
+        };
+        const stampDetail = (ms) => {
+            const iso = isoFromMs(ms);
+            return iso ? `at ${iso}` : '';
+        };
+        const fmtTemp = (value) => {
+            if (typeof value !== 'number' || !isFinite(value)) return '';
+            const unit = this.temperatureUnit === 'F' ? '°F' : '°C';
+            return `${value.toFixed(1)}${unit}`;
+        };
+
+        // 1. Active sensor row.
+        {
+            const row = rowMap.activeSensorRow;
+            row.value = activeSensor.name || activeSensor.entityResourceId || NO_VALUE;
+            row.available = activeSensor.available;
+            row.stale = activeSensor.stale;
+            row.inRange = activeSensor.inRange;
+            row.timestampMs = activeSensor.timestampMs;
+            row.timestampIso = activeSensor.timestampIso;
+            row.entityResourceId = activeSensor.entityResourceId;
+            row.entityResourceIds = activeSensor.entityResourceIds.slice();
+            row.provenance = activeSensor.provenance;
+            const bits = [];
+            if (activeSensor.roomLabel) bits.push(`room: ${activeSensor.roomLabel}`);
+            if (activeSensor.entityResourceId) bits.push(`entity: ${activeSensor.entityResourceId}`);
+            const t = fmtTemp(activeSensor.temperature);
+            if (t) bits.push(t);
+            if (activeSensor.humidity !== null) bits.push(`${activeSensor.humidity}%`);
+            if (activeSensor.status) bits.push(activeSensor.status);
+            if (activeSensor.recencyLabel) bits.push(`recency: ${activeSensor.recencyLabel}`);
+            if (stampDetail(activeSensor.timestampMs)) bits.push(stampDetail(activeSensor.timestampMs));
+            appendDetail(row, bits);
+        }
+
+        // 2. Selection schedule row.
+        {
+            const row = rowMap.selectionScheduleRow;
+            const entryRef = settingsEntry || stateEntry || remoteEntry;
+            row.available = schedule.length > 0;
+            row.stale = entryRef ? entryRef.stale === true : true;
+            row.timestampMs = entryMs(entryRef);
+            row.timestampIso = isoFromMs(row.timestampMs);
+            row.inRange = inRangeMs(row.timestampMs);
+            row.value = schedule.length > 0
+                ? `${schedule.length} entr${schedule.length === 1 ? 'y' : 'ies'}`
+                : NO_VALUE;
+            const preview = schedule.slice(0, 8).map((s) => s.label).join('; ');
+            appendDetail(row, [preview, stampDetail(row.timestampMs)]);
+        }
+
+        // 3. Failsafe row.
+        {
+            const row = rowMap.failsafeRow;
+            row.available = failsafe.available;
+            row.stale = failsafe.stale;
+            row.inRange = failsafe.inRange;
+            row.timestampMs = failsafe.timestampMs;
+            row.timestampIso = failsafe.timestampIso;
+            row.value = failsafe.label;
+            appendDetail(row, [failsafe.reason, stampDetail(row.timestampMs)]);
+        }
+
+        // 4. Sensing enabled/state row.
+        {
+            const row = rowMap.sensingStateRow;
+            const entryRef = stateEntry || remoteEntry;
+            row.available = !!sensingState || sensingEnabled !== null;
+            row.stale = entryRef ? entryRef.stale === true : true;
+            row.timestampMs = entryMs(entryRef);
+            row.timestampIso = isoFromMs(row.timestampMs);
+            row.inRange = inRangeMs(row.timestampMs);
+            const stateText = sensingState || (sensingEnabled === true ? 'enabled'
+                : (sensingEnabled === false ? 'disabled' : NO_VALUE));
+            row.value = stateText;
+            const bits = [];
+            if (sensingEnabled !== null) bits.push(`sensing enabled: ${sensingEnabled ? 'yes' : 'no'}`);
+            if (sensingState && sensingEnabled !== null) bits.push(`state: ${sensingState}`);
+            bits.push(stampDetail(row.timestampMs));
+            appendDetail(row, bits);
+        }
+
+        // 5. Sensor insights / data recency row.
+        {
+            const row = rowMap.sensorInsightsRow;
+            row.available = insights.available;
+            row.stale = insights.stale;
+            row.inRange = insights.inRange;
+            row.timestampMs = insights.timestampMs;
+            row.timestampIso = insights.timestampIso;
+            const bits = [];
+            const t = fmtTemp(insights.temperature);
+            if (t) bits.push(t);
+            if (insights.humidity !== null) bits.push(`${insights.humidity}% humidity`);
+            if (insights.battery !== null) bits.push(`battery ${insights.battery}`);
+            if (insights.status) bits.push(insights.status);
+            row.value = insights.recencyLabel || (insights.timestampIso ? `at ${insights.timestampIso}` : NO_VALUE);
+            bits.unshift(`${sensors.length} associated sensor${sensors.length === 1 ? '' : 's'}`);
+            if (snapshotOnly) bits.push('single snapshot only');
+            else bits.push('recorded samples present');
+            bits.push(stampDetail(insights.timestampMs));
+            appendDetail(row, bits);
+        }
+
+        // ---- Associated sensor rows (plain serializable display model) ---
+        const associatedSensorRows = [];
+        for (const sensor of sensors) {
+            const key = sensorKeyFor(sensor.entityResourceId, sensor.deviceName, sensor.name, sensor.id);
+            const labelParts = [];
+            if (sensor.roomLabel) labelParts.push(String(sensor.roomLabel));
+            const sensorName = sensor.name || sensor.deviceName || '';
+            if (sensorName) labelParts.push(String(sensorName));
+            if (sensor.entityResourceId) labelParts.push(String(sensor.entityResourceId));
+            const labelText = labelParts.length > 0 ? labelParts.join(' — ') : String(key);
+            const temperatureText = fmtTemp(sensor.temperature) || NO_VALUE;
+            const humidityText = (typeof sensor.humidity === 'number' && isFinite(sensor.humidity))
+                ? `${sensor.humidity}%` : NO_VALUE;
+            const batteryText = (typeof sensor.battery === 'number' && isFinite(sensor.battery))
+                ? `${sensor.battery}` : NO_VALUE;
+            const statusText = sensor.status ? String(sensor.status) : '';
+            associatedSensorRows.push({
+                key: key,
+                name: sensor.name || '',
+                entityResourceId: sensor.entityResourceId || null,
+                deviceName: sensor.deviceName || null,
+                roomLabel: sensor.roomLabel || '',
+                labelText: labelText,
+                temperatureText: temperatureText,
+                humidityText: humidityText,
+                batteryText: batteryText,
+                status: statusText,
+                timestampIso: sensor.timestampIso || '',
+                available: sensor.available === true,
+                stale: sensor.stale === true,
+                latestSnapshotOnly: sensor.latestSnapshotOnly === true
+            });
+        }
+        const associatedSensorRowTexts = associatedSensorRows.length > 0
+            ? associatedSensorRows.map((entry) => {
+                const details = [
+                    `temp ${entry.temperatureText}`,
+                    `humidity ${entry.humidityText}`,
+                    `battery ${entry.batteryText}`
+                ];
+                if (entry.status) details.push(entry.status);
+                if (entry.timestampIso) details.push(`at ${entry.timestampIso}`);
+                if (entry.stale) details.push('stale');
+                if (entry.latestSnapshotOnly) details.push('single snapshot only');
+                return `${entry.labelText} — ${details.join(' — ')}`;
+            })
+            : ['No associated sensors in the latest snapshot.'];
+
+        const panel = {
+            source: SNAPSHOT_SOURCE,
+            snapshotNotice: snapshotNotice,
+            snapshotOnly: snapshotOnly,
+            hasSensorHistory: hasSensorHistory,
+            activeSensor: activeSensor,
+            schedule: schedule,
+            scheduleEntries: schedule,
+            selectionSchedule: schedule,
+            failsafe: failsafe,
+            sensingEnabled: sensingEnabled,
+            sensingState: sensingState,
+            sensing: {
+                enabled: sensingEnabled,
+                state: sensingState,
+                status: sensingState,
+                source: SNAPSHOT_SOURCE,
+                provenance: snapshotLabel
+            },
+            insights: insights,
+            sensors: sensors,
+            associatedSensors: sensors,
+            associatedSensorRows: associatedSensorRows,
+            associatedSensorsNote: associatedSensorsNote,
+            selectionScheduleNote: selectionScheduleNote,
+            failsafeNote: failsafeNote,
+            rows: rows,
+            warnings: warnings
+        };
+        for (const row of rows) {
+            if (!Object.prototype.hasOwnProperty.call(panel, row.key)) panel[row.key] = row;
+        }
+        this.rcsPanel = panel;
+
+        // Null-safe DOM writes: missing elements are skipped, never throw.
+        const setStatusText = (id, text) => {
+            try {
+                if (typeof document === 'undefined' || !document) return;
+                const el = document.getElementById(id);
+                if (el) el.textContent = text;
+            } catch (err) {
+                /* Stub documents without these elements must not break rendering. */
+            }
+        };
+        const setStatusRows = (id, rowTexts) => {
+            const texts = Array.isArray(rowTexts) ? rowTexts : [String(rowTexts == null ? '' : rowTexts)];
+            try {
+                if (typeof document === 'undefined' || !document) return;
+                const el = document.getElementById(id);
+                if (!el) return;
+                const canBuildList = typeof document.createElement === 'function'
+                    && typeof el.appendChild === 'function';
+                if (canBuildList) {
+                    try {
+                        if (typeof el.removeChild === 'function') {
+                            while (el.firstChild) el.removeChild(el.firstChild);
+                        } else {
+                            el.textContent = '';
+                        }
+                        for (const text of texts) {
+                            const child = document.createElement('div');
+                            if (!child) continue;
+                            child.textContent = text;
+                            el.appendChild(child);
+                        }
+                        return;
+                    } catch (listErr) {
+                        /* Fall through to textContent fallback below. */
+                    }
+                }
+                el.textContent = texts.join('\n');
+            } catch (err) {
+                /* Read-only or missing stub elements must not break rendering. */
+            }
+        };
+        const rowText = (row) => (row && row.detail) ? `${row.value} — ${row.detail}` : (row ? row.value : '');
+        try {
+            setStatusText('statusRcsActiveSensor', rowText(rowMap.activeSensorRow));
+            setStatusText('statusRcsSelectionSchedule', rowText(rowMap.selectionScheduleRow));
+            setStatusText('statusRcsFailsafe', rowText(rowMap.failsafeRow));
+            setStatusText('statusRcsSensingState', rowText(rowMap.sensingStateRow));
+            setStatusText('statusRcsInsights', rowText(rowMap.sensorInsightsRow));
+            setStatusText('statusRcsSnapshotNotice', snapshotNotice);
+            setStatusRows('statusRcsAssociatedSensors', associatedSensorRowTexts);
+        } catch (err) {
+            /* DOM writes are best-effort only. */
+        }
+
+        return this.rcsPanel;
+    }
+
+    renderDeviceHealthPanel() {
+        const SNAPSHOT_NOTICE = 'Latest snapshot — not selected-range history';
+        const NOMINAL_INTERVAL_MS = 15 * 60 * 1000;
+
+        const ROW_DEFS = [
+            {
+                key: 'deviceInfo',
+                label: 'Device State',
+                traitKeys: ['deviceInfo', 'device_info', 'deviceState', 'device_state', 'device'],
+                valueKeys: ['deviceName', 'device_name', 'model', 'deviceModel', 'device_model',
+                    'state', 'status', 'statusLabel', 'deviceState', 'device_state']
+            },
+            {
+                key: 'softwareUpdate',
+                label: 'Software Version',
+                traitKeys: ['softwareUpdate', 'software_update', 'software', 'softwareVersion',
+                    'software_version'],
+                valueKeys: ['softwareVersion', 'software_version', 'version', 'currentVersion',
+                    'softwareUpdateTime', 'software_update_time', 'updateTime']
+            },
+            {
+                key: 'liveness',
+                label: 'Liveness / Online',
+                traitKeys: ['liveness', 'online', 'isOnline', 'is_online', 'heartbeat', 'connectivity'],
+                valueKeys: ['online', 'isOnline', 'is_online', 'liveness', 'status', 'state',
+                    'lastOnline', 'last_online']
+            },
+            {
+                key: 'radioSignalStrength',
+                label: 'WiFi / Signal Strength',
+                traitKeys: ['radioSignalStrength', 'radio_signal_strength', 'wifiInterface',
+                    'wifi_interface', 'wifi', 'signalStrength', 'signal_strength', 'rssi'],
+                valueKeys: ['wifiName', 'wifi_name', 'ssid', 'networkName', 'network', 'rssi',
+                    'signalStrength', 'signal_strength', 'radioSignalStrength', 'signal']
+            },
+            {
+                key: 'firmware',
+                label: 'Firmware',
+                traitKeys: ['firmware', 'firmwareVersion', 'firmware_version'],
+                valueKeys: ['firmwareVersion', 'firmware_version', 'version', 'firmware']
+            },
+            {
+                key: 'batteryVoltage',
+                label: 'Battery Voltage',
+                traitKeys: ['batteryVoltage', 'battery_voltage', 'battery', 'batteryLevel',
+                    'battery_level'],
+                valueKeys: ['batteryVoltage', 'battery_voltage', 'voltage', 'batteryLevel',
+                    'battery_level', 'batteryStatus', 'battery_status']
+            }
+        ];
+
+        const plainObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+            ? value : null;
+        const safeGet = (obj, key) => {
+            try {
+                if (!obj || typeof obj !== 'object') return undefined;
+                return obj[key];
+            } catch (err) {
+                return undefined;
+            }
+        };
+        const safeKeys = (obj) => {
+            try {
+                if (!obj || typeof obj !== 'object') return [];
+                return Object.keys(obj);
+            } catch (err) {
+                return [];
+            }
+        };
+        const normKey = (key) => String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const str = (value) => (typeof value === 'string') ? value : '';
+        const finiteNum = (value) => {
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value.trim() !== '') {
+                const parsed = Number(value);
+                return isFinite(parsed) ? parsed : null;
+            }
+            return null;
+        };
+        const isoFromMs = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return '';
+            try {
+                return new Date(ms).toISOString();
+            } catch (err) {
+                return '';
+            }
+        };
+        const msFromValue = (value) => {
+            if (value instanceof Date) {
+                const t = value.getTime();
+                return isFinite(t) ? t : null;
+            }
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value.trim() !== '') {
+                if (/^-?\d+(\.\d+)?$/.test(value.trim())) {
+                    const n = Number(value);
+                    if (isFinite(n)) return n;
+                }
+                const parsed = Date.parse(value);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        const sourcesFor = (entry) => {
+            const out = [];
+            const e = plainObj(entry);
+            if (!e) return out;
+            out.push(e);
+            const payload = plainObj(safeGet(e, 'payload'));
+            if (payload) out.push(payload);
+            const val = plainObj(safeGet(e, 'value'));
+            if (val) out.push(val);
+            const latest = plainObj(safeGet(e, 'latest'));
+            const latestPayload = latest ? plainObj(safeGet(latest, 'payload')) : null;
+            if (latestPayload) out.push(latestPayload);
+            const data = plainObj(safeGet(e, 'data'));
+            if (data) out.push(data);
+            return out;
+        };
+        const firstValue = (entry, keys) => {
+            const sources = sourcesFor(entry);
+            if (sources.length === 0 || !Array.isArray(keys)) return null;
+            for (const source of sources) {
+                for (const key of keys) {
+                    const v = safeGet(source, key);
+                    if (v !== undefined && v !== null && v !== '') return v;
+                }
+            }
+            // Fall back to a normalized key scan for unknown casing/separators.
+            const wanted = new Set(keys.map(normKey));
+            for (const source of sources) {
+                for (const k of safeKeys(source)) {
+                    if (!wanted.has(normKey(k))) continue;
+                    const v = safeGet(source, k);
+                    if (v !== undefined && v !== null && v !== '') return v;
+                }
+            }
+            return null;
+        };
+        const entryHasAnyField = (entry, keys) => firstValue(entry, keys) !== null;
+        const findEntry = (context, traitKeys, valueKeys, depth) => {
+            const ctx = plainObj(context);
+            if (!ctx) return null;
+            const level = (typeof depth === 'number') ? depth : 0;
+            if (level > 3) return null;
+            const keys = safeKeys(ctx);
+            const wantedTrait = new Set((traitKeys || []).map(normKey));
+            for (const k of keys) {
+                if (wantedTrait.has(normKey(k))) {
+                    const candidate = plainObj(safeGet(ctx, k));
+                    if (candidate) return candidate;
+                }
+            }
+            for (const k of keys) {
+                const candidate = plainObj(safeGet(ctx, k));
+                if (!candidate) continue;
+                const candidateTraitKey = safeGet(candidate, 'traitKey');
+                if (typeof candidateTraitKey === 'string' && candidateTraitKey
+                    && !wantedTrait.has(normKey(candidateTraitKey))) {
+                    continue;
+                }
+                if (Array.isArray(valueKeys) && entryHasAnyField(candidate, valueKeys)) return candidate;
+            }
+            // Search known nested health containers when the context is grouped.
+            for (const nestedKey of ['deviceHealth', 'device_health', 'health', 'deviceHealthContext']) {
+                const nested = plainObj(safeGet(ctx, nestedKey));
+                if (nested) {
+                    const found = findEntry(nested, traitKeys, valueKeys, level + 1);
+                    if (found) return found;
+                }
+            }
+            return null;
+        };
+
+        const makeRow = (def) => ({
+            key: def.key,
+            label: def.label,
+            value: '—',
+            detail: '',
+            source: 'latest snapshot',
+            provenance: '',
+            available: false,
+            stale: false,
+            timestampMs: null,
+            timestampIso: '',
+            traitKey: def.traitKeys[0],
+            deviceName: null,
+            entityResourceId: null,
+            whereId: null
+        });
+        const rowMap = {};
+        const rows = [];
+        for (const def of ROW_DEFS) {
+            const row = makeRow(def);
+            rowMap[row.key] = row;
+            rows.push(row);
+        }
+
+        let snapshotLabel = 'trait snapshot (latest)';
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
+        }
+        try {
+            const labels = (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+                ? utils.PROVENANCE_LABELS : null;
+            if (labels && typeof labels.trait_snapshot_latest === 'string' && labels.trait_snapshot_latest) {
+                snapshotLabel = labels.trait_snapshot_latest;
+            }
+        } catch (err) {
+            snapshotLabel = 'trait snapshot (latest)';
+        }
+
+        // ---- Selected-range coverage / gap model ------------------------
+        let records = [];
+        let usedFallbackRecords = false;
+        try {
+            let filtered = null;
+            let helperExists = false;
+            try {
+                helperExists = typeof this.getFilteredTimeSeriesData === 'function';
+                filtered = helperExists ? this.getFilteredTimeSeriesData() : null;
+            } catch (err) {
+                filtered = null;
+            }
+            if (Array.isArray(filtered)) {
+                records = filtered;
+            } else if (Array.isArray(this.data)) {
+                records = this.data;
+                usedFallbackRecords = true;
+            } else {
+                records = [];
+                usedFallbackRecords = true;
+            }
+        } catch (err) {
+            usedFallbackRecords = true;
+            try {
+                records = Array.isArray(this.data) ? this.data : [];
+            } catch (err2) {
+                records = [];
+            }
+        }
+
+        const recordMs = (rec) => {
+            if (!rec || typeof rec !== 'object') return null;
+            const candidates = [];
+            try { candidates.push(rec.x); } catch (err) { /* ignore */ }
+            try { candidates.push(rec.timestamp); } catch (err) { /* ignore */ }
+            try { candidates.push(rec.interval_start); } catch (err) { /* ignore */ }
+            try { candidates.push(rec.startMs); } catch (err) { /* ignore */ }
+            for (const value of candidates) {
+                const ms = msFromValue(value);
+                if (ms !== null) return ms;
+            }
+            return null;
+        };
+        let clipStartMs = null;
+        let clipEndMs = null;
+        if (usedFallbackRecords) {
+            try {
+                const active = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                    ? this.activeDateRange : null;
+                if (active && typeof active.startMs === 'number' && isFinite(active.startMs)) {
+                    clipStartMs = active.startMs;
+                }
+                if (active && typeof active.endMs === 'number' && isFinite(active.endMs)) {
+                    clipEndMs = active.endMs;
+                }
+            } catch (err) {
+                clipStartMs = null;
+                clipEndMs = null;
+            }
+        }
+        const timestamps = [];
+        for (const rec of records) {
+            const ms = recordMs(rec);
+            if (ms === null || !isFinite(ms)) continue;
+            if (clipStartMs !== null && ms < clipStartMs) continue;
+            if (clipEndMs !== null && ms > clipEndMs) continue;
+            timestamps.push(ms);
+        }
+        timestamps.sort((a, b) => a - b);
+        const uniqueTimestamps = [];
+        for (const ms of timestamps) {
+            if (uniqueTimestamps.length === 0 || uniqueTimestamps[uniqueTimestamps.length - 1] !== ms) {
+                uniqueTimestamps.push(ms);
+            }
+        }
+
+        let rangeStartMs = uniqueTimestamps.length > 0 ? uniqueTimestamps[0] : null;
+        let rangeEndMs = uniqueTimestamps.length > 0
+            ? uniqueTimestamps[uniqueTimestamps.length - 1] : null;
+        try {
+            const active = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (active && typeof active.startMs === 'number' && isFinite(active.startMs)) {
+                rangeStartMs = active.startMs;
+            }
+            if (active && typeof active.endMs === 'number' && isFinite(active.endMs)) {
+                rangeEndMs = active.endMs;
+            }
+        } catch (err) {
+            // Keep min/max from records.
+        }
+
+        const gaps = [];
+        const GAP_TOLERANCE_MS = NOMINAL_INTERVAL_MS * 1.5;
+        for (let i = 1; i < uniqueTimestamps.length; i++) {
+            const prev = uniqueTimestamps[i - 1];
+            const cur = uniqueTimestamps[i];
+            const delta = cur - prev;
+            if (delta <= GAP_TOLERANCE_MS) continue;
+            const missingCount = Math.max(1, Math.round(delta / NOMINAL_INTERVAL_MS) - 1);
+            const durationMs = delta;
+            const prevIso = isoFromMs(prev);
+            const curIso = isoFromMs(cur);
+            gaps.push({
+                startMs: prev,
+                endMs: cur,
+                durationMs: durationMs,
+                missingCount: missingCount,
+                label: `Missing data coverage: ${missingCount} × 15-minute interval(s) ` +
+                    `between ${prevIso || String(prev)} and ${curIso || String(cur)}`
+            });
+        }
+
+        const intervalCount = uniqueTimestamps.length;
+        const intervalSpanMs = (rangeStartMs !== null && rangeEndMs !== null
+            && rangeEndMs > rangeStartMs) ? (rangeEndMs - rangeStartMs) : 0;
+        const expectedIntervals = intervalSpanMs > 0
+            ? Math.floor(intervalSpanMs / NOMINAL_INTERVAL_MS) + 1
+            : intervalCount;
+        const coveredIntervals = Math.min(intervalCount, Math.max(0, expectedIntervals));
+        const coveragePct = expectedIntervals > 0
+            ? Math.min(100, Math.max(0, (coveredIntervals / expectedIntervals) * 100))
+            : 0;
+        const noCoverage = uniqueTimestamps.length === 0;
+        const hasCoverageGaps = !noCoverage && gaps.length > 0;
+        const sparseRange = noCoverage || intervalCount < 2 ||
+            (expectedIntervals >= 2 && coveragePct < 50);
+        const effectiveCoveragePct = noCoverage ? 0 : coveragePct;
+
+        let coverageNotice;
+        const gapMissingTotal = gaps.reduce((sum, g) => sum + g.missingCount, 0);
+        if (noCoverage) {
+            coverageNotice = `Selected range has no HVAC data coverage (${intervalCount} intervals) ` +
+                `and no gap timeline can be derived. Missing data coverage is NOT a proven device outage.`;
+        } else if (hasCoverageGaps && sparseRange) {
+            coverageNotice = `Selected range has sparse data coverage (${intervalCount} interval(s)) ` +
+                `with ${gaps.length} missing data coverage gap(s) (${gapMissingTotal} missing ` +
+                `15-minute interval(s)). These are missing data coverage, NOT a proven device outage.`;
+        } else if (hasCoverageGaps) {
+            coverageNotice = `Selected range has ${gaps.length} missing data coverage gap(s) ` +
+                `(${gapMissingTotal} missing 15-minute interval(s)). These are missing data coverage, ` +
+                `NOT a proven device outage.`;
+        } else if (sparseRange) {
+            coverageNotice = `Selected range has sparse data coverage (${intervalCount} interval(s)). ` +
+                `Missing intervals are missing data coverage, NOT a proven device outage.`;
+        } else {
+            coverageNotice = `Selected range has regular 15-minute data coverage ` +
+                `(${intervalCount} interval(s)). Missing intervals would be missing data coverage, ` +
+                `NOT a proven device outage.`;
+        }
+
+        const coverage = {
+            startMs: rangeStartMs,
+            endMs: rangeEndMs,
+            intervalMs: NOMINAL_INTERVAL_MS,
+            intervalCount: intervalCount,
+            expectedIntervals: expectedIntervals,
+            coveredIntervals: coveredIntervals,
+            coveragePct: effectiveCoveragePct,
+            gapCount: gaps.length,
+            gaps: gaps,
+            hasGaps: hasCoverageGaps,
+            sparse: sparseRange
+        };
+
+        // ---- Latest-snapshot trait rows --------------------------------
+        try {
+            let traitContext = {};
+            try {
+                let extras = null;
+                try {
+                    extras = (typeof this.getFilteredChartExtras === 'function')
+                        ? this.getFilteredChartExtras() : null;
+                } catch (err) {
+                    extras = null;
+                }
+                let extrasContext = null;
+                try {
+                    const rawCtx = extras ? extras.traitContext : null;
+                    const ctx = plainObj(rawCtx);
+                    if (ctx && safeKeys(ctx).length > 0) extrasContext = ctx;
+                } catch (err) {
+                    extrasContext = null;
+                }
+                if (extrasContext) {
+                    traitContext = extrasContext;
+                } else {
+                    try {
+                        const current = (typeof this.getCurrentTraitContext === 'function')
+                            ? this.getCurrentTraitContext() : null;
+                        const ctx = plainObj(current);
+                        if (ctx) traitContext = ctx;
+                    } catch (err) {
+                        traitContext = {};
+                    }
+                }
+            } catch (err) {
+                traitContext = {};
+            }
+
+            const applyMeta = (row, entry, fallbackEntry) => {
+                const primary = plainObj(entry);
+                const fallback = plainObj(fallbackEntry);
+                const effective = primary || fallback;
+                if (!effective) return;
+                const rawAvailable = safeGet(effective, 'available');
+                const rawStale = safeGet(effective, 'stale');
+                row.available = rawAvailable === true && rawStale !== true;
+                row.stale = rawStale === true;
+                let ts = finiteNum(firstValue(effective,
+                    ['timestampMs', 'timestamp_ms', 'logTime', 'log_time', 'timestamp']));
+                if (ts === null) {
+                    const iso = str(firstValue(effective,
+                        ['timestampIso', 'timestamp_iso', 'logTimeIso']));
+                    if (iso) {
+                        const parsed = msFromValue(iso);
+                        if (parsed !== null) ts = parsed;
+                    }
+                }
+                row.timestampMs = ts;
+                row.timestampIso = str(firstValue(effective,
+                    ['timestampIso', 'timestamp_iso', 'logTimeIso'])) || isoFromMs(ts);
+                const provenance = str(firstValue(effective, ['provenance']));
+                row.provenance = provenance || snapshotLabel;
+                const source = str(firstValue(effective, ['source']));
+                row.source = source || 'latest snapshot';
+                const traitKey = str(firstValue(effective, ['traitKey', 'trait_key']));
+                if (traitKey) row.traitKey = traitKey;
+                const deviceName = firstValue(effective,
+                    ['deviceName', 'device_name', 'deviceLabel']);
+                if (deviceName !== null) row.deviceName = String(deviceName);
+                const entityResourceId = firstValue(effective,
+                    ['entityResourceId', 'entity_resource_id', 'resourceId', 'resource_id']);
+                if (entityResourceId !== null) row.entityResourceId = String(entityResourceId);
+                const whereId = firstValue(effective,
+                    ['whereId', 'where_id', 'whereIdentifier']);
+                if (whereId !== null) row.whereId = String(whereId);
+            };
+            const timestampDetail = (row) => {
+                const stamp = row.timestampIso || isoFromMs(row.timestampMs);
+                return stamp ? `at ${stamp}` : '';
+            };
+            const appendDetail = (row, parts) => {
+                const clean = parts.filter((p) => typeof p === 'string' && p)
+                    .map((p) => String(p));
+                row.detail = clean.join(' — ');
+            };
+            const unavailableText = (entry, stale) => {
+                if (stale) return 'unavailable (stale snapshot)';
+                return '—';
+            };
+            const entityBits = (row, primaryBit) => {
+                const bits = [];
+                if (primaryBit) bits.push(primaryBit);
+                if (row.deviceName) bits.push(`device: ${row.deviceName}`);
+                if (row.entityResourceId) bits.push(`entity: ${row.entityResourceId}`);
+                if (row.whereId) bits.push(`where: ${row.whereId}`);
+                return bits;
+            };
+
+            // 1. Device state (deviceInfo).
+            {
+                const def = ROW_DEFS[0];
+                const row = rowMap[def.key];
+                const entry = findEntry(traitContext, def.traitKeys, def.valueKeys);
+                applyMeta(row, entry);
+                const deviceName = firstValue(entry, ['deviceName', 'device_name', 'name']);
+                const model = firstValue(entry, ['model', 'deviceModel', 'device_model', 'deviceType', 'type']);
+                const stateVal = firstValue(entry, ['state', 'status', 'statusLabel', 'deviceState', 'device_state']);
+                if (row.available) {
+                    const display = (stateVal !== null) ? String(stateVal)
+                        : ((model !== null) ? String(model)
+                            : ((deviceName !== null) ? String(deviceName) : 'available'));
+                    row.value = display;
+                    appendDetail(row, entityBits(row,
+                        model !== null && String(model) !== display ? `model: ${model}` : '') .concat([
+                        row.deviceName && deviceName === null ? '' : '',
+                        timestampDetail(row)
+                    ]));
+                } else {
+                    row.value = (entry ? unavailableText(entry, row.stale) : '—');
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 2. Software version + update time (softwareUpdate).
+            {
+                const def = ROW_DEFS[1];
+                const row = rowMap[def.key];
+                const entry = findEntry(traitContext, def.traitKeys, def.valueKeys);
+                applyMeta(row, entry);
+                const version = firstValue(entry,
+                    ['softwareVersion', 'software_version', 'version', 'currentVersion']);
+                const rawUpdate = firstValue(entry,
+                    ['softwareUpdateTime', 'software_update_time', 'updateTime',
+                        'lastUpdateTime', 'updatedAt']);
+                let updateText = '';
+                if (rawUpdate !== null) {
+                    const updateMs = msFromValue(rawUpdate);
+                    updateText = (typeof rawUpdate === 'string' && isNaN(Date.parse(rawUpdate))
+                        && updateMs === null) ? String(rawUpdate)
+                        : (isoFromMs(updateMs) || String(rawUpdate));
+                }
+                if (row.available) {
+                    row.value = (version !== null) ? String(version) : 'available';
+                    appendDetail(row, entityBits(row,
+                        updateText ? `updated: ${updateText}` : '')
+                        .filter((bit) => bit !== '')
+                        .concat([timestampDetail(row)]));
+                } else {
+                    row.value = (entry ? unavailableText(entry, row.stale) : '—');
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 3. Liveness / online.
+            {
+                const def = ROW_DEFS[2];
+                const row = rowMap[def.key];
+                const entry = findEntry(traitContext, def.traitKeys, def.valueKeys);
+                applyMeta(row, entry);
+                const liveVal = firstValue(entry,
+                    ['online', 'isOnline', 'is_online', 'liveness', 'status', 'state']);
+                const lastOnline = firstValue(entry, ['lastOnline', 'last_online']);
+                let lastOnlineText = '';
+                if (lastOnline !== null) {
+                    const ms = msFromValue(lastOnline);
+                    lastOnlineText = isoFromMs(ms) || String(lastOnline);
+                }
+                if (row.available) {
+                    if (liveVal === true) row.value = 'online';
+                    else if (liveVal === false) row.value = 'offline';
+                    else if (liveVal !== null) row.value = String(liveVal);
+                    else row.value = 'available';
+                    appendDetail(row, entityBits(row,
+                        lastOnlineText ? `last online: ${lastOnlineText}` : '')
+                        .filter((bit) => bit !== '')
+                        .concat([timestampDetail(row)]));
+                } else {
+                    row.value = (entry ? unavailableText(entry, row.stale) : '—');
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 4. WiFi name / RSSI (radioSignalStrength, wifiInterface fallback).
+            {
+                const def = ROW_DEFS[3];
+                const row = rowMap[def.key];
+                const radioEntry = findEntry(traitContext,
+                    ['radioSignalStrength', 'radio_signal_strength', 'signalStrength', 'rssi'],
+                    ['rssi', 'signalStrength', 'signal_strength', 'radioSignalStrength', 'signal']);
+                const wifiEntry = findEntry(traitContext,
+                    ['wifiInterface', 'wifi_interface', 'wifi'],
+                    ['wifiName', 'wifi_name', 'ssid', 'networkName', 'network']);
+                const chooseUsable = (a, b) => {
+                    const usable = (e) => {
+                        const p = plainObj(e);
+                        return !!p && safeGet(p, 'available') === true && safeGet(p, 'stale') !== true;
+                    };
+                    if (usable(radioEntry)) return radioEntry;
+                    if (usable(wifiEntry)) return wifiEntry;
+                    return radioEntry || wifiEntry;
+                };
+                const primary = chooseUsable(radioEntry, wifiEntry);
+                const fallback = primary === radioEntry ? wifiEntry : radioEntry;
+                applyMeta(row, primary, fallback);
+                const wifiName = firstValue(radioEntry, ['wifiName', 'wifi_name', 'ssid', 'networkName', 'network'])
+                    || firstValue(wifiEntry, ['wifiName', 'wifi_name', 'ssid', 'networkName', 'network']);
+                const rssi = firstValue(radioEntry,
+                    ['rssi', 'signalStrength', 'signal_strength', 'radioSignalStrength', 'signal'])
+                    || firstValue(wifiEntry,
+                        ['rssi', 'signalStrength', 'signal_strength', 'radioSignalStrength', 'signal']);
+                if (row.available) {
+                    const parts = [];
+                    if (wifiName !== null) parts.push(String(wifiName));
+                    if (rssi !== null) parts.push(`RSSI ${rssi}`);
+                    row.value = parts.length > 0 ? parts.join(' — ') : 'available';
+                    appendDetail(row, entityBits(row, '')
+                        .filter((bit) => bit !== '')
+                        .concat([timestampDetail(row)]));
+                } else {
+                    row.value = ((radioEntry || wifiEntry)
+                        ? unavailableText(radioEntry || wifiEntry, row.stale) : '—');
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 5. Firmware.
+            {
+                const def = ROW_DEFS[4];
+                const row = rowMap[def.key];
+                const entry = findEntry(traitContext, def.traitKeys, def.valueKeys);
+                applyMeta(row, entry);
+                const fw = firstValue(entry,
+                    ['firmwareVersion', 'firmware_version', 'version', 'firmware']);
+                if (row.available) {
+                    row.value = (fw !== null) ? String(fw) : 'available';
+                    appendDetail(row, entityBits(row, '')
+                        .filter((bit) => bit !== '')
+                        .concat([timestampDetail(row)]));
+                } else {
+                    row.value = (entry ? unavailableText(entry, row.stale) : '—');
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+
+            // 6. Battery voltage.
+            {
+                const def = ROW_DEFS[5];
+                const row = rowMap[def.key];
+                const entry = findEntry(traitContext, def.traitKeys, def.valueKeys);
+                applyMeta(row, entry);
+                const voltageRaw = firstValue(entry,
+                    ['batteryVoltage', 'battery_voltage', 'voltage']);
+                const levelRaw = firstValue(entry,
+                    ['batteryLevel', 'battery_level', 'batteryStatus', 'battery_status', 'level']);
+                if (row.available) {
+                    const voltageNum = finiteNum(voltageRaw);
+                    const levelNum = finiteNum(levelRaw);
+                    const parts = [];
+                    if (voltageRaw !== null) {
+                        parts.push((voltageNum !== null && typeof voltageRaw === 'number')
+                            ? `${voltageNum} V` : String(voltageRaw));
+                    }
+                    if (levelRaw !== null && String(levelRaw) !== String(voltageRaw)) {
+                        parts.push(levelNum !== null && typeof levelRaw === 'number'
+                            ? `${levelNum}%` : `level: ${levelRaw}`);
+                    }
+                    row.value = parts.length > 0 ? parts.join(' — ') : 'available';
+                    appendDetail(row, entityBits(row, '')
+                        .filter((bit) => bit !== '')
+                        .concat([timestampDetail(row)]));
+                } else {
+                    row.value = (entry ? unavailableText(entry, row.stale) : '—');
+                    appendDetail(row, [timestampDetail(row)]);
+                }
+            }
+        } catch (err) {
+            // Keep deterministic default rows on malformed/throwing context.
+        }
+
+        // ---- Warnings: unavailable/stale traits and sparse coverage ----
+        const warnings = [];
+        for (const row of rows) {
+            if (row.stale === true) {
+                warnings.push({
+                    code: 'trait_stale',
+                    message: `${row.label} data is stale in the latest snapshot and may be out of date; ` +
+                        `this describes data availability, not a confirmed device outage.`,
+                    traitKey: row.traitKey || row.key
+                });
+            }
+            if (row.available !== true) {
+                warnings.push({
+                    code: 'trait_unavailable',
+                    message: `${row.label} data is unavailable in the latest snapshot; ` +
+                        `this describes data availability, not a confirmed device outage.`,
+                    traitKey: row.traitKey || row.key
+                });
+            }
+        }
+        if (sparseRange) {
+            warnings.push({
+                code: 'sparse_range',
+                message: `Selected range has sparse data coverage (${intervalCount} interval(s)); ` +
+                    `this is missing data coverage, not a confirmed device outage.`,
+                traitKey: null
+            });
+        }
+
+        const panel = {
+            source: 'latest snapshot',
+            snapshotNotice: SNAPSHOT_NOTICE,
+            coverageNotice: coverageNotice,
+            coverageNote: coverageNotice,
+            coveragePct: effectiveCoveragePct,
+            coverage: coverage,
+            gaps: gaps,
+            hasCoverageGaps: hasCoverageGaps,
+            sparseRange: sparseRange,
+            rows: rows,
+            warnings: warnings
+        };
+        for (const row of rows) {
+            panel[row.key] = row;
+        }
+        // Convenience aliases for row keys that tests/consumers may look up
+        // by their common short names; the canonical rows array is unchanged.
+        if (!panel.wifi) panel.wifi = rowMap.radioSignalStrength;
+        if (!panel.battery) panel.battery = rowMap.batteryVoltage;
+        if (!panel.deviceState) panel.deviceState = rowMap.deviceInfo;
+        this.deviceHealthPanel = panel;
+        return this.deviceHealthPanel;
+    }
+
+    // Maintenance / hardware panel model: filter runtime vs replacement
+    // threshold, message-center filter/maintenance reminders, and hardware
+    // rows reused from deviceHealthPanel. Returns a plain serializable object
+    // on this.maintenancePanel and performs only null-safe DOM writes. Never
+    // throws.
+    renderMaintenancePanel() {
+        const SNAPSHOT_NOTICE = 'Latest snapshot — not selected-range history';
+        const MESSAGE_CENTER_LIMIT_NOTE = 'Message center data may be incomplete or absent ' +
+            '(no imported message-center records, unread state unknown, or unsupported fields); ' +
+            'filter reminders listed here are therefore not a complete maintenance history.';
+
+        const defaultFilter = () => ({
+            runtimeHours: null,
+            runtimeSeconds: null,
+            thresholdHours: null,
+            thresholdSeconds: null,
+            percentUsed: null,
+            replacementNeeded: null,
+            level: null,
+            lastChangedDate: null,
+            lastChangedSetDate: null,
+            filterChangedDate: null,
+            filterChangedSetDate: null,
+            source: 'latest snapshot',
+            provenance: '',
+            available: false,
+            stale: false,
+            timestampMs: null,
+            timestampIso: ''
+        });
+        const makeHardwareRow = (key, label) => ({
+            key: key,
+            label: label,
+            value: '—',
+            detail: '',
+            source: 'latest snapshot',
+            provenance: '',
+            available: false,
+            stale: false,
+            timestampMs: null,
+            timestampIso: '',
+            traitKey: null,
+            deviceName: null,
+            entityResourceId: null,
+            whereId: null
+        });
+
+        const filter = defaultFilter();
+        const reminders = [];
+        const warnings = [];
+        let rows = [];
+        let rangeStartMs = null;
+        let rangeEndMs = null;
+        let undatedReminders = [];
+        let outOfRangeReminders = [];
+        let excludedReminderCount = 0;
+
+        try {
+            const plainObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+                ? value : null;
+            const safeGet = (obj, key) => {
+                try {
+                    if (!obj || typeof obj !== 'object') return undefined;
+                    return obj[key];
+                } catch (err) {
+                    return undefined;
+                }
+            };
+            const safeKeys = (obj) => {
+                try {
+                    if (!obj || typeof obj !== 'object') return [];
+                    return Object.keys(obj);
+                } catch (err) {
+                    return [];
+                }
+            };
+            const norm = (key) => String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const str = (value) => (typeof value === 'string') ? value : '';
+            const parseMaybe = (value) => {
+                if (typeof value === 'string') {
+                    const t = value.trim();
+                    if ((t.charAt(0) === '{' && t.charAt(t.length - 1) === '}') ||
+                        (t.charAt(0) === '[' && t.charAt(t.length - 1) === ']')) {
+                        try {
+                            return JSON.parse(t);
+                        } catch (err) {
+                            return value;
+                        }
+                    }
+                }
+                return value;
+            };
+            const finiteNum = (value) => {
+                if (typeof value === 'number') return isFinite(value) ? value : null;
+                if (typeof value === 'string' && value.trim() !== '') {
+                    const parsed = Number(value.trim());
+                    return isFinite(parsed) ? parsed : null;
+                }
+                return null;
+            };
+            const toMs = (value) => {
+                if (value instanceof Date) {
+                    const t = value.getTime();
+                    return isFinite(t) ? t : null;
+                }
+                if (typeof value === 'number' && isFinite(value)) {
+                    if (value > 0 && value < 1e11) return value * 1000;
+                    return value;
+                }
+                if (typeof value === 'string' && value.trim() !== '') {
+                    const trimmed = value.trim();
+                    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+                        const n = Number(trimmed);
+                        if (isFinite(n)) return (n > 0 && n < 1e11) ? n * 1000 : n;
+                    }
+                    const parsed = Date.parse(trimmed);
+                    return isNaN(parsed) ? null : parsed;
+                }
+                return null;
+            };
+            const isoFromMs = (ms) => {
+                if (typeof ms !== 'number' || !isFinite(ms)) return '';
+                try {
+                    return new Date(ms).toISOString();
+                } catch (err) {
+                    return '';
+                }
+            };
+            const dateValue = (raw) => {
+                if (raw === null || raw === undefined || raw === '') return null;
+                const ms = toMs(raw);
+                if (ms !== null) return isoFromMs(ms) || String(raw);
+                return (typeof raw === 'string' && raw.trim()) ? raw.trim() : null;
+            };
+            const parseBool = (value) => {
+                if (value === true || value === false) return value;
+                if (typeof value === 'number') {
+                    if (value === 1) return true;
+                    if (value === 0) return false;
+                }
+                if (typeof value === 'string') {
+                    const n = value.trim().toLowerCase();
+                    if (n === 'true' || n === 'yes' || n === 'needed' || n === '1') return true;
+                    if (n === 'false' || n === 'no' || n === 'not needed' || n === '0') return false;
+                }
+                return null;
+            };
+
+            let snapshotLabel = 'trait snapshot (latest)';
+            let utils = null;
+            try {
+                utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            } catch (err) {
+                utils = null;
+            }
+            try {
+                const labels = (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+                    ? utils.PROVENANCE_LABELS : null;
+                if (labels && typeof labels.trait_snapshot_latest === 'string' && labels.trait_snapshot_latest) {
+                    snapshotLabel = labels.trait_snapshot_latest;
+                }
+            } catch (err) {
+                snapshotLabel = 'trait snapshot (latest)';
+            }
+
+            // ---- Collect available snapshot/context containers ---------
+            const traitContexts = [];
+            const addContext = (value, label) => {
+                const parsed = parseMaybe(value);
+                if (plainObj(parsed)) traitContexts.push({ value: parsed, origin: label });
+            };
+            try {
+                if (typeof this.getFilteredChartExtras === 'function') {
+                    const extras = this.getFilteredChartExtras();
+                    if (extras && typeof extras === 'object') {
+                        addContext(extras.traitContext, 'filteredChartExtras.traitContext');
+                        if (!plainObj(extras.traitContext)) {
+                            addContext(extras.currentTraits, 'filteredChartExtras.currentTraits');
+                        }
+                    }
+                }
+            } catch (err) { /* optional */ }
+            try {
+                if (typeof this.getCurrentTraitContext === 'function') {
+                    addContext(this.getCurrentTraitContext(), 'currentTraitContext');
+                }
+            } catch (err) { /* optional */ }
+            addContext(this.chartExtras && this.chartExtras.traitContext, 'chartExtras.traitContext');
+            addContext(this.filteredChartExtras && this.filteredChartExtras.traitContext,
+                'filteredChartExtras.traitContext');
+            addContext(this.currentTraits, 'currentTraits');
+            addContext(this.traitContext, 'traitContext');
+
+            const traitSnapshotBuckets = [];
+            addContext(this.traitSnapshots, 'traitSnapshots');
+            try {
+                if (this.chartExtras && this.chartExtras.traitSnapshots) {
+                    addContext(this.chartExtras.traitSnapshots, 'chartExtras.traitSnapshots');
+                }
+            } catch (err) { /* optional */ }
+
+            // ---- Filter trait lookup (defensive candidate-key search) ---
+            const filterCandidates = [];
+            const seenObjects = [];
+            const collectFilterCandidates = (value, origin, depth) => {
+                const level = (typeof depth === 'number') ? depth : 0;
+                if (level > 5 || filterCandidates.length >= 60) return;
+                const parsed = parseMaybe(value);
+                if (Array.isArray(parsed)) {
+                    for (let i = 0; i < parsed.length && i < 40; i++) {
+                        collectFilterCandidates(parsed[i], origin, level + 1);
+                    }
+                    return;
+                }
+                const obj = plainObj(parsed);
+                if (!obj) return;
+                if (seenObjects.indexOf(obj) !== -1) return;
+                seenObjects.push(obj);
+                for (const key of safeKeys(obj)) {
+                    const nkey = norm(key);
+                    const val = parseMaybe(safeGet(obj, key));
+                    if (nkey.indexOf('filter') !== -1 && plainObj(val)) {
+                        filterCandidates.push({ key: key, value: val, origin: origin });
+                    }
+                    if (nkey.indexOf('maintenance') !== -1 && plainObj(val)) {
+                        filterCandidates.push({ key: key, value: val, origin: origin });
+                    }
+                    if (plainObj(val) || Array.isArray(val)) {
+                        if (level < 4) collectFilterCandidates(val, origin + '/' + key, level + 1);
+                    }
+                }
+            };
+            for (const ctx of traitContexts) collectFilterCandidates(ctx.value, ctx.origin, 0);
+
+            const removableEntry = (entry) => {
+                const views = [];
+                const addView = (v) => {
+                    const p = parseMaybe(v);
+                    const o = plainObj(p);
+                    if (o && views.indexOf(o) === -1 && views.length < 24) views.push(o);
+                };
+                addView(entry);
+                for (let i = 0; i < views.length; i++) {
+                    const v = views[i];
+                    for (const wrapperKey of ['payload', 'value', 'data', 'latest', 'settings', 'state',
+                        'attributes', 'fields', 'details', 'result', 'reminder']) {
+                        const nested = parseMaybe(safeGet(v, wrapperKey));
+                        if (plainObj(nested) && views.indexOf(nested) === -1 && views.length < 24) {
+                            views.push(nested);
+                        }
+                    }
+                }
+                return views;
+            };
+            const entryUsable = (entry) => {
+                const e = plainObj(entry);
+                if (!e) return false;
+                return safeGet(e, 'available') === true && safeGet(e, 'stale') !== true;
+            };
+            const entryHasFilterField = (entry) => {
+                const views = removableEntry(entry);
+                for (const view of views) {
+                    for (const key of safeKeys(view)) {
+                        const nk = norm(key);
+                        if (nk.indexOf('filter') !== -1 || nk.indexOf('threshold') !== -1 ||
+                            nk.indexOf('replacement') !== -1 || nk.indexOf('runtime') !== -1 ||
+                            nk.indexOf('lastchanged') !== -1 || nk.indexOf('level') !== -1 ||
+                            nk.indexOf('percent') !== -1) {
+                            const v = safeGet(view, key);
+                            if (v !== undefined && v !== null && v !== '') return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            filterCandidates.sort((a, b) => {
+                const au = entryUsable(a.value) ? 1 : 0;
+                const bu = entryUsable(b.value) ? 1 : 0;
+                return bu - au;
+            });
+
+            let runtimeHours = null;
+            let runtimeSeconds = null;
+            let thresholdHours = null;
+            let explicitReplacement = null;
+            let explicitPercentUsed = null;
+            let explicitLevel = null;
+            let lastChangedDate = null;
+            let lastChangedSetDate = null;
+            let bestFilterEntry = null;
+            let bestFilterOrigin = '';
+
+            const considerFilterEntry = (candidate) => {
+                const entry = plainObj(candidate.value);
+                if (!entry) return;
+                const views = removableEntry(entry);
+                let touched = false;
+                for (const view of views) {
+                    for (const key of safeKeys(view)) {
+                        const nk = norm(key);
+                        const raw = safeGet(view, key);
+                        if (raw === undefined || raw === null || raw === '') continue;
+                        const value = parseMaybe(raw);
+                        const num = finiteNum(raw);
+
+                        // Runtime hours/seconds/ambiguous plain value.
+                        if (num !== null) {
+                            if (nk === 'filterruntimehours' || nk === 'runtimehours' ||
+                                nk === 'filterremainingruntimehours' || nk === 'filterruntimehrs') {
+                                if (runtimeHours === null) { runtimeHours = num; touched = true; }
+                            } else if (nk === 'filterruntimeseconds' || nk === 'runtimeseconds') {
+                                if (runtimeSeconds === null) { runtimeSeconds = num; touched = true; }
+                            } else if (nk === 'filterruntime' || nk === 'runtime') {
+                                if (runtimeSeconds === null) { runtimeSeconds = (num >= 1000) ? num : num * 3600; touched = true; }
+                            }
+
+                            // Replacement threshold in hours/days/seconds. Skip
+                            // percent-like threshold fields so a percent is not
+                            // misread as an hour threshold.
+                            if (nk.indexOf('threshold') !== -1 && nk.indexOf('percent') === -1 &&
+                                nk.indexOf('pct') === -1) {
+                                if (thresholdHours === null) {
+                                    if (nk.indexOf('day') !== -1) thresholdHours = num * 24;
+                                    else if (nk.indexOf('second') !== -1) thresholdHours = num / 3600;
+                                    else thresholdHours = num;
+                                    touched = true;
+                                }
+                            }
+
+                            // Reminder percent / level candidates.
+                            if (nk.indexOf('percent') !== -1 || nk.indexOf('pct') !== -1) {
+                                if (explicitPercentUsed === null) {
+                                    if (nk.indexOf('remaining') !== -1) {
+                                        explicitPercentUsed = Math.max(0, Math.min(100, 100 - num));
+                                    } else {
+                                        explicitPercentUsed = Math.max(0, Math.min(100, num));
+                                    }
+                                    touched = true;
+                                }
+                            }
+                            if (nk.indexOf('level') !== -1 && explicitLevel === null &&
+                                (nk.indexOf('filter') !== -1 || nk.indexOf('replacement') !== -1 ||
+                                    nk.indexOf('reminder') !== -1 || nk === 'level')) {
+                                explicitLevel = String(raw);
+                                touched = true;
+                            }
+                        }
+
+                        // Explicit replacement-needed flag.
+                        if (nk.indexOf('replacementneeded') !== -1 || nk.indexOf('needsreplacement') !== -1 ||
+                            nk.indexOf('replacementrequired') !== -1 || nk.indexOf('filterneedsreplace') !== -1) {
+                            const b = parseBool(value);
+                            if (b !== null && explicitReplacement === null) {
+                                explicitReplacement = b;
+                                touched = true;
+                            }
+                        }
+
+                        // Last-changed (runtime/reminder) and last-set dates.
+                        if (nk.indexOf('setdate') !== -1 || nk.indexOf('changedset') !== -1 ||
+                            nk === 'lastsetdate' || nk === 'filterlastsetdate' ||
+                            nk === 'lastchangedset' || nk === 'filterchangedset') {
+                            const d = dateValue(raw);
+                            if (d !== null && lastChangedSetDate === null) {
+                                lastChangedSetDate = d;
+                                touched = true;
+                            }
+                        } else if (nk === 'lastchangeddate' || nk === 'filterlastchangeddate' ||
+                            nk === 'filterchangeddate' || nk === 'lastchanged' || nk === 'changeddate' ||
+                            nk === 'lastchangedat' || nk === 'filterruntimupdatedat' ||
+                            nk === 'filterruntimeupdatedat' || nk === 'filterlastchangedat' ||
+                            nk === 'filterlastchanged') {
+                            const d = dateValue(raw);
+                            if (d !== null && lastChangedDate === null) {
+                                lastChangedDate = d;
+                                touched = true;
+                            }
+                        }
+                    }
+                }
+                if (touched) {
+                    if (!bestFilterEntry || (entryUsable(entry) && !entryUsable(bestFilterEntry))) {
+                        bestFilterEntry = entry;
+                        bestFilterOrigin = candidate.origin;
+                    }
+                }
+            };
+            for (const candidate of filterCandidates) considerFilterEntry(candidate);
+
+            if (runtimeHours === null && runtimeSeconds !== null) {
+                runtimeHours = runtimeSeconds / 3600;
+            }
+            if (runtimeSeconds === null && runtimeHours !== null) {
+                runtimeSeconds = runtimeHours * 3600;
+            }
+
+            const thresholdSeconds = (thresholdHours !== null && thresholdHours >= 0)
+                ? thresholdHours * 3600 : null;
+            let percentUsed = explicitPercentUsed;
+            if (percentUsed === null && runtimeHours !== null && thresholdHours !== null && thresholdHours > 0) {
+                percentUsed = Math.max(0, Math.min(100, (runtimeHours / thresholdHours) * 100));
+            }
+            let replacementNeeded = explicitReplacement;
+            if (replacementNeeded === null && runtimeHours !== null && thresholdHours !== null && thresholdHours > 0) {
+                replacementNeeded = runtimeHours >= thresholdHours;
+            }
+            let level = explicitLevel;
+            if (level === null) {
+                if (replacementNeeded === true) level = 'replacement_needed';
+                else if (replacementNeeded === false) {
+                    if (percentUsed !== null && percentUsed >= 75 && percentUsed < 100) level = 'due_soon';
+                    else level = 'ok';
+                }
+            }
+
+            let entryTimestampMs = null;
+            let entryTimestampIso = '';
+            let filterSource = 'latest snapshot';
+            let filterProvenance = snapshotLabel;
+            let filterAvailable = false;
+            let filterStale = false;
+            if (bestFilterEntry) {
+                const views = removableEntry(bestFilterEntry);
+                for (const view of views) {
+                    if (entryTimestampMs === null) {
+                        for (const key of ['timestampMs', 'timestamp_ms', 'logTime', 'log_time',
+                            'timestamp', 'updatedAt', 'updated_at', 'lastUpdated']) {
+                            const raw = safeGet(view, key);
+                            if (raw === undefined || raw === null || raw === '') continue;
+                            const ms = toMs(raw);
+                            if (ms !== null) {
+                                entryTimestampMs = ms;
+                                break;
+                            }
+                        }
+                    }
+                    if (!entryTimestampIso) {
+                        const iso = str(safeGet(view, 'timestampIso')) || str(safeGet(view, 'timestamp_iso'));
+                        if (iso) entryTimestampIso = iso;
+                    }
+                    if (filterSource === 'latest snapshot') {
+                        const s = str(safeGet(view, 'source')) || str(safeGet(view, 'sourcePath'));
+                        if (s) filterSource = s;
+                    }
+                    if (filterProvenance === snapshotLabel) {
+                        const p = str(safeGet(view, 'provenance'));
+                        if (p) filterProvenance = p;
+                    }
+                }
+                if (entryTimestampMs === null) {
+                    const fallbackDate = lastChangedDate || lastChangedSetDate;
+                    if (fallbackDate) entryTimestampMs = toMs(fallbackDate);
+                }
+                if (!entryTimestampIso) entryTimestampIso = isoFromMs(entryTimestampMs);
+                filterStale = safeGet(bestFilterEntry, 'stale') === true;
+                const explicitAvailable = safeGet(bestFilterEntry, 'available');
+                if (explicitAvailable === true) filterAvailable = !filterStale;
+                else if (explicitAvailable === false) filterAvailable = false;
+                else filterAvailable = !filterStale && entryHasFilterField(bestFilterEntry);
+            }
+            if (!filterSource || filterSource === 'latest snapshot') {
+                if (bestFilterOrigin) filterSource = bestFilterOrigin;
+            }
+
+            filter.runtimeHours = runtimeHours;
+            filter.runtimeSeconds = runtimeSeconds;
+            filter.thresholdHours = thresholdHours;
+            filter.thresholdSeconds = thresholdSeconds;
+            filter.percentUsed = percentUsed;
+            filter.replacementNeeded = replacementNeeded;
+            filter.level = level;
+            filter.lastChangedDate = lastChangedDate;
+            filter.lastChangedSetDate = lastChangedSetDate;
+            filter.filterChangedDate = lastChangedDate;
+            filter.filterChangedSetDate = lastChangedSetDate;
+            filter.source = filterSource;
+            filter.provenance = filterProvenance;
+            filter.available = filterAvailable;
+            filter.stale = filterStale;
+            filter.timestampMs = entryTimestampMs;
+            filter.timestampIso = entryTimestampIso || isoFromMs(entryTimestampMs);
+
+            if (runtimeHours === null) {
+                warnings.push({
+                    code: 'filter_runtime_missing',
+                    message: 'Filter runtime is missing or unavailable in the latest snapshot.',
+                    traitKey: 'filterRuntime'
+                });
+            }
+            if (thresholdHours === null) {
+                warnings.push({
+                    code: 'filter_threshold_missing',
+                    message: 'Filter replacement threshold is missing; runtime cannot be compared against a threshold.',
+                    traitKey: 'filterReplacementThreshold'
+                });
+            }
+            if (percentUsed === null) {
+                warnings.push({
+                    code: 'filter_percent_unavailable',
+                    message: 'Filter percent used is unavailable because the runtime and/or replacement threshold is absent; no percentage is inferred.',
+                    traitKey: 'filterRuntime'
+                });
+            }
+            if (filterStale) {
+                warnings.push({
+                    code: 'filter_stale',
+                    message: 'Filter reminder data is stale in the latest snapshot and may be out of date.',
+                    traitKey: 'filterReminder'
+                });
+            } else if (bestFilterEntry && !filterAvailable) {
+                warnings.push({
+                    code: 'filter_unavailable',
+                    message: 'Filter reminder data is unavailable in the latest snapshot.',
+                    traitKey: 'filterReminder'
+                });
+            }
+            if (replacementNeeded === true) {
+                warnings.push({
+                    code: 'filter_replacement_needed',
+                    message: runtimeHours !== null && thresholdHours !== null
+                        ? `Filter runtime (${runtimeHours.toFixed(1)}h) has reached the replacement threshold (${thresholdHours}h); replacement is needed.`
+                        : 'Filter replacement is needed according to the latest reminder state.',
+                    traitKey: 'filterReminder'
+                });
+            }
+
+            // ---- Message-center reminders -------------------------------
+            const messageLists = [];
+            const addMessageList = (value, origin, defaultProvenance) => {
+                const parsed = parseMaybe(value);
+                if (Array.isArray(parsed)) {
+                    messageLists.push({ items: parsed, origin: origin, provenance: defaultProvenance });
+                    return;
+                }
+                const obj = plainObj(parsed);
+                if (!obj) return;
+                let added = false;
+                for (const key of safeKeys(obj)) {
+                    const nkey = norm(key);
+                    if (nkey.indexOf('message') !== -1 || nkey.indexOf('notification') !== -1 ||
+                        nkey.indexOf('reminder') !== -1 || nkey === 'entries' || nkey === 'items' ||
+                        nkey === 'records' || nkey === 'messages') {
+                        const listVal = parseMaybe(safeGet(obj, key));
+                        if (Array.isArray(listVal)) {
+                            messageLists.push({ items: listVal, origin: origin + '/' + key, provenance: defaultProvenance });
+                            added = true;
+                        }
+                    }
+                }
+                if (!added && (safeGet(obj, 'key') !== undefined || safeGet(obj, 'title') !== undefined ||
+                    safeGet(obj, 'message') !== undefined || safeGet(obj, 'text') !== undefined ||
+                    safeGet(obj, 'type') !== undefined)) {
+                    messageLists.push({ items: [obj], origin: origin, provenance: defaultProvenance });
+                }
+            };
+            try {
+                if (typeof this.buildMessageCenterNotifications === 'function') {
+                    const built = this.buildMessageCenterNotifications();
+                    if (Array.isArray(built)) {
+                        messageLists.push({ items: built, origin: 'buildMessageCenterNotifications',
+                            provenance: 'user_message_center' });
+                    }
+                }
+            } catch (err) { /* optional */ }
+            addMessageList(this.userMessages, 'userMessages', 'user_message_center');
+            addMessageList(this.pendingUserMessages, 'pendingUserMessages', 'user_message_center');
+            try {
+                const extras = (typeof this.getFilteredChartExtras === 'function')
+                    ? this.getFilteredChartExtras() : null;
+                if (extras && typeof extras === 'object') {
+                    addMessageList(extras.messageCenterNotifications, 'filteredChartExtras.messageCenterNotifications', 'message center');
+                    addMessageList(extras.userMessages, 'filteredChartExtras.userMessages', 'user_message_center');
+                    addMessageList(extras.messageCenter, 'filteredChartExtras.messageCenter', 'message center');
+                    addMessageList(extras.notifications, 'filteredChartExtras.notifications', 'message center');
+                    addMessageList(extras.messages, 'filteredChartExtras.messages', 'message center');
+                }
+            } catch (err) { /* optional */ }
+            for (const container of [this.chartExtras, this.filteredChartExtras, this]) {
+                if (!container || typeof container !== 'object') continue;
+                try {
+                    addMessageList(container.messageCenterNotifications, 'extras.messageCenterNotifications', 'message center');
+                    addMessageList(container.messageCenter, 'extras.messageCenter', 'message center');
+                    addMessageList(container.notifications, 'extras.notifications', 'message center');
+                } catch (err) { /* optional */ }
+            }
+            // Message-center trait payloads within the current trait context.
+            for (const ctx of traitContexts) {
+                const stack = [{ value: ctx.value, depth: 0, path: ctx.origin }];
+                const visited = [];
+                while (stack.length > 0 && messageLists.length < 40) {
+                    const cur = stack.pop();
+                    if (!cur || cur.depth > 4) continue;
+                    const obj = plainObj(parseMaybe(cur.value));
+                    if (!obj || visited.indexOf(obj) !== -1) continue;
+                    visited.push(obj);
+                    for (const key of safeKeys(obj)) {
+                        const nkey = norm(key);
+                        const val = parseMaybe(safeGet(obj, key));
+                        if (nkey.indexOf('messagecenter') !== -1 || nkey.indexOf('usermessage') !== -1 ||
+                            nkey.indexOf('notification') !== -1) {
+                            addMessageList(val, cur.path + '/' + key, 'message center');
+                        } else if (plainObj(val)) {
+                            stack.push({ value: val, depth: cur.depth + 1, path: cur.path + '/' + key });
+                        }
+                    }
+                }
+            }
+
+            const reminderSeen = [];
+            const matchesReminder = (haystack) => /(filter|maintenance|air[_\- ]?filter|replace)/i.test(haystack);
+            for (const list of messageLists) {
+                for (let i = 0; i < list.items.length; i++) {
+                    const raw = parseMaybe(list.items[i]);
+                    const obj = plainObj(raw);
+                    if (!obj) continue;
+                    const views = removableEntry(obj);
+                    const pick = (keys) => {
+                        for (const view of views) {
+                            for (const key of keys) {
+                                const v = safeGet(view, key);
+                                if (v !== undefined && v !== null && v !== '') return v;
+                            }
+                        }
+                        return null;
+                    };
+                    const rawTimestamp = pick(['timestampMs', 'timestamp_ms', 'timestamp', 'time',
+                        'logTime', 'log_time', 'createdAt', 'created_at', 'timeOfAction',
+                        'time_of_action', 'date', 'time']);
+                    let timestampMs = toMs(rawTimestamp);
+                    const rawIso = pick(['timestampIso', 'timestamp_iso']);
+                    if (timestampMs === null && typeof rawIso === 'string') timestampMs = toMs(rawIso);
+                    const timestampIso = (typeof rawIso === 'string' && rawIso)
+                        ? rawIso : isoFromMs(timestampMs);
+                    const rawKey = pick(['key', 'keyName']);
+                    const rawId = pick(['id', 'messageId', 'message_id', 'uuid']);
+                    const rawType = pick(['type', 'category', 'kind', 'notificationType']);
+                    const rawName = pick(['name', 'title', 'subject']);
+                    const rawText = pick(['text', 'message', 'body', 'description', 'summary']);
+                    const keyText = (rawKey !== null) ? String(rawKey) : '';
+                    const id = (rawId !== null && String(rawId)) ? String(rawId)
+                        : (keyText || `filter-reminder-${reminders.length}`);
+                    const type = (rawType !== null && String(rawType)) ? String(rawType)
+                        : (keyText || 'filter reminder');
+                    const name = (rawName !== null && String(rawName)) ? String(rawName)
+                        : (keyText || type || 'Filter reminder');
+                    const text = (rawText !== null && String(rawText)) ? String(rawText)
+                        : (rawName !== null ? String(rawName) : (keyText || name));
+                    const haystack = [id, type, name, text, keyText].join(' ');
+                    if (!matchesReminder(haystack)) continue;
+                    const rawSource = pick(['source', 'sourcePath', 'source_path', 'origin']);
+                    const source = (rawSource !== null && String(rawSource))
+                        ? String(rawSource) : (list.origin || 'message center');
+                    const rawProvenance = pick(['provenance']);
+                    const provenance = (rawProvenance !== null && String(rawProvenance))
+                        ? String(rawProvenance) : (list.provenance || 'message center');
+                    const dedupeKey = `${timestampMs === null ? '' : timestampMs}|${norm(type)}|${norm(name)}|${norm(text)}`;
+                    if (reminderSeen.indexOf(dedupeKey) !== -1) continue;
+                    const idKey = `${id}|${timestampMs === null ? '' : timestampMs}`;
+                    if (id !== '' && !/^filter-reminder-/.test(id) && reminderSeen.indexOf(idKey) !== -1) continue;
+                    reminderSeen.push(dedupeKey);
+                    if (id !== '' && !/^filter-reminder-/.test(id)) reminderSeen.push(idKey);
+                    reminders.push({
+                        id: id,
+                        type: type,
+                        name: name,
+                        text: text,
+                        timestampMs: timestampMs,
+                        timestampIso: timestampIso,
+                        source: source,
+                        provenance: provenance
+                    });
+                }
+            }
+            // Resolve the active range bounds the same way the rest of the file does.
+            rangeStartMs = null;
+            rangeEndMs = null;
+            try {
+                const active = plainObj(this.activeDateRange);
+                if (active) {
+                    if (typeof active.startMs === 'number' && isFinite(active.startMs)) {
+                        rangeStartMs = active.startMs;
+                    }
+                    if (typeof active.endMs === 'number' && isFinite(active.endMs)) {
+                        rangeEndMs = active.endMs;
+                    }
+                }
+            } catch (err) {
+                rangeStartMs = null;
+                rangeEndMs = null;
+            }
+            const rangeBounded = (rangeStartMs !== null || rangeEndMs !== null);
+            const sortReminders = (list) => list.sort((a, b) => {
+                const at = (a.timestampMs === null || a.timestampMs === undefined) ? -Infinity : a.timestampMs;
+                const bt = (b.timestampMs === null || b.timestampMs === undefined) ? -Infinity : b.timestampMs;
+                return bt - at;
+            });
+            undatedReminders = [];
+            outOfRangeReminders = [];
+            const inRangeDatedReminders = [];
+            for (const reminder of reminders) {
+                const isUndated = (reminder.timestampMs === null || reminder.timestampMs === undefined);
+                reminder.undated = isUndated;
+                if (isUndated) {
+                    reminder.inRange = null;
+                    reminder.timestampLabel = 'undated — date not recorded';
+                    undatedReminders.push(reminder);
+                    continue;
+                }
+                const inRange = (!rangeBounded) ? true
+                    : ((rangeStartMs === null || reminder.timestampMs >= rangeStartMs) &&
+                        (rangeEndMs === null || reminder.timestampMs <= rangeEndMs));
+                reminder.inRange = inRange;
+                if (inRange) inRangeDatedReminders.push(reminder);
+                else outOfRangeReminders.push(reminder);
+            }
+            sortReminders(inRangeDatedReminders);
+            sortReminders(outOfRangeReminders);
+            sortReminders(undatedReminders);
+            excludedReminderCount = outOfRangeReminders.length;
+            // When unbounded, undated reminders remain alongside dated ones;
+            // when bounded they stay only in undatedReminders so they are labeled.
+            const filteredReminders = rangeBounded
+                ? inRangeDatedReminders.slice()
+                : inRangeDatedReminders.concat(undatedReminders);
+            sortReminders(filteredReminders);
+            reminders.length = 0;
+            for (const reminder of filteredReminders) reminders.push(reminder);
+
+            // ---- Hardware rows reused from deviceHealthPanel ------------
+            let health = null;
+            if (plainObj(this.deviceHealthPanel)) {
+                health = this.deviceHealthPanel;
+            } else {
+                try {
+                    if (typeof this.renderDeviceHealthPanel === 'function') {
+                        health = this.renderDeviceHealthPanel();
+                    }
+                } catch (err) {
+                    health = null;
+                }
+            }
+            if (!plainObj(health)) health = {};
+            const healthRows = Array.isArray(health.rows) ? health.rows : [];
+            const findHealthRow = (names, keys) => {
+                for (const name of names) {
+                    const candidate = safeGet(health, name);
+                    if (plainObj(candidate)) return candidate;
+                }
+                for (const key of keys) {
+                    const wk = norm(key);
+                    for (const row of healthRows) {
+                        const r = plainObj(row);
+                        if (!r) continue;
+                        if (norm(safeGet(r, 'key')) === wk) return r;
+                    }
+                }
+                for (const key of keys) {
+                    const wk = norm(key);
+                    for (const row of healthRows) {
+                        const r = plainObj(row);
+                        if (!r) continue;
+                        const labelKey = norm(safeGet(r, 'label'));
+                        if (labelKey.indexOf(wk) !== -1 || wk.indexOf(labelKey) !== -1) return r;
+                    }
+                }
+                return null;
+            };
+            const copyHardwareRow = (source, key, label) => {
+                const row = makeHardwareRow(key, label);
+                const src = plainObj(source);
+                if (!src) return row;
+                for (const field of ['value', 'detail', 'source', 'provenance', 'available', 'stale',
+                    'timestampMs', 'timestampIso', 'traitKey', 'deviceName', 'entityResourceId', 'whereId']) {
+                    const v = safeGet(src, field);
+                    if (v !== undefined) row[field] = v;
+                }
+                if (typeof row.provenance !== 'string' || !row.provenance) {
+                    row.provenance = snapshotLabel;
+                }
+                return row;
+            };
+
+            const softwareSrc = findHealthRow(['softwareUpdate', 'software', 'softwareUpdateTime'],
+                ['softwareUpdate', 'softwareUpdateTime', 'software', 'firmware']);
+            const softwareRow = copyHardwareRow(softwareSrc, 'softwareUpdateTime', 'Software Update Time');
+            let updateText = '';
+            if (softwareSrc) {
+                const detail = str(safeGet(softwareSrc, 'detail'));
+                const m = /updated:\s*([^—]+)/i.exec(detail);
+                if (m && m[1]) updateText = m[1].trim();
+                const directUpdate = safeGet(softwareSrc, 'updateTime') || safeGet(softwareSrc, 'softwareUpdateTime');
+                if (!updateText && directUpdate !== undefined && directUpdate !== null && directUpdate !== '') {
+                    const ms = toMs(directUpdate);
+                    updateText = isoFromMs(ms) || String(directUpdate);
+                }
+            }
+            softwareRow.softwareVersion = softwareSrc ? softwareSrc.value : '—';
+            softwareRow.updateTime = updateText || null;
+            softwareRow.value = updateText || (softwareSrc && softwareSrc.available ? softwareSrc.value : '—');
+            if (!softwareSrc || !softwareSrc.available) softwareRow.available = false;
+
+            const deviceSrc = findHealthRow(['deviceInfo', 'deviceState', 'device'],
+                ['deviceInfo', 'deviceState', 'device', 'pairedDevice', 'configuredDevice']);
+            const pairedRow = copyHardwareRow(deviceSrc, 'pairedConfiguredState', 'Paired / Configured Device State');
+            const paired = deviceSrc ? (deviceSrc.available === true &&
+                !!(deviceSrc.deviceName || deviceSrc.entityResourceId || deviceSrc.whereId ||
+                    (deviceSrc.value && deviceSrc.value !== '—'))) : null;
+            pairedRow.paired = paired;
+            pairedRow.configured = deviceSrc ? deviceSrc.available === true : null;
+            pairedRow.deviceName = deviceSrc ? deviceSrc.deviceName : null;
+            pairedRow.entityResourceId = deviceSrc ? deviceSrc.entityResourceId : null;
+            pairedRow.whereId = deviceSrc ? deviceSrc.whereId : null;
+            if (deviceSrc) {
+                const bits = [];
+                if (deviceSrc.detail) bits.push(String(deviceSrc.detail));
+                bits.push(paired ? 'paired: yes' : 'paired: unknown');
+                bits.push(pairedRow.configured ? 'configured: yes' : 'configured: unknown');
+                pairedRow.detail = bits.filter(Boolean).join(' — ');
+            }
+
+            const batterySrc = findHealthRow(['battery', 'batteryVoltage'],
+                ['battery', 'batteryVoltage', 'batteryLevel']);
+            const batteryRow = copyHardwareRow(batterySrc, 'battery', 'Battery');
+            batteryRow.batteryVoltage = batterySrc ? batterySrc.value : '—';
+
+            const livenessSrc = findHealthRow(['liveness', 'online', 'livenessOnline'],
+                ['liveness', 'online', 'isOnline', 'connectivity']);
+            const livenessRow = copyHardwareRow(livenessSrc, 'liveness', 'Liveness / Online');
+            livenessRow.online = livenessSrc
+                ? (livenessSrc.value === 'online' ? true
+                    : (livenessSrc.value === 'offline' ? false : null))
+                : null;
+
+            rows = [softwareRow, pairedRow, batteryRow, livenessRow];
+
+            // Hardware row warnings only for rows that carry unavailable/stale data.
+            for (const row of rows) {
+                if (row.stale === true) {
+                    warnings.push({
+                        code: 'hardware_stale',
+                        message: `${row.label} data is stale in the latest snapshot and may be out of date.`,
+                        traitKey: row.traitKey || row.key
+                    });
+                } else if (row.available !== true) {
+                    warnings.push({
+                        code: 'hardware_unavailable',
+                        message: `${row.label} data is unavailable in the latest snapshot.`,
+                        traitKey: row.traitKey || row.key
+                    });
+                }
+            }
+        } catch (err) {
+            // Keep deterministic defaults on malformed context/helpers.
+        }
+
+        const panel = {
+            source: 'latest snapshot',
+            snapshotNotice: SNAPSHOT_NOTICE,
+            filter: filter,
+            filterChangedDate: filter.lastChangedDate,
+            filterChangedSetDate: filter.lastChangedSetDate,
+            filterRuntimeHours: filter.runtimeHours,
+            filterReplacementThresholdHours: filter.thresholdHours,
+            filterPercentUsed: filter.percentUsed,
+            filterReplacementNeeded: filter.replacementNeeded,
+            filterLevel: filter.level,
+            rangeStartMs: rangeStartMs,
+            rangeEndMs: rangeEndMs,
+            reminders: reminders,
+            undatedReminders: undatedReminders,
+            outOfRangeReminders: outOfRangeReminders,
+            excludedReminderCount: excludedReminderCount,
+            messageCenterLimitNote: MESSAGE_CENTER_LIMIT_NOTE,
+            rows: rows,
+            warnings: warnings
+        };
+        for (const row of rows) {
+            if (row && typeof row.key === 'string') panel[row.key] = row;
+        }
+        if (rows[0]) {
+            panel.softwareUpdate = rows[0];
+            panel.softwareUpdateTime = rows[0];
+        }
+        if (rows[1]) {
+            panel.pairedConfiguredState = rows[1];
+            panel.pairedDevice = rows[1];
+            panel.pairedDeviceState = rows[1];
+            panel.configuredDevice = rows[1];
+            panel.configuredDeviceState = rows[1];
+        }
+        if (rows[2]) {
+            panel.battery = rows[2];
+            panel.batteryVoltage = rows[2];
+        }
+        if (rows[3]) {
+            panel.liveness = rows[3];
+            panel.online = rows[3];
+            panel.livenessOnline = rows[3];
+        }
+        this.maintenancePanel = panel;
+
+        // Null-safe DOM writes: missing elements/documents are skipped.
+        const setText = (id, text) => {
+            try {
+                if (typeof document === 'undefined' || !document) return;
+                const el = document.getElementById(id);
+                if (el) el.textContent = text;
+            } catch (err) {
+                // Stub documents without these elements must not break rendering.
+            }
+        };
+        setText('maintenanceSnapshotNotice', SNAPSHOT_NOTICE);
+        setText('maintenanceFilterStatus',
+            `Filter runtime: ${filter.runtimeHours !== null ? filter.runtimeHours.toFixed(1) + 'h' : '—'}` +
+            ` / threshold: ${filter.thresholdHours !== null ? filter.thresholdHours + 'h' : '—'}` +
+            ` — used: ${filter.percentUsed !== null ? filter.percentUsed.toFixed(0) + '%' : '—'}` +
+            ` — replacement needed: ${filter.replacementNeeded === null ? 'unknown' : (filter.replacementNeeded ? 'yes' : 'no')}` +
+            ` — level: ${filter.level || 'unknown'}`);
+        setText('maintenanceFilterChanged',
+            `Filter changed: ${filter.lastChangedDate || '—'}` +
+            ` — filter changed set: ${filter.lastChangedSetDate || '—'}`);
+        setText('maintenanceMessageCenterNote', MESSAGE_CENTER_LIMIT_NOTE);
+        const reminderText = (r) => `${r.name}${r.timestampIso ? ' @ ' + r.timestampIso : ''}: ${r.text}`;
+        const reminderParts = [];
+        const datedReminders = reminders.filter((r) => !r || r.undated !== true);
+        if (datedReminders.length > 0) {
+            reminderParts.push(datedReminders.map(reminderText).join(' | '));
+        }
+        if (undatedReminders.length > 0) {
+            reminderParts.push('Undated reminders (undated — date not recorded): ' +
+                undatedReminders.map(reminderText).join(' | '));
+        }
+        if (excludedReminderCount > 0) {
+            reminderParts.push(`${excludedReminderCount} dated reminder${excludedReminderCount === 1 ? '' : 's'}` +
+                ` outside the selected range excluded.`);
+        }
+        setText('maintenanceReminders', reminderParts.length > 0
+            ? reminderParts.join(' | ')
+            : 'No filter/maintenance reminders found in the available message-center data.');
+        for (const row of rows) {
+            setText('maintenance' + row.key.charAt(0).toUpperCase() + row.key.slice(1),
+                row.detail ? `${row.value} — ${row.detail}` : row.value);
+        }
+
+        return this.maintenancePanel;
+    }
+
     // Compute the presence snapshot, expose it on this.presenceStats and
     // render it into the presence stats elements. Never throws.
     renderPresenceStats(dataToUse) {
@@ -3492,6 +9998,214 @@ class NestDataViewer {
         const presence = this.computePresenceStats(records);
         const lastChange = this.getLatestPresenceChange();
         const awaySetpoints = this.getAwaySetpointsForStats(records);
+
+        // Latest-snapshot Eco/availability context. Kept entirely separate
+        // from the selected-range history stats above: every value comes from
+        // the latest trait context entries (never recomputed from history).
+        const activeUnitSymbol = this.temperatureUnit === 'F' ? '°F' : '°C';
+        let traitContext = {};
+        let overlays = null;
+        const latestSnapshot = {
+            source: 'latest snapshot',
+            eco: {
+                state: null,
+                displayState: '',
+                label: '',
+                actor: null,
+                actorLabel: '',
+                reason: null,
+                reasonLabel: '',
+                timestampMs: null,
+                timestampIso: '',
+                available: false,
+                stale: false
+            },
+            ecoSettings: {
+                coolTemp: null,
+                heatTemp: null,
+                configuredCoolTemp: null,
+                configuredHeatTemp: null,
+                unit: activeUnitSymbol,
+                followStructureMode: null
+            },
+            availability: {
+                label: 'unavailable (latest snapshot)',
+                detail: 'Latest snapshot: no Eco or presence snapshot is available.'
+            }
+        };
+
+        try {
+            let extras = null;
+            try {
+                extras = (typeof this.getFilteredChartExtras === 'function')
+                    ? this.getFilteredChartExtras() : null;
+            } catch (err) {
+                extras = null;
+            }
+            const extrasContext = (extras && extras.traitContext &&
+                typeof extras.traitContext === 'object' && !Array.isArray(extras.traitContext))
+                ? extras.traitContext : null;
+            if (extrasContext) {
+                traitContext = extrasContext;
+            } else {
+                try {
+                    const current = (typeof this.getCurrentTraitContext === 'function')
+                        ? this.getCurrentTraitContext() : null;
+                    if (current && typeof current === 'object' && !Array.isArray(current)) {
+                        traitContext = current;
+                    }
+                } catch (err) {
+                    traitContext = {};
+                }
+            }
+
+            let utils = null;
+            try {
+                utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            } catch (err) {
+                utils = null;
+            }
+
+            let rangeStart;
+            let rangeEnd;
+            try {
+                const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                    ? this.activeDateRange : null;
+                rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                    ? activeRange.startMs : undefined;
+                rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                    ? activeRange.endMs : undefined;
+            } catch (err) {
+                rangeStart = undefined;
+                rangeEnd = undefined;
+            }
+
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                try {
+                    overlays = utils.buildTraitChartOverlays(traitContext, {
+                        chart: 'presence',
+                        rangeStart,
+                        rangeEnd
+                    });
+                } catch (err) {
+                    overlays = null;
+                }
+            }
+
+            const fallbackLabels = {
+                exact_structuremode: 'exact structuremode',
+                runtime_inferred: 'runtime inferred',
+                trait_snapshot_latest: 'trait snapshot (latest)'
+            };
+            const labels = Object.assign({}, fallbackLabels,
+                (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+                    ? utils.PROVENANCE_LABELS : {});
+            if (overlays && overlays.labels && typeof overlays.labels === 'object') {
+                if (typeof overlays.labels.exact === 'string' && overlays.labels.exact) {
+                    labels.exact_structuremode = overlays.labels.exact;
+                }
+                if (typeof overlays.labels.inferred === 'string' && overlays.labels.inferred) {
+                    labels.runtime_inferred = overlays.labels.inferred;
+                }
+            }
+            const exactLabel = (typeof labels.exact_structuremode === 'string' && labels.exact_structuremode)
+                ? labels.exact_structuremode : 'exact structuremode';
+            const inferredLabel = (typeof labels.runtime_inferred === 'string' && labels.runtime_inferred)
+                ? labels.runtime_inferred : 'runtime inferred';
+
+            const entryObj = (value) => (value && typeof value === 'object' && !Array.isArray(value))
+                ? value : null;
+            const isUsable = (entry) => !!entry && entry.available === true && entry.stale !== true;
+            const str = (value) => (typeof value === 'string') ? value : '';
+            const finiteNum = (value) => (typeof value === 'number' && isFinite(value)) ? value : null;
+            const hasStructureModeValue = (entry) => {
+                if (!entry) return false;
+                for (const key of ['structureMode', 'structure_mode', 'mode']) {
+                    const v = entry[key];
+                    if (typeof v === 'string' && v.trim()) return true;
+                    if (typeof v === 'number' && isFinite(v)) return true;
+                    if (typeof v === 'boolean') return true;
+                }
+                return false;
+            };
+
+            const ecoEntry = entryObj(traitContext.eco);
+            const settingsEntry = entryObj(traitContext.ecoSettings);
+            const presenceEntry = entryObj(traitContext.presenceStatus);
+            const ecoUsable = isUsable(ecoEntry);
+            const settingsUsable = isUsable(settingsEntry);
+            const presenceUsable = isUsable(presenceEntry);
+
+            // Eco state/actor/reason/timestamp copied verbatim from the
+            // context entry when usable; deterministic null/'' defaults and
+            // availability flags otherwise.
+            if (ecoEntry) {
+                latestSnapshot.eco.available = ecoEntry.available === true;
+                latestSnapshot.eco.stale = ecoEntry.stale === true;
+                if (ecoUsable) {
+                    const stateVal = (ecoEntry.state !== undefined && ecoEntry.state !== null)
+                        ? ecoEntry.state : null;
+                    const displayStateVal = str(ecoEntry.displayState) ||
+                        (stateVal !== null ? String(stateVal) : '');
+                    latestSnapshot.eco.state = stateVal;
+                    latestSnapshot.eco.displayState = displayStateVal;
+                    latestSnapshot.eco.label = displayStateVal;
+                    latestSnapshot.eco.actor = (typeof ecoEntry.actor === 'string' && ecoEntry.actor)
+                        ? ecoEntry.actor : null;
+                    latestSnapshot.eco.actorLabel = str(ecoEntry.actorLabel);
+                    latestSnapshot.eco.reason = (ecoEntry.reason !== undefined && ecoEntry.reason !== null)
+                        ? ecoEntry.reason : null;
+                    latestSnapshot.eco.reasonLabel = str(ecoEntry.reasonLabel);
+                    latestSnapshot.eco.timestampMs = finiteNum(ecoEntry.timestampMs);
+                    latestSnapshot.eco.timestampIso = str(ecoEntry.timestampIso);
+                }
+            }
+
+            // Eco settings: current/configured targets already unit-converted
+            // by the context provider, reported in the active display unit.
+            latestSnapshot.ecoSettings.unit = activeUnitSymbol;
+            if (settingsUsable) {
+                latestSnapshot.ecoSettings.coolTemp = finiteNum(settingsEntry.coolTemp);
+                latestSnapshot.ecoSettings.heatTemp = finiteNum(settingsEntry.heatTemp);
+                latestSnapshot.ecoSettings.configuredCoolTemp = finiteNum(settingsEntry.configuredCoolTemp);
+                latestSnapshot.ecoSettings.configuredHeatTemp = finiteNum(settingsEntry.configuredHeatTemp);
+                latestSnapshot.ecoSettings.followStructureMode =
+                    (typeof settingsEntry.followStructureMode === 'boolean')
+                        ? settingsEntry.followStructureMode : null;
+            }
+
+            // Availability label: explicit provenance (exact structuremode vs
+            // derived runtime inferred) plus stale/unavailable surfacing.
+            const ecoHasState = !!(ecoEntry && ecoEntry.state !== undefined &&
+                ecoEntry.state !== null && ecoEntry.state !== '');
+            const exactSource = (presenceUsable && hasStructureModeValue(presenceEntry)) ||
+                (ecoUsable && (hasStructureModeValue(ecoEntry) || ecoHasState));
+            const relationEntry = ecoEntry || settingsEntry || presenceEntry;
+            const relationStale = !!(relationEntry && relationEntry.stale === true);
+            const relationAvailable = isUsable(relationEntry);
+            const anyUsable = ecoUsable || settingsUsable || presenceUsable;
+            let availabilityLabel;
+            if (relationStale || (!relationAvailable && !anyUsable)) {
+                availabilityLabel = relationStale
+                    ? 'unavailable (stale snapshot)'
+                    : 'unavailable (latest snapshot)';
+            } else if (!anyUsable) {
+                availabilityLabel = 'unavailable (latest snapshot)';
+            } else {
+                availabilityLabel = `${exactSource ? exactLabel : inferredLabel} (latest snapshot)`;
+            }
+            const availabilityDetail = relationStale
+                ? 'Latest snapshot: marked stale; no snapshot value is shown and nothing is inferred from selected-range history.'
+                : (!anyUsable
+                    ? 'Latest snapshot: no usable snapshot is available; nothing is inferred from selected-range history.'
+                    : `Latest snapshot: ${exactSource ? exactLabel : inferredLabel} source (not selected-range history).`);
+            latestSnapshot.availability = {
+                label: availabilityLabel,
+                detail: availabilityDetail
+            };
+        } catch (err) {
+            // Keep deterministic defaults on malformed context/helpers.
+        }
 
         // Plain-object snapshot for tests (no DOM required).
         this.presenceStats = {
@@ -3503,7 +10217,8 @@ class NestDataViewer {
             longestAwayDurationMs: presence.longestAwayDurationMs,
             lastChange: lastChange,
             awayHeatingTemp: awaySetpoints.heatingTemp,
-            awayCoolingTemp: awaySetpoints.coolingTemp
+            awayCoolingTemp: awaySetpoints.coolingTemp,
+            latestSnapshot: latestSnapshot
         };
 
         const formatDuration = (ms) => {
@@ -3570,6 +10285,86 @@ class NestDataViewer {
         } catch (err) {
             // Row missing in stub documents: nothing to hide, no error.
         }
+
+        // Latest-snapshot group: explicitly prefixed and textually separate
+        // from the selected-range history rows above.
+        try {
+            const snap = this.presenceStats && this.presenceStats.latestSnapshot;
+            const eco = snap ? snap.eco : null;
+            const settings = snap ? snap.ecoSettings : null;
+            const avail = snap ? snap.availability : null;
+            const displayUnit = (settings && settings.unit) ? settings.unit :
+                (this.temperatureUnit === 'F' ? '°F' : '°C');
+            const availabilityLabel = (avail && avail.label) ? avail.label : 'unavailable (latest snapshot)';
+
+            // (a) Eco state with reason, actor and timestamp.
+            const ecoUsable = !!(eco && eco.available === true && eco.stale !== true &&
+                (eco.state !== null || eco.displayState));
+            let ecoStateText;
+            if (ecoUsable) {
+                const stateText = eco.displayState || String(eco.state);
+                const parts = [`Latest snapshot: Eco ${stateText}`];
+                const reasonText = eco.reasonLabel ||
+                    ((eco.reason !== null && eco.reason !== '') ? String(eco.reason) : '');
+                if (reasonText) parts.push(`reason: ${reasonText}`);
+                const actorText = eco.actorLabel || eco.actor || '';
+                if (actorText) parts.push(`actor: ${actorText}`);
+                let timeText = eco.timestampIso || '';
+                if (!timeText && typeof eco.timestampMs === 'number' && isFinite(eco.timestampMs)) {
+                    try {
+                        timeText = new Date(eco.timestampMs).toISOString();
+                    } catch (err) {
+                        timeText = '';
+                    }
+                }
+                if (timeText) parts.push(`at ${timeText}`);
+                ecoStateText = parts.join(' — ');
+            } else {
+                ecoStateText = `Latest snapshot: Eco ${availabilityLabel}`;
+            }
+            this.setPresenceStatText('presenceEcoState', ecoStateText);
+
+            // (b) Eco cool/heat targets in the active display unit.
+            const fmtTarget = (value) => (typeof value === 'number' && isFinite(value))
+                ? `${value.toFixed(1)}${displayUnit}` : null;
+            const targetParts = [];
+            if (settings) {
+                const cool = fmtTarget(settings.coolTemp);
+                const cfgCool = fmtTarget(settings.configuredCoolTemp);
+                if (cool !== null || cfgCool !== null) {
+                    targetParts.push(`Eco cool ${cool !== null ? cool : '—'}` +
+                        (cfgCool !== null ? ` (configured ${cfgCool})` : ''));
+                }
+                const heat = fmtTarget(settings.heatTemp);
+                const cfgHeat = fmtTarget(settings.configuredHeatTemp);
+                if (heat !== null || cfgHeat !== null) {
+                    targetParts.push(`Eco heat ${heat !== null ? heat : '—'}` +
+                        (cfgHeat !== null ? ` (configured ${cfgHeat})` : ''));
+                }
+            }
+            let ecoTargetsText;
+            if (targetParts.length > 0) {
+                ecoTargetsText = `Latest snapshot: ${targetParts.join(' / ')}`;
+            } else {
+                ecoTargetsText = `Latest snapshot: Eco targets ${availabilityLabel}`;
+            }
+            this.setPresenceStatText('presenceEcoTargets', ecoTargetsText);
+
+            // (c) Explicit-vs-derived availability label.
+            this.setPresenceStatText('presenceAvailabilityLabel', availabilityLabel);
+
+            // (d) Separate latest-snapshot group note.
+            this.setPresenceStatText('presenceLatestSnapshotNote',
+                'Latest snapshot — not selected-range history');
+        } catch (err) {
+            // Stub documents without these elements must not break stats.
+        }
+
+        // Refresh the trait status panels alongside the presence stats so
+        // every range change and data load keeps the latest snapshot view
+        // current. renderTraitStatusPanels() never throws.
+        this.renderTraitStatusPanels();
+        this.refreshInformationalPanels();
     }
 
     createCharts() {
@@ -3584,7 +10379,12 @@ class NestDataViewer {
         this.createHumidityChart(dataToUse);
         this.createRuntimeChart(dataToUse);
         this['createPresenceChart'](dataToUse);
+        this.createAutomationTimelineChart(dataToUse);
+        this.createComfortEcoChart(dataToUse);
+        this.createEquipmentStageChart(dataToUse);
         this.createCorrelationChart(dataToUse);
+        this.createRcsChart(dataToUse);
+        this.createUtilityProgramChart(dataToUse);
 
         // Deliver the derived extras bundle to shading/markers/table.
         this.deliverDerivedExtrasToConsumers();
@@ -3592,6 +10392,7 @@ class NestDataViewer {
 
     createChartsProgressively() {
         this.destroyExistingCharts();
+        const buildToken = this._chartBuildToken;
         const dataToUse = this.getFilteredTimeSeriesData();
 
         // Synchronous first delivery so consumers have a bundle immediately.
@@ -3603,18 +10404,25 @@ class NestDataViewer {
             { name: 'Humidity Chart', method: () => this.createHumidityChart(dataToUse) },
             { name: 'Runtime Chart', method: () => this.createRuntimeChart(dataToUse) },
             { name: 'Presence Chart', method: () => this['createPresenceChart'](dataToUse) },
-            { name: 'Correlation Chart', method: () => this.createCorrelationChart(dataToUse) }
+            { name: 'Automation Timeline Chart', method: () => this.createAutomationTimelineChart(dataToUse) },
+            { name: 'Comfort & Eco Chart', method: () => this.createComfortEcoChart(dataToUse) },
+            { name: 'Equipment Stage Chart', method: () => this.createEquipmentStageChart(dataToUse) },
+            { name: 'Correlation Chart', method: () => this.createCorrelationChart(dataToUse) },
+            { name: 'Remote Comfort Sensing Chart', method: () => this.createRcsChart(dataToUse) },
+            { name: 'Utility Program Chart', method: () => this.createUtilityProgramChart(dataToUse) }
         ];
         
         let currentChart = 0;
         
         const createNextChart = () => {
+            if (buildToken !== this._chartBuildToken) return;
             if (currentChart < charts.length) {
                 const chart = charts[currentChart];
                 this.updateProgressStep('charts', `Creating ${chart.name}... (${currentChart + 1}/${charts.length})`);
                 
                 // Use setTimeout to allow UI to update
                 setTimeout(() => {
+                    if (buildToken !== this._chartBuildToken) return;
                     chart.method();
                     currentChart++;
                     createNextChart();
@@ -3624,6 +10432,7 @@ class NestDataViewer {
                 this.deliverDerivedExtrasToConsumers();
                 this.updateProgressStep('complete');
                 setTimeout(() => {
+                    if (buildToken !== this._chartBuildToken) return;
                     this.showLoading(false);
                     this.isProcessing = false;
                 }, 500);
@@ -3682,6 +10491,767 @@ class NestDataViewer {
         return this.activeChartExtras;
     }
 
+    // ------------------------------------------------------------------
+    // Trait-driven UI context (single null-safe provider)
+    // ------------------------------------------------------------------
+
+    // Provenance marker shared by every populated context entry.
+    static TRAIT_CONTEXT_SOURCE = 'latest snapshot';
+
+    // Default timestamp-match tolerance (ms) for
+    // matchTraitActorForTimestamp; callers may override per call.
+    static TRAIT_CONTEXT_MATCH_TOLERANCE_MS = 60000;
+
+    // One empty-but-well-formed context entry. Every entry in the context
+    // object is built from this shape so consumers can rely on the keys even
+    // when no snapshot exists.
+    _emptyTraitContextEntry() {
+        return {
+            source: NestDataViewer.TRAIT_CONTEXT_SOURCE,
+            available: false,
+            stale: true,
+            timestampMs: null,
+            timestampIso: null,
+            actor: null,
+            actorLabel: 'Unknown'
+        };
+    }
+
+    // Resolve the latest-snapshot descriptor list for this viewer via
+    // PresenceUtils.collectTraitEventSnapshots. Trait payload parsing is
+    // NEVER duplicated here: the raw trait snapshot map (this.traitSnapshots,
+    // with bucket.latest entries flattened into collectable candidates) is
+    // handed to the shared authority, which selects the latest entry per
+    // relevant trait group. Returns [] when utils or the snapshot map is
+    // missing/malformed; never throws.
+    collectTraitContextDescriptors() {
+        const utils = this.getPresenceUtils();
+        if (!utils || typeof utils.collectTraitEventSnapshots !== 'function') {
+            return [];
+        }
+
+        // Flatten bucket maps into collectable candidates: each bucket's
+        // latest entry (already selected by the bucket authority) becomes a
+        // { traitKey, sourcePath, payload, logTime, available, stale,
+        // entityResourceId } candidate. Buckets without a usable latest are
+        // skipped entirely (no descriptor is emitted for them).
+        const candidates = [];
+        const snapshotMap = (this.traitSnapshots && typeof this.traitSnapshots === 'object'
+            && !Array.isArray(this.traitSnapshots)) ? this.traitSnapshots : {};
+        const keys = Object.keys(snapshotMap);
+        for (const key of keys) {
+            const bucket = snapshotMap[key];
+            if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+            const latest = bucket.latest;
+            if (!latest || typeof latest !== 'object' || Array.isArray(latest)) continue;
+            const traitKey = (typeof bucket.traitKey === 'string' && bucket.traitKey)
+                ? bucket.traitKey
+                : ((typeof latest.traitKey === 'string' && latest.traitKey)
+                    ? latest.traitKey : key);
+            candidates.push({
+                traitKey: traitKey,
+                sourcePath: (typeof latest.sourcePath === 'string')
+                    ? latest.sourcePath
+                    : ((Array.isArray(bucket.sourcePaths) && bucket.sourcePaths.length > 0)
+                        ? bucket.sourcePaths[0] : key),
+                payload: latest.payload,
+                logTime: (latest.logTime !== undefined && latest.logTime !== null)
+                    ? latest.logTime : bucket.logTime,
+                available: (latest.available === true) && (latest.stale !== true),
+                stale: latest.stale === true,
+                entityResourceId: (latest.entityResourceId !== undefined && latest.entityResourceId !== null)
+                    ? latest.entityResourceId
+                    : ((Array.isArray(bucket.entityResourceIds) && bucket.entityResourceIds.length > 0)
+                        ? bucket.entityResourceIds[0] : null)
+            });
+        }
+
+        try {
+            const descriptors = utils.collectTraitEventSnapshots(candidates);
+            return Array.isArray(descriptors) ? descriptors : [];
+        } catch (err) {
+            return [];
+        }
+    }
+
+    // Build a context entry from the first available bucket among the
+    // supplied trait keys. Reads scalar state/status fields straight from the
+    // bucket's latest payload (falling back to bucket.payload) without
+    // mutating the source; metadata fields already derived from the bucket
+    // stay authoritative. Returns the empty-but-well-formed entry when no
+    // bucket qualifies.
+    _traitContextEntryFromBucketKeys(traitKeys) {
+        const snapshotMap = (this.traitSnapshots && typeof this.traitSnapshots === 'object'
+            && !Array.isArray(this.traitSnapshots)) ? this.traitSnapshots : null;
+        if (!snapshotMap) return this._emptyTraitContextEntry();
+        for (const key of traitKeys) {
+            const bucket = snapshotMap[key];
+            if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+            if (bucket.available !== true || bucket.stale === true) continue;
+            const latest = bucket.latest;
+            const entry = this._emptyTraitContextEntry();
+            entry.available = true;
+            entry.stale = false;
+            const logTime = (latest && latest.logTime !== undefined && latest.logTime !== null)
+                ? latest.logTime : bucket.logTime;
+            if (typeof logTime === 'number' && isFinite(logTime)) {
+                entry.timestampMs = logTime;
+                try {
+                    entry.timestampIso = new Date(logTime).toISOString();
+                } catch (err) {
+                    entry.timestampIso = null;
+                }
+            } else if (typeof logTime === 'string' && logTime) {
+                const parsed = Date.parse(logTime);
+                if (!isNaN(parsed)) {
+                    entry.timestampMs = parsed;
+                    entry.timestampIso = new Date(parsed).toISOString();
+                }
+            }
+            const actorRaw = (typeof bucket.actorRawMethod === 'string' && bucket.actorRawMethod)
+                ? bucket.actorRawMethod : null;
+            if (actorRaw) {
+                entry.actor = actorRaw;
+                entry.actorLabel = (typeof bucket.actorMethodLabel === 'string' && bucket.actorMethodLabel)
+                    ? bucket.actorMethodLabel : 'Unknown';
+            }
+            entry.traitKey = (typeof bucket.traitKey === 'string' && bucket.traitKey)
+                ? bucket.traitKey : key;
+
+            // Resolve the payload from latest.payload when it is a plain
+            // object, else bucket.payload. Shallow-copy scalar fields only so
+            // downstream renderers can read the real status text.
+            const latestPayload = (latest && latest.payload && typeof latest.payload === 'object'
+                && !Array.isArray(latest.payload)) ? latest.payload : null;
+            const bucketPayload = (bucket.payload && typeof bucket.payload === 'object'
+                && !Array.isArray(bucket.payload)) ? bucket.payload : null;
+            const payload = latestPayload || bucketPayload;
+            if (payload) {
+                const isScalar = (v) => v === null
+                    || typeof v === 'string'
+                    || typeof v === 'boolean'
+                    || (typeof v === 'number' && isFinite(v));
+                const reserved = {
+                    source: true, available: true, stale: true,
+                    timestampMs: true, timestampIso: true,
+                    actor: true, actorLabel: true, traitKey: true, statusLabel: true
+                };
+                for (const pk of Object.keys(payload)) {
+                    if (reserved[pk]) continue;
+                    const pv = payload[pk];
+                    if (isScalar(pv)) entry[pk] = pv;
+                }
+                // Normalized generic status from the known state/status keys.
+                const statusKeys = ['status', 'state', 'statusText', 'status_text',
+                    'stateText', 'sensingStatus', 'sensing_status',
+                    'reminderStatus', 'reminder_status',
+                    'geofencingState', 'geofencing_state'];
+                for (const sk of statusKeys) {
+                    const sv = payload[sk];
+                    if (sv === undefined || sv === null || sv === '') continue;
+                    entry.status = sv;
+                    if (typeof sv === 'string' && sv.trim() !== '') {
+                        entry.statusLabel = sv;
+                    }
+                    break;
+                }
+            }
+            return entry;
+        }
+        return this._emptyTraitContextEntry();
+    }
+
+    // Find the descriptor whose traitKey matches (case-insensitive, with
+    // _/- separators removed) any of the supplied keys; null when none.
+    _findTraitContextDescriptor(descriptors, traitKeys) {
+        if (!Array.isArray(descriptors)) return null;
+        const wanted = new Set(traitKeys.map(k => String(k).toLowerCase().replace(/[_-]/g, '')));
+        for (const d of descriptors) {
+            if (!d || typeof d !== 'object') continue;
+            const key = String(d.traitKey || '').toLowerCase().replace(/[_-]/g, '');
+            if (wanted.has(key)) return d;
+        }
+        return null;
+    }
+
+    // Annotate a descriptor-derived entry with the shared provenance marker
+    // plus timestamp/actor fields. Missing descriptor fields degrade to the
+    // empty-entry defaults; never throws.
+    _traitContextEntryFromDescriptor(descriptor, extra) {
+        const base = this._emptyTraitContextEntry();
+        if (!descriptor || typeof descriptor !== 'object') return base;
+        const entry = Object.assign(base, {
+            available: descriptor.available === true,
+            stale: descriptor.stale === true,
+            timestampMs: (typeof descriptor.timestampMs === 'number' && isFinite(descriptor.timestampMs))
+                ? descriptor.timestampMs : null,
+            timestampIso: (typeof descriptor.timestampIso === 'string' && descriptor.timestampIso)
+                ? descriptor.timestampIso : null,
+            actor: (typeof descriptor.actor === 'string' && descriptor.actor)
+                ? descriptor.actor : null,
+            actorLabel: (typeof descriptor.actorLabel === 'string' && descriptor.actorLabel)
+                ? descriptor.actorLabel : 'Unknown'
+        });
+        if (extra && typeof extra === 'object') {
+            Object.assign(entry, extra);
+        }
+        return entry;
+    }
+
+    // Convert a single trait temperature value through the active display
+    // unit. Returns the raw value when conversion is unavailable or throws.
+    _convertTraitTemperatureValue(value) {
+        try {
+            if (typeof this.getTemperatureForDisplay !== 'function') return value;
+            let numeric;
+            if (typeof value === 'number') numeric = value;
+            else if (typeof value === 'string' && value.trim() !== '') numeric = Number(value);
+            else return value;
+            if (!Number.isFinite(numeric)) return value;
+            const converted = this.getTemperatureForDisplay(value);
+            return (typeof converted === 'number' && Number.isFinite(converted)) ? converted : value;
+        } catch (err) {
+            return value;
+        }
+    }
+
+    // Hold targets are single numeric temperatures; non-numeric/missing values
+    // degrade to null (unlike schedule/target containers which are cloned).
+    _convertTraitHoldTarget(value) {
+        if (value === null || value === undefined) return null;
+        try {
+            let numeric;
+            if (typeof value === 'number') numeric = value;
+            else if (typeof value === 'string' && value.trim() !== '') numeric = Number(value);
+            else return null;
+            if (!Number.isFinite(numeric)) return null;
+            if (typeof this.getTemperatureForDisplay !== 'function') return numeric;
+            const converted = this.getTemperatureForDisplay(value);
+            return (typeof converted === 'number' && Number.isFinite(converted)) ? converted : numeric;
+        } catch (err) {
+            return value;
+        }
+    }
+
+    // Recursively clone a trait payload and convert values whose keys look
+    // like temperature fields (cool/heat/target/temp/setpoint, plus 'value'
+    // nested under such a key). Timestamp/metadata keys and all non-numeric
+    // values (ids, enums, booleans, timestamps) are left untouched. Never
+    // mutates the source object.
+    _convertTraitTemperaturesForDisplay(value, keyHint) {
+        if (value === null || value === undefined) return value;
+        const tempKeyPattern = /(cool|heat|target|temp|temperature|setpoint)/i;
+        const timeKeyPattern = /(time|timestamp|start|end|date|duration|Ms$|_ms$)/i;
+        if (Array.isArray(value)) {
+            return value.map((item) => this._convertTraitTemperaturesForDisplay(item, keyHint));
+        }
+        if (typeof value !== 'object') {
+            if (typeof keyHint === 'string' && tempKeyPattern.test(keyHint)
+                && !timeKeyPattern.test(keyHint)) {
+                return this._convertTraitTemperatureValue(value);
+            }
+            return value;
+        }
+        if (value instanceof Date) return new Date(value.getTime());
+        const parentIsTemp = (typeof keyHint === 'string' && tempKeyPattern.test(keyHint)
+            && !timeKeyPattern.test(keyHint));
+        const out = {};
+        Object.keys(value).forEach((key) => {
+            const child = value[key];
+            if (timeKeyPattern.test(key)) {
+                out[key] = this._convertTraitTemperaturesForDisplay(child, null);
+                return;
+            }
+            if (key === 'value' && parentIsTemp) {
+                out[key] = this._convertTraitTemperaturesForDisplay(child, keyHint);
+                return;
+            }
+            out[key] = this._convertTraitTemperaturesForDisplay(child, key);
+        });
+        return out;
+    }
+
+    // Single null-safe provider of the trait-driven UI context. Built on top
+    // of PresenceUtils.collectTraitEventSnapshots (no trait payload parsing
+    // is duplicated here): every populated entry is annotated with
+    // source 'latest snapshot' and carries its timestamp/actor where the
+    // underlying snapshot provides one. Returns a well-formed object with
+    // eco, ecoSettings, targetTemperature, weeklySchedule, hold,
+    // preconditioning, comfortBand, remoteSensor, presenceStatus, equipment,
+    // emergencyHeat, powerManagement and utilitySavings keys even under a stub document, missing utils or malformed extras — in
+    // those cases every entry degrades to its empty-but-well-formed shape.
+    // Never throws.
+    getCurrentTraitContext() {
+        const context = {
+            source: NestDataViewer.TRAIT_CONTEXT_SOURCE,
+            eco: this._emptyTraitContextEntry(),
+            ecoSettings: this._emptyTraitContextEntry(),
+            targetTemperature: this._emptyTraitContextEntry(),
+            weeklySchedule: this._emptyTraitContextEntry(),
+            hold: this._emptyTraitContextEntry(),
+            preconditioning: this._emptyTraitContextEntry(),
+            comfortBand: this._emptyTraitContextEntry(),
+            remoteSensor: this._emptyTraitContextEntry(),
+            presenceStatus: this._emptyTraitContextEntry(),
+            equipment: this._emptyTraitContextEntry(),
+            equipmentSettings: this._emptyTraitContextEntry(),
+            emergencyHeat: this._emptyTraitContextEntry(),
+            emergencyHeatSettings: this._emptyTraitContextEntry(),
+            powerManagement: this._emptyTraitContextEntry(),
+            powerManagementSettings: this._emptyTraitContextEntry(),
+            utilitySavings: this._emptyTraitContextEntry(),
+            seasonalSavings: this._emptyTraitContextEntry()
+        };
+
+        let descriptors = [];
+        try {
+            descriptors = this.collectTraitContextDescriptors();
+        } catch (err) {
+            descriptors = [];
+        }
+
+        const utils = this.getPresenceUtils();
+        const normalizeEcoSnapshot = (utils && typeof utils.normalizeEcoSnapshot === 'function')
+            ? utils.normalizeEcoSnapshot : null;
+        const normalizeEcoSettings = (utils && typeof utils.normalizeEcoSettings === 'function')
+            ? utils.normalizeEcoSettings : null;
+
+        // Shared snapshot-entry builder for the auxiliary equipment /
+        // emergency-heat / power-management / utility-savings context.
+        // Prefers the latest-snapshot descriptor table (the same plumbing as
+        // every other entry) and falls back to the bucket map for traits that
+        // sit outside collectTraitEventSnapshots' relevant-key set. Raw
+        // payload fields are preserved under entry.payload; absent traits
+        // degrade to the unavailable default entry (never fabricated).
+        const asPlainPayload = (value) => (value && typeof value === 'object'
+            && !Array.isArray(value)) ? value : {};
+        const pickPayloadField = (payload, keys) => {
+            for (const k of keys) {
+                if (payload[k] !== undefined && payload[k] !== null) return payload[k];
+            }
+            return null;
+        };
+        const payloadTimestampMs = (payload) => {
+            const raw = pickPayloadField(payload, ['timestampMs', 'timestamp_ms', 'timestamp',
+                'timeOfAction', 'time_of_action', 'eventTimestamp', 'event_timestamp',
+                'lastUpdateTime', 'last_update_time', 'logTime', 'log_time', 'time']);
+            if (raw === null) return null;
+            if (typeof raw === 'number' && isFinite(raw)) return raw;
+            if (typeof raw === 'string' && raw) {
+                const parsed = Date.parse(raw);
+                if (!isNaN(parsed)) return parsed;
+            }
+            return null;
+        };
+        const findBucketPayload = (keys, preferredKey) => {
+            const snapshotMap = (this.traitSnapshots && typeof this.traitSnapshots === 'object'
+                && !Array.isArray(this.traitSnapshots)) ? this.traitSnapshots : null;
+            if (!snapshotMap) return {};
+            const normalized = (v) => String(v || '').toLowerCase().replace(/[_-]/g, '');
+            const wanted = new Set(keys.map(normalized));
+            if (preferredKey) wanted.add(normalized(preferredKey));
+            for (const mapKey of Object.keys(snapshotMap)) {
+                const bucket = snapshotMap[mapKey];
+                if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+                const bucketKey = normalized((typeof bucket.traitKey === 'string' && bucket.traitKey)
+                    ? bucket.traitKey : mapKey);
+                if (!wanted.has(bucketKey)) continue;
+                if (bucket.available !== true || bucket.stale === true) continue;
+                const latest = bucket.latest;
+                const latestPayload = (latest && latest.payload && typeof latest.payload === 'object'
+                    && !Array.isArray(latest.payload)) ? latest.payload : null;
+                if (latestPayload) return latestPayload;
+                const bucketPayload = (bucket.payload && typeof bucket.payload === 'object'
+                    && !Array.isArray(bucket.payload)) ? bucket.payload : null;
+                if (bucketPayload) return bucketPayload;
+            }
+            return {};
+        };
+        const buildAuxSnapshotEntry = (keys, extract, options) => {
+            const opts = options || {};
+            const descriptor = this._findTraitContextDescriptor(descriptors, keys);
+            if (descriptor) {
+                const payload = asPlainPayload(descriptor.payload);
+                const extra = Object.assign({ payload: payload },
+                    typeof extract === 'function' ? extract(payload, descriptor) : {});
+                const entry = this._traitContextEntryFromDescriptor(descriptor, extra);
+                if (opts.deriveTimestamp && (entry.timestampMs === null || entry.timestampMs === undefined)) {
+                    const derivedMs = payloadTimestampMs(payload);
+                    if (derivedMs !== null) {
+                        entry.timestampMs = derivedMs;
+                        try {
+                            entry.timestampIso = new Date(derivedMs).toISOString();
+                        } catch (err) {
+                            entry.timestampIso = null;
+                        }
+                    }
+                }
+                return entry;
+            }
+            const bucketEntry = this._traitContextEntryFromBucketKeys(keys);
+            if (!bucketEntry.available) return this._emptyTraitContextEntry();
+            const payload = findBucketPayload(keys, bucketEntry.traitKey);
+            Object.assign(bucketEntry, { payload: payload },
+                typeof extract === 'function' ? extract(payload, bucketEntry) : {});
+            if (opts.deriveTimestamp && (bucketEntry.timestampMs === null || bucketEntry.timestampMs === undefined)) {
+                const derivedMs = payloadTimestampMs(payload);
+                if (derivedMs !== null) {
+                    bucketEntry.timestampMs = derivedMs;
+                    try {
+                        bucketEntry.timestampIso = new Date(derivedMs).toISOString();
+                    } catch (err) {
+                        bucketEntry.timestampIso = null;
+                    }
+                }
+            }
+            return bucketEntry;
+        };
+
+        // --- eco: ecoModeState snapshot -------------------------------
+        const ecoDescriptor = this._findTraitContextDescriptor(descriptors, ['ecoModeState']);
+        if (ecoDescriptor) {
+            let ecoFields = {};
+            if (normalizeEcoSnapshot) {
+                try {
+                    const normalized = normalizeEcoSnapshot(ecoDescriptor.payload !== undefined
+                        ? { payload: ecoDescriptor.payload, available: ecoDescriptor.available, stale: ecoDescriptor.stale, logTime: ecoDescriptor.timestampIso }
+                        : ecoDescriptor);
+                    if (normalized && typeof normalized === 'object') {
+                        ecoFields = {
+                            state: (normalized.rawMode !== undefined && normalized.rawMode !== null)
+                                ? normalized.rawMode : null,
+                            displayState: (typeof normalized.displayState === 'string' && normalized.displayState)
+                                ? normalized.displayState : 'Unknown',
+                            reason: (normalized.changeReason !== undefined && normalized.changeReason !== null)
+                                ? normalized.changeReason : null,
+                            reasonLabel: (typeof normalized.changeReasonLabel === 'string' && normalized.changeReasonLabel)
+                                ? normalized.changeReasonLabel : 'Unknown'
+                        };
+                    }
+                } catch (err) {
+                    // Degrade to descriptor-only fields.
+                }
+            }
+            context.eco = this._traitContextEntryFromDescriptor(ecoDescriptor, Object.assign({
+                state: null,
+                displayState: 'Unknown',
+                reason: null,
+                reasonLabel: 'Unknown'
+            }, ecoFields));
+        }
+
+        // --- ecoSettings: ecoModeSettings snapshot, active unit --------
+        const settingsDescriptor = this._findTraitContextDescriptor(descriptors, ['ecoModeSettings', 'ecoMode']);
+        if (settingsDescriptor) {
+            let settingsFields = {};
+            if (normalizeEcoSettings) {
+                try {
+                    const normalized = normalizeEcoSettings(settingsDescriptor.payload !== undefined
+                        ? { payload: settingsDescriptor.payload, available: settingsDescriptor.available, stale: settingsDescriptor.stale, logTime: settingsDescriptor.timestampIso }
+                        : settingsDescriptor);
+                    if (normalized && typeof normalized === 'object') {
+                        // Express every temperature through the existing unit
+                        // conversion path (getTemperatureForDisplay) so the
+                        // context matches the active display unit.
+                        settingsFields = {
+                            coolTemp: this.getTemperatureForDisplay(normalized.ecoCoolTemp),
+                            heatTemp: this.getTemperatureForDisplay(normalized.ecoHeatTemp),
+                            configuredCoolTemp: this.getTemperatureForDisplay(normalized.configuredCoolTemp),
+                            configuredHeatTemp: this.getTemperatureForDisplay(normalized.configuredHeatTemp),
+                            followStructureMode: (normalized.structureModeFollowEnabled === true)
+                                ? true
+                                : ((normalized.structureModeFollowEnabled === false) ? false : null),
+                            temperatureUnit: this.temperatureUnit
+                        };
+                    }
+                } catch (err) {
+                    // Degrade to descriptor-only fields.
+                }
+            }
+            context.ecoSettings = this._traitContextEntryFromDescriptor(settingsDescriptor, Object.assign({
+                coolTemp: null,
+                heatTemp: null,
+                configuredCoolTemp: null,
+                configuredHeatTemp: null,
+                followStructureMode: null,
+                temperatureUnit: this.temperatureUnit
+            }, settingsFields));
+        }
+
+        // --- targetTemperature: latest TargetTemperatureSettingsTrait ---
+        const targetDescriptor = this._findTraitContextDescriptor(descriptors, ['targetTemperatureSettings']);
+        if (targetDescriptor) {
+            const payload = (targetDescriptor.payload && typeof targetDescriptor.payload === 'object'
+                && !Array.isArray(targetDescriptor.payload)) ? targetDescriptor.payload : {};
+            context.targetTemperature = this._traitContextEntryFromDescriptor(targetDescriptor, {
+                timeOfAction: (payload.timeOfAction !== undefined && payload.timeOfAction !== null)
+                    ? payload.timeOfAction
+                    : ((payload.time_of_action !== undefined && payload.time_of_action !== null)
+                        ? payload.time_of_action : null),
+                targets: payload.targets !== undefined
+                    ? this._convertTraitTemperaturesForDisplay(payload.targets, 'temperature')
+                    : null,
+                method: (typeof targetDescriptor.method === 'string' && targetDescriptor.method)
+                    ? targetDescriptor.method : null
+            });
+        }
+
+        // --- weeklySchedule: latest SetPointScheduleSettingsTrait -------
+        const scheduleDescriptor = this._findTraitContextDescriptor(descriptors, ['setPointScheduleSettings']);
+        if (scheduleDescriptor) {
+            const payload = (scheduleDescriptor.payload && typeof scheduleDescriptor.payload === 'object'
+                && !Array.isArray(scheduleDescriptor.payload)) ? scheduleDescriptor.payload : {};
+            context.weeklySchedule = this._traitContextEntryFromDescriptor(scheduleDescriptor, {
+                schedule: payload.schedule !== undefined
+                    ? this._convertTraitTemperaturesForDisplay(payload.schedule, 'temperature')
+                    : null,
+                timeOfAction: (payload.timeOfAction !== undefined && payload.timeOfAction !== null)
+                    ? payload.timeOfAction
+                    : ((payload.time_of_action !== undefined && payload.time_of_action !== null)
+                        ? payload.time_of_action : null)
+            });
+        }
+
+        // --- hold: latest ScheduleHoldSettingsTrait / ScheduleHoldTrait --
+        const holdDescriptor = this._findTraitContextDescriptor(descriptors, ['scheduleHoldSettings', 'scheduleHold']);
+        if (holdDescriptor) {
+            const payload = (holdDescriptor.payload && typeof holdDescriptor.payload === 'object'
+                && !Array.isArray(holdDescriptor.payload)) ? holdDescriptor.payload : {};
+            const pick = (keys) => {
+                for (const k of keys) {
+                    if (payload[k] !== undefined && payload[k] !== null) return payload[k];
+                }
+                return null;
+            };
+            context.hold = this._traitContextEntryFromDescriptor(holdDescriptor, {
+                holdTarget: this._convertTraitHoldTarget(pick(['holdTarget', 'hold_target', 'target', 'holdTemperature', 'hold_temperature'])),
+                initiatedBy: pick(['initiatedBy', 'initiated_by', 'originatedBy', 'originated_by']),
+                lastUpdatedBy: pick(['lastUpdatedBy', 'last_updated_by']),
+                timeOfAction: pick(['timeOfAction', 'time_of_action']),
+                lastUpdateTime: pick(['lastUpdateTime', 'last_update_time'])
+            });
+        }
+
+        // --- preconditioning: latest PreconditioningTrait ---------------
+        const precondDescriptor = this._findTraitContextDescriptor(descriptors, ['preconditioning']);
+        if (precondDescriptor) {
+            const payload = (precondDescriptor.payload && typeof precondDescriptor.payload === 'object'
+                && !Array.isArray(precondDescriptor.payload)) ? precondDescriptor.payload : {};
+            const state = (payload.state !== undefined && payload.state !== null)
+                ? payload.state
+                : ((payload.preconditioningState !== undefined && payload.preconditioningState !== null)
+                    ? payload.preconditioningState
+                    : ((payload.preconditioning_state !== undefined && payload.preconditioning_state !== null)
+                        ? payload.preconditioning_state : null));
+            context.preconditioning = this._traitContextEntryFromDescriptor(precondDescriptor, {
+                state: state
+            });
+        }
+
+        // --- comfortBand: latest LeafTrait thresholds when present ------
+        const leafDescriptor = this._findTraitContextDescriptor(descriptors, ['leaf']);
+        if (leafDescriptor) {
+            const payload = (leafDescriptor.payload && typeof leafDescriptor.payload === 'object'
+                && !Array.isArray(leafDescriptor.payload)) ? leafDescriptor.payload : {};
+            const pick = (keys) => {
+                for (const k of keys) {
+                    if (payload[k] !== undefined && payload[k] !== null) return payload[k];
+                }
+                return null;
+            };
+            const thresholds = {
+                cool: pick(['coolThreshold', 'cool_threshold', 'coolTarget', 'cool_target', 'ecoCoolTemp', 'eco_cool_temp']),
+                heat: pick(['heatThreshold', 'heat_threshold', 'heatTarget', 'heat_target', 'ecoHeatTemp', 'eco_heat_temp'])
+            };
+            const hasThresholds = thresholds.cool !== null || thresholds.heat !== null;
+            context.comfortBand = this._traitContextEntryFromDescriptor(leafDescriptor, {
+                thresholds: hasThresholds ? thresholds : null,
+                // Convert thresholds through the existing unit path when both
+                // sides are numeric so the band matches the display unit.
+                thresholdsDisplay: hasThresholds ? {
+                    cool: this.getTemperatureForDisplay(thresholds.cool),
+                    heat: this.getTemperatureForDisplay(thresholds.heat)
+                } : null
+            });
+        }
+
+        // --- remoteSensor: latest remote/RCS sensor snapshot ------------
+        const remoteDescriptor = this._findTraitContextDescriptor(descriptors, ['remoteComfortSensingState', 'remoteComfortSensingSettings']);
+        if (remoteDescriptor) {
+            const payload = (remoteDescriptor.payload && typeof remoteDescriptor.payload === 'object'
+                && !Array.isArray(remoteDescriptor.payload)) ? remoteDescriptor.payload : {};
+            const pick = (keys) => {
+                for (const k of keys) {
+                    if (payload[k] !== undefined && payload[k] !== null) return payload[k];
+                }
+                return null;
+            };
+            const temperature = pick(['temperature', 'remoteTemperature', 'remote_temperature', 'sensedTemperature', 'sensed_temperature']);
+            const coerceFiniteNumber = (value) => {
+                if (typeof value === 'number') return isFinite(value) ? value : null;
+                if (typeof value === 'string' && value.trim() !== '') {
+                    const parsed = Number(value);
+                    return isFinite(parsed) ? parsed : null;
+                }
+                return null;
+            };
+            const humidity = coerceFiniteNumber(pick(['humidity', 'remoteHumidity', 'remote_humidity',
+                'currentHumidity', 'current_humidity', 'sensedHumidity', 'sensed_humidity', 'value']));
+            const sensorIdentity = pick(['activeSensor', 'active_sensor', 'activeSensorName',
+                'sensorName', 'sensor_name', 'deviceName', 'device_name', 'entityName']);
+            const deviceName = pick(['deviceName', 'device_name', 'entityName']);
+            const payloadEntityResourceId = pick(['entityResourceId', 'entity_resource_id',
+                'resourceId', 'resource_id', 'deviceId', 'device_id']);
+            const descriptorEntityResourceId = (typeof remoteDescriptor.entityResourceId === 'string'
+                && remoteDescriptor.entityResourceId)
+                ? remoteDescriptor.entityResourceId
+                : ((remoteDescriptor.entityResourceId !== undefined
+                    && remoteDescriptor.entityResourceId !== null)
+                    ? remoteDescriptor.entityResourceId : null);
+            context.remoteSensor = this._traitContextEntryFromDescriptor(remoteDescriptor, {
+                temperature: (temperature !== null) ? this.getTemperatureForDisplay(temperature) : null,
+                humidity,
+                status: pick(['status', 'state', 'sensingStatus', 'sensing_status']),
+                activeSensor: sensorIdentity,
+                deviceName: (deviceName !== null) ? deviceName : sensorIdentity,
+                entityResourceId: (payloadEntityResourceId !== null)
+                    ? payloadEntityResourceId : descriptorEntityResourceId
+            });
+        }
+
+        // --- presenceStatus: structure mode/reason + snapshot context ---
+        try {
+            const lastChange = this.getLatestPresenceChange();
+            const presenceEntry = this._emptyTraitContextEntry();
+            presenceEntry.available = Boolean(lastChange);
+            presenceEntry.stale = !lastChange;
+            if (lastChange && typeof lastChange === 'object') {
+                presenceEntry.timestampMs = (typeof lastChange.timestampMs === 'number' && isFinite(lastChange.timestampMs))
+                    ? lastChange.timestampMs : null;
+                presenceEntry.timestampIso = presenceEntry.timestampMs !== null
+                    ? new Date(presenceEntry.timestampMs).toISOString() : null;
+                presenceEntry.structureMode = (lastChange.structureMode !== undefined && lastChange.structureMode !== null)
+                    ? lastChange.structureMode : null;
+                presenceEntry.reason = (lastChange.changeReason !== undefined && lastChange.changeReason !== null)
+                    ? lastChange.changeReason : null;
+            } else {
+                presenceEntry.structureMode = null;
+                presenceEntry.reason = null;
+            }
+
+            // Geofencing / enhanced auto-away snapshot context when present.
+            // These auxiliary traits sit outside the collectTraitEventSnapshots
+            // relevant-key set, so they are read straight from the bucket map
+            // (no payload parsing duplicated here).
+            presenceEntry.geofencing = this._traitContextEntryFromBucketKeys(
+                ['structureGeofencing', 'structureModeSettings']);
+
+            // Fan snapshot context when present.
+            presenceEntry.fan = this._traitContextEntryFromBucketKeys(
+                ['fanControl', 'fanControlSettings']);
+
+            // Heat pump snapshot context when present.
+            presenceEntry.heatPump = this._traitContextEntryFromBucketKeys(
+                ['heatPumpControl', 'heatPumpControlSettings']);
+
+            // Filter reminder snapshot context when present.
+            presenceEntry.filterReminder = this._traitContextEntryFromBucketKeys(
+                ['filterReminder', 'filterReminderSettings']);
+
+            context.presenceStatus = presenceEntry;
+        } catch (err) {
+            // Degrade to the empty-but-well-formed presence entry.
+        }
+
+        // --- equipment: latest EquipmentSettingsTrait snapshot ---------
+        context.equipment = buildAuxSnapshotEntry(
+            ['equipmentSettings', 'equipment'],
+            (payload) => ({
+                equipmentType: pickPayloadField(payload, ['equipmentType', 'equipment_type',
+                    'type', 'hvacEquipmentType', 'hvac_equipment_type', 'systemType', 'system_type']),
+                capabilities: pickPayloadField(payload, ['capabilities', 'equipmentCapabilities',
+                    'equipment_capabilities', 'components', 'features'])
+            }));
+        context.equipmentSettings = context.equipment;
+
+        // --- emergencyHeat: latest EmergencyHeatSettingsTrait snapshot -
+        context.emergencyHeat = buildAuxSnapshotEntry(
+            ['emergencyHeatSettings', 'emergencyHeat'],
+            (payload) => {
+                const state = pickPayloadField(payload, ['state', 'status',
+                    'emergencyHeatState', 'emergency_heat_state', 'mode']);
+                let enabled = pickPayloadField(payload, ['enabled', 'emergencyHeatEnabled',
+                    'emergency_heat_enabled', 'isEnabled', 'is_enabled', 'active']);
+                if (enabled === null && typeof state === 'boolean') enabled = state;
+                if (enabled === null && typeof state === 'string') {
+                    const lowered = state.trim().toLowerCase();
+                    if (['on', 'enabled', 'active', 'true'].includes(lowered)) enabled = true;
+                    else if (['off', 'disabled', 'inactive', 'false'].includes(lowered)) enabled = false;
+                }
+                return { enabled: enabled, state: state };
+            });
+        context.emergencyHeatSettings = context.emergencyHeat;
+
+        // --- powerManagement: latest PowerManagementSettingsTrait -------
+        context.powerManagement = buildAuxSnapshotEntry(
+            ['powerManagementSettings', 'powerManagement'],
+            (payload) => ({
+                peakDemand: pickPayloadField(payload, ['peakDemand', 'peak_demand',
+                    'demandResponse', 'demand_response']),
+                peakDemandEnabled: pickPayloadField(payload, ['peakDemandEnabled',
+                    'peak_demand_enabled', 'peakDemandActive', 'peak_demand_active',
+                    'enabled', 'isEnabled', 'is_enabled'])
+            }));
+        context.powerManagementSettings = context.powerManagement;
+
+        // --- utilitySavings: latest seasonal/utility savings snapshot ---
+        context.utilitySavings = buildAuxSnapshotEntry(
+            ['seasonalSavingsAction', 'seasonalSavings', 'seasonalSavingsSettings',
+                'utilitySavingsAction', 'utilitySavings', 'utilitySavingsSettings'],
+            (payload) => ({
+                scheduleMode: pickPayloadField(payload, ['scheduleMode', 'schedule_mode',
+                    'mode', 'savingsMode', 'savings_mode', 'seasonalSavingsMode',
+                    'seasonal_savings_mode', 'utilitySavingsMode', 'utility_savings_mode']),
+                stopReason: pickPayloadField(payload, ['stopReason', 'stop_reason', 'reason',
+                    'stopReasonType', 'stop_reason_type', 'actionReason', 'action_reason']),
+                timestamp: pickPayloadField(payload, ['timestamp', 'timeOfAction',
+                    'time_of_action', 'eventTimestamp', 'event_timestamp',
+                    'lastUpdateTime', 'last_update_time', 'logTime', 'log_time'])
+            }),
+            { deriveTimestamp: true });
+        context.seasonalSavings = context.utilitySavings;
+
+        return context;
+    }
+
+    // Configurable-tolerance actor matcher for later rounds: delegates to
+    // utils.matchTraitEventAtTimestamp over the latest-snapshot descriptors
+    // and returns the matching descriptor (tightest match first) or null
+    // when no latest snapshot timestamp matches within the tolerance.
+    // toleranceMs may be a number (ms) or an options object with a
+    // toleranceMs field; when omitted the class default
+    // (TRAIT_CONTEXT_MATCH_TOLERANCE_MS) applies. Never throws.
+    matchTraitActorForTimestamp(timestampMs, toleranceMs) {
+        try {
+            const utils = this.getPresenceUtils();
+            if (!utils || typeof utils.matchTraitEventAtTimestamp !== 'function') {
+                return null;
+            }
+            const cached = this._eventAnnotationTraitDescriptors;
+            const descriptors = Array.isArray(cached)
+                ? cached
+                : this.collectTraitContextDescriptors();
+            if (descriptors.length === 0) return null;
+            const tolerance = (toleranceMs !== undefined && toleranceMs !== null)
+                ? toleranceMs
+                : NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS;
+            const match = utils.matchTraitEventAtTimestamp(descriptors, timestampMs, tolerance);
+            return (match && typeof match === 'object') ? match : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
     // Resolved minimum |delta| threshold for hiding tiny setpoint changes.
     // Uses this.minSetpointDelta when it is a finite number >= 0, otherwise
     // falls back to 0.5.
@@ -3689,6 +11259,177 @@ class NestDataViewer {
         const value = this.minSetpointDelta;
         if (typeof value === 'number' && isFinite(value) && value >= 0) return value;
         return 0.5;
+    }
+
+    // Resolves the timestamp-match tolerance (ms) for snapshot context
+    // applicability. Priority: explicit per-call parameter -> instance
+    // override -> class default -> 60000. Never throws.
+    _resolveTraitContextToleranceMs(toleranceMs) {
+        try {
+            if (typeof toleranceMs === 'number' && isFinite(toleranceMs) && toleranceMs >= 0) {
+                return toleranceMs;
+            }
+            if (typeof this.traitContextMatchToleranceMs === 'number' &&
+                isFinite(this.traitContextMatchToleranceMs) && this.traitContextMatchToleranceMs >= 0) {
+                return this.traitContextMatchToleranceMs;
+            }
+            if (typeof NestDataViewer !== 'undefined' && NestDataViewer &&
+                typeof NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS === 'number' &&
+                isFinite(NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS)) {
+                return NestDataViewer.TRAIT_CONTEXT_MATCH_TOLERANCE_MS;
+            }
+        } catch (err) {
+            // Fall through to the built-in default.
+        }
+        return 60000;
+    }
+
+    // Collects the usable latest-snapshot context sources for a row table.
+    // Each returned entry is { key, field, label, timestampMs } where
+    // timestampMs is resolved from the overlay first and then the matching
+    // traitContext entry. Usability follows the existing remoteSensor/overlay
+    // rules (available === true and stale !== true; overlays are built only
+    // from usable entries and carry no availability flags of their own).
+    _resolveRowContextSources(traitContext, overlays) {
+        const sources = [];
+        try {
+            const ctx = (traitContext && typeof traitContext === 'object' && !Array.isArray(traitContext))
+                ? traitContext : {};
+            const ov = (overlays && typeof overlays === 'object') ? overlays : {};
+            const toMs = (value) => {
+                if (typeof value === 'number' && isFinite(value)) return value;
+                if (typeof value === 'string' && value) {
+                    const parsed = Date.parse(value);
+                    return isNaN(parsed) ? null : parsed;
+                }
+                return null;
+            };
+            const nonEmpty = (value) => (typeof value === 'string' && value.trim()) ? value.trim() : null;
+            const entryUsable = (entry) => !!(entry && typeof entry === 'object' &&
+                entry.available === true && entry.stale !== true);
+            const overlayUsable = (entry) => !!(entry && typeof entry === 'object' &&
+                entry.available !== false && entry.stale !== true);
+            const entryTs = (entry) => (entry ? toMs(entry.timestampMs) : null);
+
+            // hold -> overlays.holdContext.timestampMs, then traitContext.hold.timestampMs / hold.timeOfAction
+            const holdOverlay = overlayUsable(ov.holdContext) ? ov.holdContext : null;
+            const holdEntry = entryUsable(ctx.hold) ? ctx.hold : null;
+            if (holdOverlay || holdEntry) {
+                let holdTs = holdOverlay ? toMs(holdOverlay.timestampMs) : null;
+                if (holdTs === null && holdEntry) {
+                    holdTs = entryTs(holdEntry);
+                    if (holdTs === null) holdTs = toMs(holdEntry.timeOfAction);
+                }
+                const holdLabel = (holdOverlay && nonEmpty(holdOverlay.label)) || 'Hold (latest snapshot)';
+                sources.push({ key: 'hold', field: 'holdContext', label: holdLabel, timestampMs: holdTs });
+            }
+
+            // schedule -> overlays.weeklyScheduleLayer.timestampMs, then traitContext.weeklySchedule.timestampMs
+            const scheduleOverlay = overlayUsable(ov.weeklyScheduleLayer) ? ov.weeklyScheduleLayer : null;
+            const scheduleEntry = entryUsable(ctx.weeklySchedule) ? ctx.weeklySchedule : null;
+            if (scheduleOverlay || scheduleEntry) {
+                let scheduleTs = scheduleOverlay ? toMs(scheduleOverlay.timestampMs) : null;
+                if (scheduleTs === null && scheduleEntry) scheduleTs = entryTs(scheduleEntry);
+                const scheduleLabel = (scheduleOverlay && nonEmpty(scheduleOverlay.label)) ||
+                    'Scheduled targets (latest snapshot layer)';
+                sources.push({ key: 'schedule', field: 'scheduleContext', label: scheduleLabel, timestampMs: scheduleTs });
+            }
+
+            // eco -> overlays.ecoOverlay.timestampMs, then traitContext.eco,
+            // then traitContext.ecoSettings.
+            const ecoOverlay = overlayUsable(ov.ecoOverlay)
+                ? ov.ecoOverlay
+                : (overlayUsable(ov.ecoCurrentContext) ? ov.ecoCurrentContext : null);
+            const ecoEntry = entryUsable(ctx.eco) ? ctx.eco : null;
+            const ecoSettingsEntry = entryUsable(ctx.ecoSettings) ? ctx.ecoSettings : null;
+            if (ecoOverlay || ecoEntry || ecoSettingsEntry) {
+                let ecoTs = ecoOverlay ? toMs(ecoOverlay.timestampMs) : null;
+                if (ecoTs === null && ecoEntry) ecoTs = entryTs(ecoEntry);
+                if (ecoTs === null && ecoSettingsEntry) ecoTs = entryTs(ecoSettingsEntry);
+                const ecoLabel = (ecoOverlay && nonEmpty(ecoOverlay.label)) || 'Eco (latest snapshot)';
+                sources.push({ key: 'eco', field: 'ecoContext', label: ecoLabel, timestampMs: ecoTs });
+            }
+
+            // rcs -> traitContext.remoteSensor.timestampMs
+            const remote = entryUsable(ctx.remoteSensor) ? ctx.remoteSensor : null;
+            if (remote) {
+                const status = nonEmpty(remote.status);
+                const hasTemp = remote.temperature !== undefined && remote.temperature !== null &&
+                    remote.temperature !== '';
+                if (status !== null || hasTemp) {
+                    const parts = ['Remote sensor (latest snapshot)'];
+                    if (status !== null) parts.push(status);
+                    if (hasTemp) {
+                        const unit = this.temperatureUnit === 'F' ? '°F' : '°C';
+                        parts.push(`${remote.temperature}${unit}`);
+                    }
+                    sources.push({ key: 'rcs', field: 'rcsContext', label: parts.join(' — '), timestampMs: entryTs(remote) });
+                }
+            }
+        } catch (err) {
+            return [];
+        }
+        return sources;
+    }
+
+    // Resolves which latest-snapshot context fields actually apply to a row
+    // timestamp. A context source applies only when it is usable AND the row
+    // timestamp is finite and within the configured tolerance of the source
+    // entry timestamp. Returns { holdContext, scheduleContext, ecoContext,
+    // rcsContext } (all '' when not applicable). Never throws.
+    _resolveRowContextApplicability(tsMs, traitContext, overlays, toleranceMs) {
+        const resolved = { holdContext: '', scheduleContext: '', ecoContext: '', rcsContext: '' };
+        try {
+            const rowMs = (typeof tsMs === 'number' && isFinite(tsMs)) ? tsMs : null;
+            if (rowMs === null) return resolved;
+            const tolerance = this._resolveTraitContextToleranceMs(toleranceMs);
+            const sources = this._resolveRowContextSources(traitContext, overlays);
+            for (let i = 0; i < sources.length; i++) {
+                const src = sources[i];
+                if (typeof src.timestampMs !== 'number' || !isFinite(src.timestampMs)) continue;
+                if (Math.abs(rowMs - src.timestampMs) <= tolerance) {
+                    resolved[src.field] = src.label;
+                }
+            }
+        } catch (err) {
+            return { holdContext: '', scheduleContext: '', ecoContext: '', rcsContext: '' };
+        }
+        return resolved;
+    }
+
+    // Builds the plain { key, label, timestampMs, applicableRowIndex } array
+    // exposing latest-snapshot context separately from historical rows.
+    // applicableRowIndex is the first row within tolerance, else null.
+    _buildLatestContextEntries(sources, rows, toleranceMs) {
+        const tolerance = this._resolveTraitContextToleranceMs(toleranceMs);
+        const toRowMs = (value) => {
+            if (typeof value === 'number' && isFinite(value)) return value;
+            if (typeof value === 'string' && value) {
+                const parsed = Date.parse(value);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        return sources.map((src) => {
+            const sourceMs = (typeof src.timestampMs === 'number' && isFinite(src.timestampMs))
+                ? src.timestampMs : null;
+            let applicableRowIndex = null;
+            if (sourceMs !== null && Array.isArray(rows)) {
+                for (let i = 0; i < rows.length; i++) {
+                    const rowMs = rows[i] ? toRowMs(rows[i].timestampMs) : null;
+                    if (rowMs !== null && Math.abs(rowMs - sourceMs) <= tolerance) {
+                        applicableRowIndex = i;
+                        break;
+                    }
+                }
+            }
+            return {
+                key: src.key,
+                label: src.label,
+                timestampMs: sourceMs,
+                applicableRowIndex: applicableRowIndex
+            };
+        });
     }
 
     // Parses an event timestamp into epoch ms. Prefers numeric timestampMs,
@@ -3709,7 +11450,10 @@ class NestDataViewer {
     // source array and never re-derives events from raw records: it derives a
     // NEW array from the passed events (or getFilteredChartExtras().setpointEvents).
     // Rules:
-    //  - drops 'mode' events and events with null from/to or an unparseable
+    //  - drops 'mode' events and runtime events with null from/to or an
+    //    unparseable timestamp; non-runtime provenance rows (trait snapshot
+    //    (latest), utility/seasonal savings, app notification) are allowed to
+    //    bypass ONLY the null from/to drop, but still need a resolvable
     //    timestamp;
     //  - drops 'gradual' events when this.hideGradualAdjustments is truthy;
     //  - drops events whose delta is a finite number with
@@ -3726,14 +11470,44 @@ class NestDataViewer {
         const minDelta = this.getEffectiveMinSetpointDelta();
         const hideGradual = !!this.hideGradualAdjustments;
 
+        const normalizeProvenanceMarker = (value) => {
+            if (typeof value !== 'string') return '';
+            return value.toLowerCase().replace(/[\s_\-\/()]+/g, '');
+        };
+        const nonRuntimeProvenanceMarkers = {
+            traitsnapshot: true,
+            traitsnapshotlatest: true,
+            utilityseasonalsavings: true,
+            utility: true,
+            seasonal: true,
+            ecoaway: true,
+            appnotification: true,
+            notification: true
+        };
+        const isNonRuntimeProvenanceRow = (event, tsMs) => {
+            const markers = [event.provenance, event.provenanceKey, event.source, event.derivedFrom];
+            for (let i = 0; i < markers.length; i++) {
+                const normalized = normalizeProvenanceMarker(markers[i]);
+                if (normalized && nonRuntimeProvenanceMarkers[normalized]) return true;
+            }
+            if (tsMs !== null && event.derivedFrom !== undefined && event.derivedFrom !== null) {
+                if (typeof event.derivedFrom !== 'string' || event.derivedFrom.trim() !== '') {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         const visible = [];
         source.forEach((event) => {
             if (!event || typeof event !== 'object') return;
             if (event.source === 'mode') return;
-            if (event.from === null || event.from === undefined) return;
-            if (event.to === null || event.to === undefined) return;
             const tsMs = this.getSetpointEventTimestampMs(event);
             if (tsMs === null) return;
+            if (!isNonRuntimeProvenanceRow(event, tsMs)) {
+                if (event.from === null || event.from === undefined) return;
+                if (event.to === null || event.to === undefined) return;
+            }
             if (hideGradual && event.source === 'gradual') return;
             const delta = event.delta;
             if (typeof delta === 'number' && isFinite(delta) && Math.abs(delta) < minDelta) return;
@@ -3749,6 +11523,24 @@ class NestDataViewer {
         });
 
         return visible;
+    }
+
+    // Reusable active-range/visible-domain predicate for setpoint rows.
+    // Mirrors _filterPresenceRowsForDomain: a missing/unparseable timestamp is
+    // kept (so legacy rows are not silently dropped), finite bounds clip the
+    // rest, and no bounds is an identity copy. Never mutates or throws.
+    _filterSetpointRowsForDomain(events, startMs, endMs) {
+        const list = Array.isArray(events) ? events : [];
+        const hasStart = typeof startMs === 'number' && isFinite(startMs);
+        const hasEnd = typeof endMs === 'number' && isFinite(endMs);
+        if (!hasStart && !hasEnd) return list.slice();
+        return list.filter((event) => {
+            const ms = this.getSetpointEventTimestampMs(event);
+            if (ms === null) return true;
+            if (hasStart && ms < startMs) return false;
+            if (hasEnd && ms > endMs) return false;
+            return true;
+        });
     }
 
     // Distinct marker colors per setpoint event source. Unknown/missing
@@ -3873,56 +11665,300 @@ class NestDataViewer {
         return [this.createPresenceBackgroundPlugin(), setpointMarkers];
     }
 
+    // Resolves the epoch-ms timestamp of a presence event for range/domain
+    // filtering. Returns null when no finite timestamp can be resolved.
+    _presenceEventMs(event) {
+        if (!event || typeof event !== 'object') return null;
+        if (typeof event.timestampMs === 'number' && isFinite(event.timestampMs)) {
+            return event.timestampMs;
+        }
+        if (typeof event.timestamp === 'number' && isFinite(event.timestamp)) {
+            return event.timestamp;
+        }
+        if (typeof event.timestamp === 'string' && event.timestamp) {
+            const parsed = Date.parse(event.timestamp);
+            return isNaN(parsed) ? null : parsed;
+        }
+        return null;
+    }
+
+    // Named, reusable domain filter for presence event rows. Keeps every
+    // event when no finite range bound is active; otherwise drops events whose
+    // resolvable timestamp lies outside [startMs, endMs] and keeps events
+    // whose timestamp cannot be resolved. Exact and inferred rows share this
+    // identical predicate (no provenance-specific exemptions).
+    _filterPresenceRowsForDomain(events, startMs, endMs) {
+        const list = Array.isArray(events) ? events : [];
+        const hasStart = typeof startMs === 'number' && isFinite(startMs);
+        const hasEnd = typeof endMs === 'number' && isFinite(endMs);
+        if (!hasStart && !hasEnd) return list.slice();
+        return list.filter((event) => {
+            const ms = this._presenceEventMs(event);
+            if (ms === null) return true;
+            if (hasStart && ms < startMs) return false;
+            if (hasEnd && ms > endMs) return false;
+            return true;
+        });
+    }
+
     // Renderer for the presence/setpoint event table. Always sets
     // this.renderedPresenceEventTable (never undefined) and only touches the
     // DOM when #presenceEventTableBody actually resolves to an element.
+    // Every row stays index-aligned with the filtered presenceEvents (one
+    // tbody row, two cells per event). Provenance/actor/context text is
+    // appended inside the existing state cell — never as extra rows/cells.
     renderPresenceEventTable(extras) {
-        const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
-        this.renderedPresenceEventTable = events.map(ev => ({
-            timestamp: ev ? ev.timestamp : undefined,
-            timestampMs: ev ? ev.timestampMs : undefined,
-            structureMode: ev ? ev.structureMode : undefined,
-            changeReason: ev ? ev.changeReason : undefined
-        }));
+        const rawEvents = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
+        const rawAnnotations = (extras && Array.isArray(extras.presenceEventAnnotations))
+            ? extras.presenceEventAnnotations : [];
+
+        const fallbackLabels = {
+            exact_structuremode: 'exact structuremode',
+            runtime_inferred: 'runtime inferred'
+        };
+        const labels = Object.assign({}, fallbackLabels);
+
+        let utils = null;
+        let traitContext = {};
+        let overlays = null;
+        let rangeStart;
+        let rangeEnd;
 
         try {
-            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
-            const tbody = document.getElementById('presenceEventTableBody');
-            if (!tbody) return;
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            if (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object') {
+                Object.assign(labels, utils.PROVENANCE_LABELS);
+            }
+        } catch (err) {
+            utils = null;
+        }
 
-            // Clear previous rows. replaceChildren() (with no arguments) is
-            // the DOM-standard clear and is what the headless test stub
-            // supports; innerHTML stays as the fallback for exotic stubs.
-            if (typeof tbody.replaceChildren === 'function') {
-                tbody.replaceChildren();
-            } else {
-                tbody.innerHTML = '';
+        try {
+            const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                ? activeRange.startMs : undefined;
+            rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                ? activeRange.endMs : undefined;
+
+            if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                !Array.isArray(extras.traitContext)) {
+                traitContext = extras.traitContext;
+            }
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                overlays = utils.buildTraitChartOverlays(traitContext, {
+                    chart: 'presence',
+                    rangeStart,
+                    rangeEnd
+                });
+            }
+        } catch (err) {
+            overlays = null;
+        }
+
+        // Filter events by the active range / visible chart domain via the
+        // named reusable helper, then re-align annotations to the kept rows.
+        const filteredEvents = this._filterPresenceRowsForDomain(rawEvents, rangeStart, rangeEnd);
+        const aligned = [];
+        let cursor = 0;
+        for (let i = 0; i < rawEvents.length && cursor < filteredEvents.length; i++) {
+            if (rawEvents[i] === filteredEvents[cursor]) {
+                const ann = rawAnnotations[i];
+                aligned.push({
+                    event: filteredEvents[cursor],
+                    annotation: (ann && typeof ann === 'object') ? ann : null
+                });
+                cursor++;
+            }
+        }
+
+        const hasStructureMode = (ev) => {
+            if (!ev || typeof ev !== 'object') return false;
+            const candidates = [ev.structureMode, ev.mode, ev.structure_mode];
+            for (const candidate of candidates) {
+                if (typeof candidate === 'string' && candidate.trim()) return true;
+                if (typeof candidate === 'number' && isFinite(candidate)) return true;
+                if (typeof candidate === 'boolean') return true;
+            }
+            return false;
+        };
+
+        const nonEmptyString = (value) => (typeof value === 'string' && value) ? value : null;
+        const nonNull = (value) => (value !== undefined && value !== null) ? value : null;
+        const hasActiveBound = (typeof rangeStart === 'number') || (typeof rangeEnd === 'number');
+        const contextTolerance = (() => {
+            if (typeof this.traitContextMatchToleranceMs === 'number' &&
+                isFinite(this.traitContextMatchToleranceMs) && this.traitContextMatchToleranceMs >= 0) {
+                return this.traitContextMatchToleranceMs;
+            }
+            if (extras && typeof extras.matchToleranceMs === 'number' &&
+                isFinite(extras.matchToleranceMs) && extras.matchToleranceMs >= 0) {
+                return extras.matchToleranceMs;
+            }
+            return this._resolveTraitContextToleranceMs();
+        })();
+
+        this.renderedPresenceEventTable = aligned.map(({ event: ev, annotation }) => {
+            const rowMs = this._presenceEventMs(ev);
+            const rowInActiveRange = !hasActiveBound || (
+                rowMs !== null &&
+                (typeof rangeStart !== 'number' || rowMs >= rangeStart) &&
+                (typeof rangeEnd !== 'number' || rowMs <= rangeEnd)
+            );
+
+            // Provenance: prefer the index-aligned annotation when it carries
+            // a usable key/label, else derive per-event from its own data.
+            let provenanceKey = null;
+            let provenanceLabel = '';
+            if (annotation) {
+                const rawKey = (annotation.provenanceKey !== undefined && annotation.provenanceKey !== null)
+                    ? annotation.provenanceKey
+                    : annotation.provenance;
+                if (typeof rawKey === 'string' && rawKey) provenanceKey = rawKey;
+                const rawLabel = nonEmptyString(annotation.provenanceLabel);
+                if (rawLabel) provenanceLabel = rawLabel;
+            }
+            if (!provenanceKey) {
+                provenanceKey = hasStructureMode(ev) ? 'exact_structuremode' : 'runtime_inferred';
+            }
+            if (!provenanceLabel) {
+                provenanceLabel = (typeof labels[provenanceKey] === 'string' && labels[provenanceKey])
+                    ? labels[provenanceKey]
+                    : (fallbackLabels[provenanceKey] || String(provenanceKey));
             }
 
-            this.renderedPresenceEventTable.forEach((row) => {
-                const tr = document.createElement('tr');
-                const timeCell = document.createElement('td');
-                const stateCell = document.createElement('td');
+            // Actor attribution ONLY when the annotation matched a latest
+            // snapshot within tolerance (non-null fields); otherwise null.
+            const actor = annotation ? nonNull(annotation.actor) : null;
+            const actorLabel = annotation ? nonEmptyString(annotation.actorLabel) : null;
+            const method = annotation ? nonNull(annotation.method) : null;
+            const matchedTraitKey = annotation ? nonEmptyString(annotation.matchedTraitKey) : null;
+            const actorMatched = actor !== null || actorLabel !== null || matchedTraitKey !== null;
 
-                let timeText = '';
-                if (typeof row.timestampMs === 'number' && isFinite(row.timestampMs)) {
-                    timeText = new Date(row.timestampMs).toLocaleString();
-                } else if (row.timestamp) {
-                    timeText = String(row.timestamp);
+            const explicitSnapshot = !!(
+                (annotation && (
+                    annotation.isCurrentSnapshotRow === true ||
+                    annotation.currentSnapshot === true ||
+                    (typeof annotation.snapshotContext === 'string' && annotation.snapshotContext) ||
+                    annotation.provenance === 'trait_snapshot_latest'
+                )) ||
+                (ev && typeof ev === 'object' && (
+                    ev.isCurrentSnapshotRow === true ||
+                    ev.currentSnapshot === true ||
+                    (typeof ev.snapshotContext === 'string' && ev.snapshotContext)
+                ))
+            );
+            const isCurrentSnapshotRow = !!(actorMatched || explicitSnapshot);
+            const currentSnapshotLabel = isCurrentSnapshotRow ? 'current snapshot' : '';
+
+            let holdContext = '';
+            let scheduleContext = '';
+            let ecoContext = '';
+            let rcsContext = '';
+            try {
+                if (rowInActiveRange) {
+                    const applicable = this._resolveRowContextApplicability(rowMs, traitContext, overlays, contextTolerance);
+                    holdContext = applicable.holdContext;
+                    scheduleContext = applicable.scheduleContext;
+                    ecoContext = applicable.ecoContext;
+                    rcsContext = applicable.rcsContext;
                 }
-                timeCell.textContent = timeText;
+            } catch (err) {
+                holdContext = '';
+                scheduleContext = '';
+                ecoContext = '';
+                rcsContext = '';
+            }
 
-                let stateText = '';
-                if (row.structureMode) stateText += String(row.structureMode);
-                if (row.changeReason) {
-                    stateText += stateText ? ` — ${row.changeReason}` : String(row.changeReason);
+            return {
+                timestamp: ev ? ev.timestamp : undefined,
+                timestampMs: ev ? ev.timestampMs : undefined,
+                structureMode: ev ? ev.structureMode : undefined,
+                changeReason: ev ? ev.changeReason : undefined,
+                provenanceKey: provenanceKey,
+                provenanceLabel: provenanceLabel,
+                actor: actor,
+                actorLabel: actorLabel,
+                method: method,
+                matchedTraitKey: matchedTraitKey,
+                holdContext: holdContext,
+                scheduleContext: scheduleContext,
+                ecoContext: ecoContext,
+                rcsContext: rcsContext,
+                isCurrentSnapshotRow: isCurrentSnapshotRow,
+                currentSnapshotLabel: currentSnapshotLabel
+            };
+        });
+
+        try {
+            this.presenceTableLatestContext = this._buildLatestContextEntries(
+                this._resolveRowContextSources(traitContext, overlays),
+                this.renderedPresenceEventTable,
+                contextTolerance
+            );
+        } catch (err) {
+            this.presenceTableLatestContext = [];
+        }
+
+        try {
+            if (typeof document !== 'undefined' && document && typeof document.getElementById === 'function') {
+                const tbody = document.getElementById('presenceEventTableBody');
+                if (tbody) {
+                    // Clear previous rows. replaceChildren() (with no arguments) is
+                    // the DOM-standard clear and is what the headless test stub
+                    // supports; innerHTML stays as the fallback for exotic stubs.
+                    if (typeof tbody.replaceChildren === 'function') {
+                        tbody.replaceChildren();
+                    } else {
+                        tbody.innerHTML = '';
+                    }
+
+                    this.renderedPresenceEventTable.forEach((row) => {
+                        if (typeof document.createElement !== 'function') return;
+                        const tr = document.createElement('tr');
+                        if (!tr) return;
+                        const timeCell = document.createElement('td');
+                        const stateCell = document.createElement('td');
+                        if (!timeCell || !stateCell) return;
+
+                        let timeText = '';
+                        if (typeof row.timestampMs === 'number' && isFinite(row.timestampMs)) {
+                            timeText = new Date(row.timestampMs).toLocaleString();
+                        } else if (row.timestamp) {
+                            timeText = String(row.timestamp);
+                        }
+                        timeCell.textContent = timeText;
+
+                        let stateText = '';
+                        if (row.structureMode) stateText += String(row.structureMode);
+                        if (row.changeReason) {
+                            stateText += stateText ? ` — ${row.changeReason}` : String(row.changeReason);
+                        }
+                        if (row.provenanceLabel) {
+                            stateText += stateText ? ` | ${row.provenanceLabel}` : String(row.provenanceLabel);
+                        }
+                        if (row.isCurrentSnapshotRow) {
+                            stateText += stateText ? ' | [current snapshot]' : '[current snapshot]';
+                        }
+                        if (row.actorLabel) {
+                            stateText += ` | actor: ${row.actorLabel}`;
+                        } else if (typeof row.actor === 'string' && row.actor) {
+                            stateText += ` | actor: ${row.actor}`;
+                        }
+                        if (row.holdContext) stateText += ` | ${row.holdContext}`;
+                        if (row.scheduleContext) stateText += ` | ${row.scheduleContext}`;
+                        if (row.ecoContext) stateText += ` | ${row.ecoContext}`;
+                        if (row.rcsContext) stateText += ` | ${row.rcsContext}`;
+                        stateCell.textContent = stateText;
+
+                        if (typeof tr.appendChild === 'function') {
+                            tr.appendChild(timeCell);
+                            tr.appendChild(stateCell);
+                        }
+                        if (typeof tbody.appendChild === 'function') tbody.appendChild(tr);
+                    });
                 }
-                stateCell.textContent = stateText;
-
-                tr.appendChild(timeCell);
-                tr.appendChild(stateCell);
-                tbody.appendChild(tr);
-            });
+            }
         } catch (err) {
             // DOM may be unavailable (tests) — the rendered array above is
             // still the testable contract.
@@ -3939,11 +11975,19 @@ class NestDataViewer {
         const timeZone = this.getDisplayTimeZone();
         if (timeZone) {
             try {
-                return new Date(ms).toLocaleString(undefined, {
-                    timeZone,
-                    dateStyle: 'medium',
-                    timeStyle: 'short'
-                });
+                let cache = this._setpointTimeFormatterCache;
+                if (!cache || cache.timeZone !== timeZone) {
+                    cache = {
+                        timeZone,
+                        formatter: new Intl.DateTimeFormat(undefined, {
+                            timeZone,
+                            dateStyle: 'medium',
+                            timeStyle: 'short'
+                        })
+                    };
+                    this._setpointTimeFormatterCache = cache;
+                }
+                return cache.formatter.format(new Date(ms));
             } catch (err) {
                 // Unknown/invalid zone — fall through to the plain format.
             }
@@ -4105,6 +12149,44 @@ class NestDataViewer {
         }
     }
 
+    // Format a raw Celsius value/delta for the setpoint-event table using the
+    // active display unit. Raw row numeric fields stay Celsius for internal
+    // contracts; display fields and DOM cells use these helpers.
+    formatSetpointTableTemperature(value) {
+        if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return null;
+        if (this.temperatureUnit === 'C') return String(value);
+        const converted = this.getTemperatureForDisplay(value);
+        if (!Number.isFinite(converted)) return String(value);
+        const rounded = Math.round(converted * 10) / 10;
+        return String(rounded);
+    }
+
+    formatSetpointTableDelta(delta) {
+        if (typeof delta !== 'number' || !Number.isFinite(delta)) return null;
+        if (this.temperatureUnit === 'C') {
+            return `${delta >= 0 ? '+' : ''}${delta}`;
+        }
+        const converted = delta * 9 / 5;
+        const rounded = Math.round(converted * 10) / 10;
+        return `${converted >= 0 ? '+' : ''}${rounded}`;
+    }
+
+    updateSetpointEventTableUnitLabels() {
+        try {
+            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+            const unit = this.temperatureUnit === 'F' ? '°F' : '°C';
+            const set = (id, text) => {
+                const el = document.getElementById(id);
+                if (el) el.textContent = text;
+            };
+            set('setpointFromToHeader', `From → To (${unit})`);
+            set('setpointDeltaHeader', `Delta (${unit})`);
+            set('setpointIndoorTempHeader', `Indoor temp (${unit})`);
+        } catch (err) {
+            // Stub documents may be read-only — never throw.
+        }
+    }
+
     // Renderer for the setpoint-event table. Reads events from the argument
     // or this.getVisibleSetpointEvents() so the active date filter,
     // hide-gradual and min-delta settings all apply, and never mutates
@@ -4118,23 +12200,366 @@ class NestDataViewer {
             Array.isArray(events) ? events : undefined
         );
 
-        const actorInfo = this.getSetpointEventActorInfo();
-        const rows = [];
+        const fallbackLabels = {
+            exact_structuremode: 'exact structuremode',
+            runtime_inferred: 'runtime inferred',
+            trait_snapshot_latest: 'trait snapshot (latest)',
+            utility_seasonal_savings: 'utility/seasonal savings',
+            app_notification: 'app notification'
+        };
+        const labels = Object.assign({}, fallbackLabels);
+        const labelFor = (key) => {
+            const value = labels[key];
+            return (typeof value === 'string' && value) ? value : (fallbackLabels[key] || '');
+        };
 
-        visible.forEach((event) => {
+        let utils = null;
+        let extras = {};
+        let traitContext = {};
+        let overlays = null;
+        let rangeStart;
+        let rangeEnd;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            if (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object') {
+                Object.assign(labels, utils.PROVENANCE_LABELS);
+            }
+        } catch (err) {
+            utils = null;
+        }
+        try {
+            const fetched = this.getFilteredChartExtras();
+            if (fetched && typeof fetched === 'object') extras = fetched;
+        } catch (err) {
+            extras = {};
+        }
+        try {
+            const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                ? activeRange.startMs : undefined;
+            rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                ? activeRange.endMs : undefined;
+
+            if (extras.traitContext && typeof extras.traitContext === 'object' &&
+                !Array.isArray(extras.traitContext)) {
+                traitContext = extras.traitContext;
+            }
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                overlays = utils.buildTraitChartOverlays(traitContext, {
+                    chart: 'target',
+                    rangeStart,
+                    rangeEnd
+                });
+            }
+        } catch (err) {
+            overlays = null;
+        }
+
+        const hasActiveBound = (typeof rangeStart === 'number') || (typeof rangeEnd === 'number');
+        const inActiveRange = (ms) => {
+            if (!hasActiveBound) return true;
+            if (typeof ms !== 'number' || !isFinite(ms)) return false;
+            if (typeof rangeStart === 'number' && ms < rangeStart) return false;
+            if (typeof rangeEnd === 'number' && ms > rangeEnd) return false;
+            return true;
+        };
+
+        const nonEmptyString = (value) => (typeof value === 'string' && value.trim()) ? value.trim() : null;
+        const nonNull = (value) => (value !== undefined && value !== null) ? value : null;
+
+        const configuredTolerance = (() => {
+            if (typeof this.traitContextMatchToleranceMs === 'number' && isFinite(this.traitContextMatchToleranceMs)) {
+                return this.traitContextMatchToleranceMs;
+            }
+            if (utils && typeof utils.TRAIT_SNAPSHOT_MATCH_TOLERANCE_MS === 'number' &&
+                isFinite(utils.TRAIT_SNAPSHOT_MATCH_TOLERANCE_MS)) {
+                return utils.TRAIT_SNAPSHOT_MATCH_TOLERANCE_MS;
+            }
+            return 60000;
+        })();
+        const contextTolerance = (() => {
+            if (typeof this.traitContextMatchToleranceMs === 'number' &&
+                isFinite(this.traitContextMatchToleranceMs) && this.traitContextMatchToleranceMs >= 0) {
+                return this.traitContextMatchToleranceMs;
+            }
+            if (extras && typeof extras.matchToleranceMs === 'number' &&
+                isFinite(extras.matchToleranceMs) && extras.matchToleranceMs >= 0) {
+                return extras.matchToleranceMs;
+            }
+            return this._resolveTraitContextToleranceMs();
+        })();
+
+        const toMs = (value) => {
+            if (typeof value === 'number' && isFinite(value)) return value;
+            if (typeof value === 'string' && value) {
+                const parsed = Date.parse(value);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+
+        const normalizeMarker = (value) => {
+            if (typeof value !== 'string') return null;
+            const trimmed = value.trim();
+            if (!trimmed) return null;
+            const normalized = trimmed.toLowerCase()
+                .replace(/[\s\-/()]+/g, '_')
+                .replace(/^_+|_+$/g, '');
+            const aliases = {
+                exact: 'exact_structuremode',
+                exact_structuremode: 'exact_structuremode',
+                structuremode: 'exact_structuremode',
+                structure_mode: 'exact_structuremode',
+                runtime: 'runtime_inferred',
+                inferred: 'runtime_inferred',
+                runtime_inferred: 'runtime_inferred',
+                inferred_runtime: 'runtime_inferred',
+                trait_snapshot: 'trait_snapshot_latest',
+                snapshot_latest: 'trait_snapshot_latest',
+                trait_snapshot_latest: 'trait_snapshot_latest',
+                utility_seasonal_savings: 'utility_seasonal_savings',
+                utility_seasonal: 'utility_seasonal_savings',
+                utility_seasonal_saving: 'utility_seasonal_savings',
+                app_notification: 'app_notification',
+                notification: 'app_notification',
+                app: 'app_notification'
+            };
+            if (aliases[normalized]) return aliases[normalized];
+            const keys = Object.keys(fallbackLabels);
+            for (const key of keys) {
+                if (normalized === key.toLowerCase()) return key;
+                const label = labelFor(key);
+                if (label) {
+                    const normalizedLabel = label.toLowerCase()
+                        .replace(/[\s\-/()]+/g, '_')
+                        .replace(/^_+|_+$/g, '');
+                    if (normalized === normalizedLabel) return key;
+                }
+            }
+            if (normalized.includes('snapshot')) return 'trait_snapshot_latest';
+            if (normalized.includes('utility') || normalized.includes('seasonal') ||
+                normalized.includes('saving')) return 'utility_seasonal_savings';
+            if (normalized.includes('notification')) return 'app_notification';
+            if (normalized.includes('structuremode') || normalized.includes('structure_mode') ||
+                normalized === 'exact') return 'exact_structuremode';
+            if (normalized.includes('inferred') || normalized === 'runtime') return 'runtime_inferred';
+            return null;
+        };
+
+        const hasStructureMode = (event) => {
+            if (!event || typeof event !== 'object') return false;
+            const candidates = [event.structureMode, event.mode, event.structure_mode];
+            for (const candidate of candidates) {
+                if (typeof candidate === 'string' && candidate.trim()) return true;
+                if (typeof candidate === 'number' && isFinite(candidate)) return true;
+                if (typeof candidate === 'boolean') return true;
+            }
+            return false;
+        };
+
+        const classifyEventProvenance = (event) => {
+            if (!event || typeof event !== 'object') return 'runtime_inferred';
+            const rawBits = [event.source, event.provenance, event.origin]
+                .filter((v) => typeof v === 'string' && v.trim())
+                .map((v) => v.toLowerCase());
+            const joined = rawBits.join(' ');
+            const tokens = joined.split(/[^a-z0-9]+/).filter(Boolean);
+            if (tokens.includes('app') || tokens.includes('notification') ||
+                joined.includes('app_notification') || joined.includes('app notification') ||
+                tokens.includes('mobile')) {
+                return 'app_notification';
+            }
+            if (tokens.includes('away') || tokens.includes('eco') || tokens.includes('utility') ||
+                tokens.includes('seasonal') || tokens.includes('savings')) {
+                return 'utility_seasonal_savings';
+            }
+            if (rawBits.some((bit) => bit === 'scheduled')) return 'runtime_inferred';
+            if (hasStructureMode(event)) return 'exact_structuremode';
+            return 'runtime_inferred';
+        };
+
+        const rawSourceEvents = Array.isArray(extras.setpointEvents) ? extras.setpointEvents : [];
+        const rawAnnotations = Array.isArray(extras.setpointEventAnnotations)
+            ? extras.setpointEventAnnotations : [];
+        const sourceIndexByEvent = new Map();
+        rawSourceEvents.forEach((ev, idx) => {
+            if (ev && typeof ev === 'object' && !sourceIndexByEvent.has(ev)) {
+                sourceIndexByEvent.set(ev, idx);
+            }
+        });
+
+        const findAnnotationForEvent = (event, rowMs) => {
+            if (rawAnnotations.length === 0) return null;
+            let idx = sourceIndexByEvent.has(event) ? sourceIndexByEvent.get(event) : -1;
+            if (idx === -1 && rowMs !== null) {
+                for (let i = 0; i < rawSourceEvents.length; i++) {
+                    const srcMs = this.getSetpointEventTimestampMs(rawSourceEvents[i]);
+                    if (srcMs !== null && srcMs === rowMs) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if (idx < 0 || idx >= rawAnnotations.length) return null;
+            const ann = rawAnnotations[idx];
+            if (!ann || typeof ann !== 'object') return null;
+            const annMsRaw = (ann.timestampMs !== undefined && ann.timestampMs !== null)
+                ? ann.timestampMs
+                : ((ann.timestamp !== undefined && ann.timestamp !== null) ? ann.timestamp : null);
+            if (annMsRaw !== null) {
+                const annMs = toMs(annMsRaw);
+                if (annMs !== null) {
+                    if (rowMs === null || Math.abs(annMs - rowMs) > configuredTolerance) return null;
+                }
+            }
+            return ann;
+        };
+
+        const snapshotTimestamps = [];
+        try {
+            const pushSnapshotTimestamp = (value, available, stale) => {
+                if (available === false || stale === true) return;
+                const ms = toMs(value);
+                if (ms !== null && inActiveRange(ms) && !snapshotTimestamps.includes(ms)) {
+                    snapshotTimestamps.push(ms);
+                }
+            };
+            if (traitContext && typeof traitContext === 'object' && !Array.isArray(traitContext)) {
+                Object.keys(traitContext).forEach((key) => {
+                    const entry = traitContext[key];
+                    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+                    const msValue = (entry.timestampMs !== undefined && entry.timestampMs !== null)
+                        ? entry.timestampMs
+                        : ((entry.timestampIso !== undefined && entry.timestampIso !== null)
+                            ? entry.timestampIso
+                            : ((entry.timestamp !== undefined && entry.timestamp !== null)
+                                ? entry.timestamp : entry.timeOfAction));
+                    pushSnapshotTimestamp(msValue, entry.available, entry.stale);
+                });
+            }
+            if (overlays && typeof overlays === 'object') {
+                ['targetSnapshotMarker', 'weeklyScheduleLayer', 'holdContext', 'ecoOverlay']
+                    .forEach((key) => {
+                        const ov = overlays[key];
+                        if (ov && typeof ov === 'object' && ov.timestampMs !== undefined) {
+                            pushSnapshotTimestamp(ov.timestampMs, true, false);
+                        }
+                    });
+            }
+        } catch (err) {
+            // Snapshot timestamp collection is best-effort.
+        }
+
+        const domainRows = this._filterSetpointRowsForDomain(visible, rangeStart, rangeEnd);
+        const rows = [];
+        const annotationDataRows = new Set();
+
+        domainRows.forEach((event) => {
             if (!event || typeof event !== 'object') return;
             const tsMs = this.getSetpointEventTimestampMs(event);
             const timeText = this.formatSetpointEventTime(tsMs);
 
-            let actorText = '';
-            if (actorInfo) {
-                actorText = actorInfo.actorMethod;
-                if (actorInfo.timeOfAction !== null && actorInfo.timeOfAction !== undefined) {
-                    actorText += ` @ ${actorInfo.timeOfAction}`;
+            const annotation = findAnnotationForEvent(event, tsMs);
+            const actor = annotation ? nonNull(annotation.actor) : null;
+            const actorLabel = annotation ? nonEmptyString(annotation.actorLabel) : null;
+            let method = annotation ? nonNull(annotation.method) : null;
+            if (method === null && annotation && annotation.actor && typeof annotation.actor === 'object') {
+                method = nonNull(annotation.actor.method);
+            }
+            const matchedTraitKey = annotation ? nonEmptyString(annotation.matchedTraitKey) : null;
+
+            let matchedActorMethod = null;
+            let matchedActorTimeOfAction = null;
+            const annotationHasActor =
+                actor !== null || actorLabel !== null || method !== null || matchedTraitKey !== null ||
+                !!(annotation && annotation.actor && typeof annotation.actor === 'object');
+            if (annotation) {
+                matchedActorMethod = nonEmptyString(annotation.method);
+                if (matchedActorMethod === null && annotation.actor && typeof annotation.actor === 'object') {
+                    matchedActorMethod = nonEmptyString(annotation.actor.method);
+                }
+                const timeCandidates = [
+                    annotation.timeOfAction,
+                    annotation.actorTimeOfAction,
+                    annotation.matchedTimestampMs
+                ];
+                for (let i = 0; i < timeCandidates.length && matchedActorTimeOfAction === null; i++) {
+                    const candidate = timeCandidates[i];
+                    if (typeof candidate === 'string') {
+                        const trimmed = candidate.trim();
+                        if (trimmed) matchedActorTimeOfAction = trimmed;
+                    } else if (typeof candidate === 'number' && isFinite(candidate)) {
+                        matchedActorTimeOfAction = candidate;
+                    }
+                }
+                if (matchedActorTimeOfAction === null && annotationHasActor) {
+                    const parsed = toMs(annotation.timestampMs);
+                    if (parsed !== null && isFinite(parsed)) matchedActorTimeOfAction = parsed;
                 }
             }
 
-            rows.push({
+            let provenanceKey = null;
+            let provenanceLabel = '';
+            if (annotation) {
+                provenanceKey = normalizeMarker(annotation.provenanceKey) ||
+                    normalizeMarker(annotation.provenance);
+                const rawLabel = nonEmptyString(annotation.provenanceLabel);
+                if (rawLabel) provenanceLabel = rawLabel;
+                if (!provenanceKey && rawLabel) provenanceKey = normalizeMarker(rawLabel);
+                if (!provenanceKey && (annotation.isCurrentSnapshotRow === true ||
+                    annotation.currentSnapshot === true ||
+                    nonEmptyString(annotation.snapshotContext))) {
+                    provenanceKey = 'trait_snapshot_latest';
+                }
+                if (!provenanceKey && annotation.provenance && typeof annotation.provenance === 'object') {
+                    provenanceKey = normalizeMarker(annotation.provenance.key) ||
+                        normalizeMarker(annotation.provenance.label);
+                }
+            }
+            if (!provenanceKey) provenanceKey = classifyEventProvenance(event);
+            if (!provenanceLabel) provenanceLabel = labelFor(provenanceKey);
+
+            const annotationMatched = !!(annotation && (
+                annotation.isCurrentSnapshotRow === true ||
+                annotation.currentSnapshot === true ||
+                nonEmptyString(annotation.snapshotContext) !== null ||
+                provenanceKey === 'trait_snapshot_latest' ||
+                actor !== null || actorLabel !== null || method !== null || matchedTraitKey !== null
+            ));
+            const snapshotTimestampMatch = tsMs !== null && snapshotTimestamps.includes(tsMs);
+            const isCurrentSnapshotRow = !!(annotationMatched || snapshotTimestampMatch);
+            const currentSnapshotLabel = isCurrentSnapshotRow ? 'current snapshot' : '';
+
+            const annotationHasData = !!(annotation && (
+                nonEmptyString(annotation.provenanceKey) !== null ||
+                nonEmptyString(annotation.provenance) !== null ||
+                nonEmptyString(annotation.provenanceLabel) !== null ||
+                actor !== null || actorLabel !== null || method !== null || matchedTraitKey !== null ||
+                annotation.isCurrentSnapshotRow === true || annotation.currentSnapshot === true ||
+                nonEmptyString(annotation.snapshotContext) !== null
+            ));
+
+            let holdContext = '';
+            let scheduleContext = '';
+            let ecoContext = '';
+            let rcsContext = '';
+            try {
+                if (inActiveRange(tsMs)) {
+                    const applicable = this._resolveRowContextApplicability(tsMs, traitContext, overlays, contextTolerance);
+                    holdContext = applicable.holdContext;
+                    scheduleContext = applicable.scheduleContext;
+                    ecoContext = applicable.ecoContext;
+                    rcsContext = applicable.rcsContext;
+                }
+            } catch (err) {
+                holdContext = '';
+                scheduleContext = '';
+                ecoContext = '';
+                rcsContext = '';
+            }
+
+            const row = {
                 timeText,
                 timestamp: event.timestamp !== undefined ? event.timestamp : null,
                 timestampMs: tsMs !== null ? tsMs : null,
@@ -4142,18 +12567,47 @@ class NestDataViewer {
                 from: event.from !== undefined && event.from !== null ? event.from : null,
                 to: event.to !== undefined && event.to !== null ? event.to : null,
                 delta: typeof event.delta === 'number' && isFinite(event.delta) ? event.delta : null,
+                fromDisplay: this.formatSetpointTableTemperature(event.from),
+                toDisplay: this.formatSetpointTableTemperature(event.to),
+                deltaDisplay: this.formatSetpointTableDelta(
+                    typeof event.delta === 'number' && isFinite(event.delta) ? event.delta : null
+                ),
+                indoorTempDisplay: this.formatSetpointTableTemperature(event.indoorTemp),
+                displayUnit: this.temperatureUnit === 'F' ? '°F' : '°C',
                 source: event.source !== undefined && event.source !== null ? String(event.source) : '',
                 indoorTemp: typeof event.indoorTemp === 'number' && isFinite(event.indoorTemp) ? event.indoorTemp : null,
                 presenceAtEvent: event.presenceAtEvent !== undefined && event.presenceAtEvent !== null ? String(event.presenceAtEvent) : '',
-                actorMethod: actorInfo ? actorInfo.actorMethod : '',
-                actorTimeOfAction: actorInfo && actorInfo.timeOfAction !== null && actorInfo.timeOfAction !== undefined
-                    ? actorInfo.timeOfAction
-                    : null
-            });
+                actorMethod: matchedActorMethod || '',
+                actorTimeOfAction: matchedActorTimeOfAction,
+                provenanceKey: provenanceKey,
+                provenanceLabel: provenanceLabel,
+                actor: actor,
+                actorLabel: actorLabel,
+                method: method,
+                matchedTraitKey: matchedTraitKey,
+                isCurrentSnapshotRow: isCurrentSnapshotRow,
+                currentSnapshotLabel: currentSnapshotLabel,
+                holdContext: holdContext,
+                scheduleContext: scheduleContext,
+                ecoContext: ecoContext,
+                rcsContext: rcsContext
+            };
+            if (annotationHasData) annotationDataRows.add(row);
+            rows.push(row);
         });
 
         // Testable contract: plain serializable array, [] when nothing qualifies.
         this.renderedSetpointEventTable = rows;
+
+        try {
+            this.setpointTableLatestContext = this._buildLatestContextEntries(
+                this._resolveRowContextSources(traitContext, overlays),
+                rows,
+                contextTolerance
+            );
+        } catch (err) {
+            this.setpointTableLatestContext = [];
+        }
 
         try {
             if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
@@ -4168,6 +12622,7 @@ class NestDataViewer {
             } else {
                 tbody.innerHTML = '';
             }
+            this.updateSetpointEventTableUnitLabels();
 
             if (!rows.length) {
                 // Explicit empty-state row so the table never looks broken.
@@ -4179,7 +12634,16 @@ class NestDataViewer {
                 return;
             }
 
-            rows.forEach((row) => {
+            // Full exports can contain thousands of setpoint changes. The
+            // complete list stays on renderedSetpointEventTable (the
+            // testable/export contract), but paint only a bounded DOM slice so
+            // the page does not build a 200k-pixel, ~40k-node table and lock
+            // up layout/rasterization.
+            const MAX_SETPOINT_DOM_ROWS = 200;
+            const domRows = rows.length > MAX_SETPOINT_DOM_ROWS
+                ? rows.slice(0, MAX_SETPOINT_DOM_ROWS)
+                : rows;
+            domRows.forEach((row) => {
                 const tr = document.createElement('tr');
                 // Tag the row with its event timestamp so a later round can
                 // attach click-to-zoom without re-deriving it.
@@ -4190,17 +12654,44 @@ class NestDataViewer {
                 const cells = [
                     row.timeText,
                     row.field,
-                    `${row.from !== null ? row.from : '—'} → ${row.to !== null ? row.to : '—'}`,
-                    row.delta !== null
-                        ? `${row.delta >= 0 ? '+' : ''}${row.delta}`
-                        : '—',
+                    `${row.fromDisplay !== null ? row.fromDisplay : '—'} → ${row.toDisplay !== null ? row.toDisplay : '—'}`,
+                    row.deltaDisplay !== null ? row.deltaDisplay : '—',
                     row.source,
-                    row.indoorTemp !== null ? String(row.indoorTemp) : '—',
+                    row.indoorTempDisplay !== null ? row.indoorTempDisplay : '—',
                     row.presenceAtEvent,
-                    actorInfo
-                        ? (row.actorMethod + (row.actorTimeOfAction !== null && row.actorTimeOfAction !== undefined ? ` @ ${row.actorTimeOfAction}` : ''))
+                    (row.actorMethod || row.actorTimeOfAction)
+                        ? (row.actorMethod + (row.actorTimeOfAction ? ` @ ${row.actorTimeOfAction}` : ''))
                         : '—'
                 ];
+
+                // Optional trailing cells appended only when this row carries
+                // annotation/provenance or in-range context data. Unannotated
+                // rows keep exactly the original 8-cell contract.
+                if (annotationDataRows.has(row) && row.provenanceLabel) {
+                    cells.push(row.provenanceLabel);
+                }
+                if (row.isCurrentSnapshotRow && row.currentSnapshotLabel) {
+                    cells.push(row.currentSnapshotLabel);
+                }
+                const actorBits = [];
+                if (row.actorLabel) {
+                    actorBits.push(`actor: ${row.actorLabel}`);
+                } else if (typeof row.actor === 'string' && row.actor) {
+                    actorBits.push(`actor: ${row.actor}`);
+                } else if (row.actor !== null && row.actor !== undefined) {
+                    actorBits.push(`actor: ${String(row.actor)}`);
+                }
+                if (row.method !== null && row.method !== undefined && row.method !== '') {
+                    actorBits.push(`method: ${String(row.method)}`);
+                }
+                if (row.matchedTraitKey) {
+                    actorBits.push(`trait: ${row.matchedTraitKey}`);
+                }
+                if (actorBits.length) cells.push(actorBits.join(' | '));
+                if (row.holdContext) cells.push(row.holdContext);
+                if (row.scheduleContext) cells.push(row.scheduleContext);
+                if (row.ecoContext) cells.push(row.ecoContext);
+                if (row.rcsContext) cells.push(row.rcsContext);
 
                 cells.forEach((text) => {
                     const td = document.createElement('td');
@@ -4210,6 +12701,17 @@ class NestDataViewer {
 
                 tbody.appendChild(tr);
             });
+
+            if (rows.length > domRows.length) {
+                const noteTr = document.createElement('tr');
+                const noteTd = document.createElement('td');
+                noteTd.colSpan = 12;
+                noteTd.textContent = `Showing first ${domRows.length} of ${rows.length} setpoint events. Narrow the date range to see more.`;
+                noteTr.appendChild(noteTd);
+                if (typeof tbody.appendChild === 'function') {
+                    tbody.appendChild(noteTr);
+                }
+            }
         } catch (err) {
             // DOM may be unavailable (tests) — the rendered array above is
             // still the testable contract.
@@ -4334,6 +12836,16 @@ class NestDataViewer {
         this.renderPresenceEventTable(this.renderedChartExtras);
         this.renderSetpointEventTable(this.renderedChartExtras);
         this.redrawChartsWithDerivedExtras();
+        try {
+            this.renderTraitStatusPanels();
+        } catch (err) {
+            // Status panels must never break the derived-extras delivery.
+        }
+        try {
+            this.refreshInformationalPanels();
+        } catch (err) {
+            // Informational panels must never break the derived-extras delivery.
+        }
         return this.renderedChartExtras;
     }
 
@@ -4344,7 +12856,25 @@ class NestDataViewer {
         try {
             Object.values(this.charts || {}).forEach((chart) => {
                 try {
-                    if (chart && typeof chart.update === 'function') {
+                    if (!chart || typeof chart.update !== 'function') return;
+                    // Full-range 70k+ point charts are expensive to re-parse via
+                    // chart.update(); derived extras only affect draw plugins, so
+                    // repaint large charts directly without resyncing elements.
+                    let maxPoints = 0;
+                    try {
+                        const datasets = chart.data && Array.isArray(chart.data.datasets)
+                            ? chart.data.datasets : [];
+                        for (const ds of datasets) {
+                            if (ds && Array.isArray(ds.data) && ds.data.length > maxPoints) {
+                                maxPoints = ds.data.length;
+                            }
+                        }
+                    } catch (err) {
+                        maxPoints = 0;
+                    }
+                    if (maxPoints > 2000 && typeof chart.draw === 'function') {
+                        chart.draw();
+                    } else {
                         chart.update('none');
                     }
                 } catch (err) {
@@ -4356,7 +12886,358 @@ class NestDataViewer {
         }
     }
 
+    // Chart-local plugin for the latest-snapshot trait context overlays on
+    // the temperature chart. Every drawing primitive is feature-detected so
+    // stub/recording contexts in tests never throw, and every pixel position
+    // is clamped to the chart area (non-finite positions are skipped).
+    createTraitContextOverlayPlugin(overlays) {
+        const viewer = this;
+        const overlay = (overlays && typeof overlays === 'object') ? overlays : {};
+        return {
+            id: 'traitContextOverlays',
+            afterDraw: (chart) => {
+                try {
+                    if (!chart) return;
+                    const ctx = chart.ctx;
+                    const chartArea = chart.chartArea;
+                    if (!ctx || !chartArea) return;
+                    const scales = chart.scales || {};
+                    const yScale = scales.y || null;
+                    const xScale = scales.x || null;
+                    const hasFn = (obj, name) => !!obj && typeof obj[name] === 'function';
+                    const finite = (v) => typeof v === 'number' && isFinite(v);
+                    const numeric = (v) => {
+                        if (finite(v)) return v;
+                        if (typeof v === 'string' && v.trim() !== '') {
+                            const n = Number(v);
+                            if (isFinite(n)) return n;
+                        }
+                        return null;
+                    };
+                    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+                    const isOn = (elementId, fallback) => {
+                        try {
+                            if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') {
+                                return fallback !== false;
+                            }
+                            const el = document.getElementById(elementId);
+                            if (!el) return fallback !== false;
+                            return el.checked !== false;
+                        } catch (err) {
+                            return fallback !== false;
+                        }
+                    };
+                    const unit = (viewer && typeof viewer.temperatureUnit === 'string' && viewer.temperatureUnit)
+                        ? viewer.temperatureUnit : 'F';
+                    const formatValue = (value, displayValue) => {
+                        if (typeof displayValue === 'string' && displayValue) return displayValue;
+                        return finite(value) ? `${value.toFixed(1)}\u00b0${unit}` : '';
+                    };
+                    const drawLabel = (text, x, y, align, baseline, color) => {
+                        if (!text || !hasFn(ctx, 'fillText')) return;
+                        if (!finite(x) || !finite(y)) return;
+                        try {
+                            if (hasFn(ctx, 'save')) ctx.save();
+                            if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = color || '#333';
+                            if (!ctx.font) ctx.font = '11px sans-serif';
+                            ctx.textAlign = align || 'left';
+                            ctx.textBaseline = baseline || 'middle';
+                            ctx.fillText(text, x, y);
+                            if (hasFn(ctx, 'restore')) ctx.restore();
+                        } catch (err) {
+                            // Recording/stub contexts never break the chart.
+                        }
+                    };
+                    const canStroke = hasFn(ctx, 'beginPath') && hasFn(ctx, 'moveTo') &&
+                        hasFn(ctx, 'lineTo') && hasFn(ctx, 'stroke');
+                    const width = chartArea.right - chartArea.left;
+                    const height = chartArea.bottom - chartArea.top;
+
+                    // 1. Leaf comfort band (translucent fill between heat/cool).
+                    const comfortBand = overlay.comfortBand;
+                    if (comfortBand && typeof comfortBand === 'object' &&
+                        isOn('enableComfortBand', viewer ? viewer.showComfortBand : undefined)) {
+                        const heatVal = numeric(comfortBand.heat);
+                        const coolVal = numeric(comfortBand.cool);
+                        if (heatVal !== null && coolVal !== null &&
+                            hasFn(yScale, 'getPixelForValue') && hasFn(ctx, 'fillRect')) {
+                            const heatY = yScale.getPixelForValue(heatVal);
+                            const coolY = yScale.getPixelForValue(coolVal);
+                            if (finite(heatY) && finite(coolY)) {
+                                const top = clamp(Math.min(heatY, coolY), chartArea.top, chartArea.bottom);
+                                const bottom = clamp(Math.max(heatY, coolY), chartArea.top, chartArea.bottom);
+                                if (bottom > top && width > 0 && height > 0) {
+                                    try {
+                                        if (hasFn(ctx, 'save')) ctx.save();
+                                        if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = 'rgba(76, 175, 80, 0.12)';
+                                        ctx.fillRect(chartArea.left, top, width, bottom - top);
+                                        if (hasFn(ctx, 'restore')) ctx.restore();
+                                    } catch (err) {
+                                        // Ignore drawing failures on stub contexts.
+                                    }
+                                    drawLabel(
+                                        'Leaf comfort band (latest snapshot)',
+                                        clamp(chartArea.right - 6, chartArea.left, chartArea.right),
+                                        clamp(top + 8, chartArea.top, chartArea.bottom),
+                                        'right',
+                                        'top',
+                                        '#2e7d32'
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Eco threshold lines (dashed, toggleable, default on).
+                    if (Array.isArray(overlay.ecoThresholdLines) &&
+                        isOn('enableEcoThresholds', viewer ? viewer.showEcoThresholdLines : undefined) &&
+                        hasFn(yScale, 'getPixelForValue') && canStroke) {
+                        overlay.ecoThresholdLines.forEach((entry) => {
+                            if (!entry || typeof entry !== 'object') return;
+                            const value = numeric(entry.value);
+                            if (value === null) return;
+                            const py = yScale.getPixelForValue(value);
+                            if (!finite(py) || py < chartArea.top - 0.5 || py > chartArea.bottom + 0.5) return;
+                            const y = clamp(py, chartArea.top, chartArea.bottom);
+                            const color = entry.kind === 'heat' ? '#e67e22' : '#2980b9';
+                            try {
+                                if (hasFn(ctx, 'save')) ctx.save();
+                                if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([6, 4]);
+                                if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = color;
+                                if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1.5;
+                                ctx.beginPath();
+                                ctx.moveTo(chartArea.left, y);
+                                ctx.lineTo(chartArea.right, y);
+                                ctx.stroke();
+                            } catch (err) {
+                                // Ignore drawing failures on stub contexts.
+                            } finally {
+                                try {
+                                    if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([]);
+                                    if (hasFn(ctx, 'restore')) ctx.restore();
+                                } catch (err) {
+                                    // Dash reset is best-effort.
+                                }
+                            }
+                            const labelText = `Eco ${entry.kind || 'threshold'} ${formatValue(value, entry.displayValue)} (latest snapshot)`;
+                            drawLabel(
+                                labelText,
+                                clamp(chartArea.right - 6, chartArea.left, chartArea.right),
+                                clamp(y - 6, chartArea.top, chartArea.bottom),
+                                'right',
+                                'bottom',
+                                color
+                            );
+                        });
+                    }
+
+                    // 3. Target snapshot marker (latest-snapshot event, vertical).
+                    const marker = overlay.targetSnapshotMarker;
+                    if (marker && typeof marker === 'object' && finite(marker.timestampMs) &&
+                        hasFn(xScale, 'getPixelForValue') && canStroke) {
+                        const px = xScale.getPixelForValue(marker.timestampMs);
+                        if (finite(px) && px >= chartArea.left - 0.5 && px <= chartArea.right + 0.5) {
+                            const x = clamp(px, chartArea.left, chartArea.right);
+                            try {
+                                if (hasFn(ctx, 'save')) ctx.save();
+                                if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = '#8e44ad';
+                                if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 2;
+                                if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([4, 3]);
+                                ctx.beginPath();
+                                ctx.moveTo(x, chartArea.top);
+                                ctx.lineTo(x, chartArea.bottom);
+                                ctx.stroke();
+                            } catch (err) {
+                                // Ignore drawing failures on stub contexts.
+                            } finally {
+                                try {
+                                    if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([]);
+                                    if (hasFn(ctx, 'restore')) ctx.restore();
+                                } catch (err) {
+                                    // Dash reset is best-effort.
+                                }
+                            }
+                            let detail = '';
+                            if (marker.targets && typeof marker.targets === 'object') {
+                                const parts = [];
+                                const heat = numeric(marker.targets.heat);
+                                const cool = numeric(marker.targets.cool);
+                                if (heat !== null) parts.push(`heat ${heat}\u00b0${unit}`);
+                                if (cool !== null) parts.push(`cool ${cool}\u00b0${unit}`);
+                                if (parts.length > 0) detail = parts.join(', ');
+                            }
+                            if (!detail && typeof marker.actorLabel === 'string' && marker.actorLabel) {
+                                detail = marker.actorLabel;
+                            }
+                            const markerText = detail
+                                ? `Target snapshot (latest): ${detail}`
+                                : 'Target snapshot (latest)';
+                            drawLabel(
+                                markerText,
+                                clamp(x + 4, chartArea.left, chartArea.right),
+                                clamp(chartArea.top + 12, chartArea.top, chartArea.bottom),
+                                x > (chartArea.left + chartArea.right) / 2 ? 'right' : 'left',
+                                'top',
+                                '#8e44ad'
+                            );
+                        }
+                    }
+
+                    // 4. Remote sensor snapshot point (single, own timestamp).
+                    if (Array.isArray(overlay.remoteSensorPoints) && overlay.remoteSensorPoints.length > 0 &&
+                        hasFn(xScale, 'getPixelForValue') && hasFn(yScale, 'getPixelForValue') &&
+                        hasFn(ctx, 'beginPath') && hasFn(ctx, 'arc') && hasFn(ctx, 'fill')) {
+                        overlay.remoteSensorPoints.forEach((pt) => {
+                            if (!pt || typeof pt !== 'object') return;
+                            const pxValue = numeric(pt.timestampMs);
+                            const pyValue = numeric(pt.value);
+                            if (pxValue === null || pyValue === null) return;
+                            const px = xScale.getPixelForValue(pxValue);
+                            const py = yScale.getPixelForValue(pyValue);
+                            if (!finite(px) || !finite(py)) return;
+                            if (px < chartArea.left || px > chartArea.right ||
+                                py < chartArea.top || py > chartArea.bottom) return;
+                            try {
+                                if (hasFn(ctx, 'save')) ctx.save();
+                                if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = '#e91e63';
+                                ctx.beginPath();
+                                ctx.arc(px, py, 4, 0, Math.PI * 2);
+                                ctx.fill();
+                                if (hasFn(ctx, 'restore')) ctx.restore();
+                            } catch (err) {
+                                // Ignore drawing failures on stub contexts.
+                            }
+                            const alignRight = px > chartArea.left + width - 120;
+                            const remoteLabel = (typeof pt.label === 'string' && pt.label && /latest snapshot/i.test(pt.source || ''))
+                                ? `${pt.label} (latest snapshot)`
+                                : 'Remote sensor snapshot (latest snapshot)';
+                            drawLabel(
+                                remoteLabel,
+                                clamp(alignRight ? px - 6 : px + 6, chartArea.left, chartArea.right),
+                                clamp(py - 8, chartArea.top, chartArea.bottom),
+                                alignRight ? 'right' : 'left',
+                                'bottom',
+                                '#e91e63'
+                            );
+                        });
+                    }
+
+                    // 5. Eco time bands (range-clipped, explicit recorded Eco intervals).
+                    if (Array.isArray(overlay.ecoBands) && overlay.ecoBands.length > 0 &&
+                        hasFn(xScale, 'getPixelForValue') && hasFn(ctx, 'fillRect')) {
+                        overlay.ecoBands.forEach((band) => {
+                            if (!band || typeof band !== 'object') return;
+                            const startMs = numeric(band.startMs);
+                            const endMs = numeric(band.endMs);
+                            if (startMs === null || endMs === null || !finite(startMs) || !finite(endMs)) return;
+                            if (endMs <= startMs) return;
+                            let pxStart = xScale.getPixelForValue(startMs);
+                            let pxEnd = xScale.getPixelForValue(endMs);
+                            if (!finite(pxStart) || !finite(pxEnd)) return;
+                            if (pxEnd < pxStart) {
+                                const tmp = pxStart;
+                                pxStart = pxEnd;
+                                pxEnd = tmp;
+                            }
+                            // Range clip: skip bands fully outside the plot area.
+                            if (pxEnd <= chartArea.left || pxStart >= chartArea.right) return;
+                            const x0 = clamp(pxStart, chartArea.left, chartArea.right);
+                            const x1 = clamp(pxEnd, chartArea.left, chartArea.right);
+                            if (x1 - x0 < 0.5) return;
+                            const bandHeight = chartArea.bottom - chartArea.top;
+                            if (bandHeight <= 0) return;
+                            try {
+                                if (hasFn(ctx, 'save')) ctx.save();
+                                if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = 'rgba(142, 68, 173, 0.14)';
+                                ctx.fillRect(x0, chartArea.top, x1 - x0, bandHeight);
+                                if (canStroke) {
+                                    if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = '#8e44ad';
+                                    if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1;
+                                    if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([4, 3]);
+                                    ctx.beginPath();
+                                    ctx.moveTo(x0, chartArea.top);
+                                    ctx.lineTo(x0, chartArea.bottom);
+                                    ctx.stroke();
+                                    ctx.beginPath();
+                                    ctx.moveTo(x1, chartArea.top);
+                                    ctx.lineTo(x1, chartArea.bottom);
+                                    ctx.stroke();
+                                }
+                            } catch (err) {
+                                // Ignore drawing failures on stub contexts.
+                            } finally {
+                                try {
+                                    if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([]);
+                                    if (hasFn(ctx, 'restore')) ctx.restore();
+                                } catch (err) {
+                                    // Dash reset is best-effort.
+                                }
+                            }
+                            const bandLabel = (typeof band.label === 'string' && band.label)
+                                ? band.label : 'Eco';
+                            const provenance = (typeof band.provenance === 'string' && band.provenance)
+                                ? band.provenance : 'runtime inferred';
+                            drawLabel(
+                                `${bandLabel} (${provenance})`,
+                                clamp(x0 + 4, chartArea.left, chartArea.right),
+                                clamp(chartArea.top + 12, chartArea.top, chartArea.bottom),
+                                'left',
+                                'top',
+                                '#8e44ad'
+                            );
+                        });
+                    }
+
+                    // 6. Compact Eco state legend (latest snapshot).
+                    const eco = overlay.ecoOverlay;
+                    if (eco && typeof eco === 'object') {
+                        const stateText = (typeof eco.displayState === 'string' && eco.displayState)
+                            ? eco.displayState
+                            : ((eco.state !== null && eco.state !== undefined) ? String(eco.state) : 'Unknown');
+                        const reasonText = (typeof eco.reasonLabel === 'string' && eco.reasonLabel)
+                            ? eco.reasonLabel
+                            : ((eco.reason !== null && eco.reason !== undefined) ? String(eco.reason) : 'Unknown');
+                        const legend = `Eco ${stateText} - reason: ${reasonText} (latest snapshot)`;
+                        drawLabel(
+                            legend,
+                            clamp(chartArea.left + 6, chartArea.left, chartArea.right),
+                            clamp(chartArea.top + 12, chartArea.top, chartArea.bottom),
+                            'left',
+                            'top',
+                            '#333'
+                        );
+                    }
+                } catch (err) {
+                    // Overlay drawing is additive-only; never break the chart.
+                }
+            }
+        };
+    }
+
+    // Chart.js allocates an element per data point, so plotting a full
+    // multi-year Takeout export (tens of thousands of 15-minute records across
+    // many datasets) can lock up the tab and crash it. Keep chart rendering
+    // bounded for overview ranges; stats, events, filters and diagnostics
+    // continue to use the full records. Narrow ranges (Last 24h, a selected
+    // week, etc.) are unaffected because they fall under the limit.
+    _limitChartSeriesPoints(points, maxPoints) {
+        const limit = (typeof maxPoints === 'number' && isFinite(maxPoints) && maxPoints >= 2)
+            ? Math.floor(maxPoints) : 800;
+        if (!Array.isArray(points) || points.length <= limit) return points;
+        const stride = Math.ceil(points.length / limit);
+        const sampled = [];
+        for (let i = 0; i < points.length; i += stride) {
+            sampled.push(points[i]);
+        }
+        const last = points[points.length - 1];
+        if (sampled.length === 0 || sampled[sampled.length - 1] !== last) {
+            sampled.push(last);
+        }
+        return sampled;
+    }
+
     createTemperatureChart(timeSeriesData) {
+        if (timeSeriesData.length > 5000) timeSeriesData = this._limitChartSeriesPoints(timeSeriesData);
         const enableHotThreshold = document.getElementById('enableHotThreshold').checked;
         const hotThresholdInput = document.getElementById('hotThreshold').value;
         const hotThresholdValue = parseFloat(hotThresholdInput) || 75;
@@ -4461,13 +13342,68 @@ class NestDataViewer {
             });
         }
 
+        // Trait-context overlays (latest snapshot). Built ONLY from the pure
+        // PresenceUtils.buildTraitChartOverlays helper; any missing piece
+        // degrades to "no overlays", keeping today's plugin list unchanged.
+        let traitContextOverlayPlugin = null;
+        try {
+            const utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                let traitContext = {};
+                try {
+                    const extras = (typeof this.getFilteredChartExtras === 'function')
+                        ? this.getFilteredChartExtras() : null;
+                    if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                        !Array.isArray(extras.traitContext)) {
+                        traitContext = extras.traitContext;
+                    }
+                } catch (err) {
+                    traitContext = {};
+                }
+                const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                    ? this.activeDateRange : null;
+                const rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                    ? activeRange.startMs : undefined;
+                const rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                    ? activeRange.endMs : undefined;
+                const overlays = utils.buildTraitChartOverlays(traitContext, {
+                    chart: 'temperature',
+                    rangeStart,
+                    rangeEnd
+                });
+                const hasOverlayPayload = !!overlays && typeof overlays === 'object' && (
+                    (Array.isArray(overlays.ecoThresholdLines) && overlays.ecoThresholdLines.length > 0) ||
+                    (Array.isArray(overlays.remoteSensorPoints) && overlays.remoteSensorPoints.length > 0) ||
+                    (Array.isArray(overlays.ecoBands) && overlays.ecoBands.length > 0) ||
+                    !!overlays.targetSnapshotMarker ||
+                    !!overlays.comfortBand ||
+                    !!overlays.ecoOverlay
+                );
+                if (hasOverlayPayload) {
+                    traitContextOverlayPlugin = this.createTraitContextOverlayPlugin(overlays);
+                }
+            }
+        } catch (err) {
+            traitContextOverlayPlugin = null;
+        }
+
+        const chartPlugins = [
+            temperatureBackgroundPlugin,
+            this.createAnomalyMarkerPlugin(),
+            ...this.getDerivedExtrasPlugins()
+        ];
+        if (traitContextOverlayPlugin) {
+            // Appended last so existing plugin ordering/indices are unchanged.
+            chartPlugins.push(traitContextOverlayPlugin);
+        }
+
         this.charts.temperature = new Chart(document.getElementById('temperatureChart'), {
             type: 'line',
             data: {
                 datasets
             },
             options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
-            plugins: [temperatureBackgroundPlugin, this.createAnomalyMarkerPlugin(), ...this.getDerivedExtrasPlugins()]
+            plugins: chartPlugins
         });
 
         // Append the presence-state line to this chart's tooltip callbacks
@@ -4496,7 +13432,603 @@ class NestDataViewer {
         this.createTargetChart(this.getFilteredTimeSeriesData());
     }
 
+    // Chart-local plugin for the latest-snapshot trait context overlays on
+    // the target chart: Hold line, Eco cool/heat lines, distinct Eco away
+    // shading, tolerance-matched setpoint actor labels and the in-range
+    // preconditioning annotation. Every payload is optional; nothing is drawn
+    // unless the pure overlay helper returned a non-null descriptor. All
+    // drawing is clamped to chartArea, feature-detected, and wrapped so stub
+    // contexts never throw. The filtered extras are only read, never mutated.
+    createTargetTraitContextOverlayPlugin(overlays) {
+        const viewer = this;
+        const overlay = (overlays && typeof overlays === 'object') ? overlays : {};
+        return {
+            id: 'traitContextOverlays',
+            afterDraw: (chart) => {
+                try {
+                    if (!chart) return;
+                    const ctx = chart.ctx;
+                    const chartArea = chart.chartArea;
+                    if (!ctx || !chartArea) return;
+                    const scales = chart.scales || {};
+                    const yScale = scales.y || null;
+                    const xScale = scales.x || null;
+                    const hasFn = (obj, name) => !!obj && typeof obj[name] === 'function';
+                    const finite = (v) => typeof v === 'number' && isFinite(v);
+                    const numeric = (v) => {
+                        if (finite(v)) return v;
+                        if (typeof v === 'string' && v.trim() !== '') {
+                            const n = Number(v);
+                            if (isFinite(n)) return n;
+                        }
+                        return null;
+                    };
+                    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+                    const unit = (viewer && typeof viewer.temperatureUnit === 'string' && viewer.temperatureUnit)
+                        ? viewer.temperatureUnit : 'F';
+                    const formatValue = (value, displayValue) => {
+                        if (typeof displayValue === 'string' && displayValue) return displayValue;
+                        return finite(value) ? `${value.toFixed(1)}\u00b0${unit}` : '';
+                    };
+                    const drawLabel = (text, x, y, align, baseline, color) => {
+                        if (!text || !hasFn(ctx, 'fillText')) return;
+                        if (!finite(x) || !finite(y)) return;
+                        try {
+                            if (hasFn(ctx, 'save')) ctx.save();
+                            if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = color || '#333';
+                            if (!ctx.font) ctx.font = '11px sans-serif';
+                            ctx.textAlign = align || 'left';
+                            ctx.textBaseline = baseline || 'middle';
+                            ctx.fillText(text, x, y);
+                            if (hasFn(ctx, 'restore')) ctx.restore();
+                        } catch (err) {
+                            // Recording/stub contexts never break the chart.
+                        }
+                    };
+                    const canStroke = hasFn(ctx, 'beginPath') && hasFn(ctx, 'moveTo') &&
+                        hasFn(ctx, 'lineTo') && hasFn(ctx, 'stroke');
+                    const drawHorizontalLine = (yValue, color, dash, labelText) => {
+                        if (!hasFn(yScale, 'getPixelForValue') || !canStroke) return;
+                        const py = yScale.getPixelForValue(yValue);
+                        if (!finite(py)) return;
+                        const y = clamp(py, chartArea.top, chartArea.bottom);
+                        try {
+                            if (hasFn(ctx, 'save')) ctx.save();
+                            if (hasFn(ctx, 'setLineDash')) ctx.setLineDash(dash);
+                            if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = color;
+                            if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1.5;
+                            ctx.beginPath();
+                            ctx.moveTo(chartArea.left, y);
+                            ctx.lineTo(chartArea.right, y);
+                            ctx.stroke();
+                        } catch (err) {
+                            // Ignore drawing failures on stub contexts.
+                        } finally {
+                            try {
+                                if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([]);
+                                if (hasFn(ctx, 'restore')) ctx.restore();
+                            } catch (err) {
+                                // Dash reset is best-effort.
+                            }
+                        }
+                        drawLabel(
+                            labelText,
+                            clamp(chartArea.right - 6, chartArea.left, chartArea.right),
+                            clamp(y - 6, chartArea.top, chartArea.bottom),
+                            'right',
+                            'bottom',
+                            color
+                        );
+                    };
+                    const drawVerticalLine = (px, color, dash) => {
+                        const x = clamp(px, chartArea.left, chartArea.right);
+                        try {
+                            if (hasFn(ctx, 'save')) ctx.save();
+                            if (hasFn(ctx, 'setLineDash')) ctx.setLineDash(dash);
+                            if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = color;
+                            if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1.5;
+                            ctx.beginPath();
+                            ctx.moveTo(x, chartArea.top);
+                            ctx.lineTo(x, chartArea.bottom);
+                            ctx.stroke();
+                        } catch (err) {
+                            // Ignore drawing failures on stub contexts.
+                        } finally {
+                            try {
+                                if (hasFn(ctx, 'setLineDash')) ctx.setLineDash([]);
+                                if (hasFn(ctx, 'restore')) ctx.restore();
+                            } catch (err) {
+                                // Dash reset is best-effort.
+                            }
+                        }
+                        return x;
+                    };
+
+                    // Read the filtered extras defensively; only ever read.
+                    let extras = null;
+                    try {
+                        extras = (viewer && typeof viewer.getFilteredChartExtras === 'function')
+                            ? viewer.getFilteredChartExtras() : null;
+                    } catch (err) {
+                        extras = null;
+                    }
+
+                    // 1. Hold context line (latest snapshot).
+                    const hold = overlay.holdContext;
+                    if (hold && typeof hold === 'object') {
+                        const holdTarget = numeric(hold.holdTarget);
+                        if (holdTarget !== null) {
+                            const actorCandidate = (typeof hold.initiatedBy === 'string' && hold.initiatedBy)
+                                ? hold.initiatedBy
+                                : ((hold.initiatedBy && typeof hold.initiatedBy === 'object' &&
+                                    typeof hold.initiatedBy.displayName === 'string' && hold.initiatedBy.displayName)
+                                    ? hold.initiatedBy.displayName
+                                    : ((typeof hold.actorLabel === 'string' && hold.actorLabel)
+                                        ? hold.actorLabel : 'Unknown'));
+                            const targetText = finite(hold.holdTarget)
+                                ? String(hold.holdTarget)
+                                : (typeof hold.holdTarget === 'string' && hold.holdTarget ? hold.holdTarget : String(holdTarget));
+                            drawHorizontalLine(
+                                holdTarget,
+                                '#d35400',
+                                [8, 4],
+                                `Hold (latest snapshot): ${targetText} \u2014 ${actorCandidate}`
+                            );
+                        }
+                    }
+
+                    // 2. Eco cool/heat lines + distinct Eco away shade.
+                    const ecoOverlay = overlay.ecoOverlay;
+                    if (ecoOverlay && typeof ecoOverlay === 'object') {
+                        const ecoCool = numeric(ecoOverlay.coolTemp);
+                        if (ecoCool !== null) {
+                            drawHorizontalLine(
+                                ecoCool,
+                                '#2980b9',
+                                [6, 4],
+                                `Eco cool ${formatValue(ecoCool, ecoOverlay.coolDisplayValue)} (latest snapshot)`
+                            );
+                        }
+                        const ecoHeat = numeric(ecoOverlay.heatTemp);
+                        if (ecoHeat !== null) {
+                            drawHorizontalLine(
+                                ecoHeat,
+                                '#e67e22',
+                                [6, 4],
+                                `Eco heat ${formatValue(ecoHeat, ecoOverlay.heatDisplayValue)} (latest snapshot)`
+                            );
+                        }
+
+                        if (extras && hasFn(xScale, 'getPixelForValue') && hasFn(ctx, 'fillRect')) {
+                            const spans = [];
+                            if (Array.isArray(extras.presenceSpans)) {
+                                extras.presenceSpans.forEach((s) => { if (s && typeof s === 'object') spans.push(s); });
+                            }
+                            if (Array.isArray(extras.exactPresenceSpans)) {
+                                extras.exactPresenceSpans.forEach((s) => { if (s && typeof s === 'object') spans.push(s); });
+                            }
+                            const isEcoSpan = (span) => {
+                                if (!span || typeof span !== 'object') return false;
+                                const candidates = [span.changeReason, span.changeReasonLabel, span.reason, span.reasonLabel];
+                                return candidates.some(isExplicitEcoReason);
+                            };
+                            const isAwaySpan = (span) => {
+                                if (typeof span.state === 'string' && /away/i.test(span.state)) return true;
+                                return span.awayClass === 'manual' || span.awayClass === 'auto';
+                            };
+                            const viewMin = finite(xScale.min) ? xScale.min : null;
+                            const viewMax = finite(xScale.max) ? xScale.max : null;
+                            let ecoAwayDrawn = false;
+                            spans.forEach((span) => {
+                                if (!isEcoSpan(span) || !isAwaySpan(span)) return;
+                                let startMs = numeric(span.startMs);
+                                let endMs = numeric(span.endMs);
+                                if (startMs === null || endMs === null) return;
+                                if (viewMin !== null) startMs = Math.max(startMs, viewMin);
+                                if (viewMax !== null) endMs = Math.min(endMs, viewMax);
+                                if (endMs <= startMs) return;
+                                const startPx = xScale.getPixelForValue(startMs);
+                                const endPx = xScale.getPixelForValue(endMs);
+                                if (!finite(startPx) || !finite(endPx)) return;
+                                const left = clamp(Math.min(startPx, endPx), chartArea.left, chartArea.right);
+                                const right = clamp(Math.max(startPx, endPx), chartArea.left, chartArea.right);
+                                if (right <= left) return;
+                                try {
+                                    if (hasFn(ctx, 'save')) ctx.save();
+                                    if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = 'rgba(155, 89, 182, 0.18)';
+                                    ctx.fillRect(left, chartArea.top, right - left, chartArea.bottom - chartArea.top);
+                                    if (hasFn(ctx, 'restore')) ctx.restore();
+                                    ecoAwayDrawn = true;
+                                } catch (err) {
+                                    // Ignore drawing failures on stub contexts.
+                                }
+                            });
+                            if (ecoAwayDrawn) {
+                                drawLabel(
+                                    'Eco away (latest snapshot)',
+                                    clamp(chartArea.left + 6, chartArea.left, chartArea.right),
+                                    clamp(chartArea.bottom - 12, chartArea.top, chartArea.bottom),
+                                    'left',
+                                    'bottom',
+                                    '#8e44ad'
+                                );
+                            }
+                        }
+                    }
+
+                    // 3. Actor attribution ONLY for tolerance-matched setpoint
+                    // events (annotations are index-aligned with setpointEvents;
+                    // unmatched annotations carry null actor/actorLabel).
+                    if (extras && Array.isArray(extras.setpointEvents) &&
+                        Array.isArray(extras.setpointEventAnnotations)) {
+                        const events = extras.setpointEvents;
+                        const annotations = extras.setpointEventAnnotations;
+                        const count = Math.min(events.length, annotations.length);
+                        for (let i = 0; i < count; i++) {
+                            const annotation = annotations[i];
+                            if (!annotation || typeof annotation !== 'object') continue;
+                            let actorText = null;
+                            if (typeof annotation.actorLabel === 'string' && annotation.actorLabel) {
+                                actorText = annotation.actorLabel;
+                            } else if (typeof annotation.actor === 'string' && annotation.actor) {
+                                actorText = annotation.actor;
+                            }
+                            if (!actorText) continue;
+                            const event = events[i];
+                            if (!event || typeof event !== 'object') continue;
+                            let tsMs = null;
+                            if (viewer && typeof viewer.getSetpointEventTimestampMs === 'function') {
+                                try {
+                                    tsMs = viewer.getSetpointEventTimestampMs(event);
+                                } catch (err) {
+                                    tsMs = null;
+                                }
+                            }
+                            if (!finite(tsMs)) {
+                                tsMs = numeric(event.timestampMs);
+                            }
+                            if (!finite(tsMs) && typeof event.timestamp === 'string' && event.timestamp) {
+                                const parsed = Date.parse(event.timestamp);
+                                if (!isNaN(parsed)) tsMs = parsed;
+                            }
+                            if (!finite(tsMs)) tsMs = numeric(event.x);
+                            if (!finite(tsMs) || !hasFn(xScale, 'getPixelForValue')) continue;
+                            const px = xScale.getPixelForValue(tsMs);
+                            if (!finite(px) || px < chartArea.left - 0.5 || px > chartArea.right + 0.5) continue;
+                            const x = clamp(px, chartArea.left, chartArea.right);
+                            const alignRight = x > (chartArea.left + chartArea.right) / 2;
+                            drawLabel(
+                                actorText,
+                                clamp(alignRight ? x - 6 : x + 6, chartArea.left, chartArea.right),
+                                clamp(chartArea.top + 24, chartArea.top, chartArea.bottom),
+                                alignRight ? 'right' : 'left',
+                                'top',
+                                '#2c3e50'
+                            );
+                        }
+                    }
+
+                    // 4. In-range preconditioning annotation (latest snapshot).
+                    const precond = overlay.preconditioningAnnotation;
+                    if (precond && typeof precond === 'object') {
+                        const tsMs = numeric(precond.timestampMs);
+                        if (tsMs !== null && hasFn(xScale, 'getPixelForValue') && canStroke) {
+                            const px = xScale.getPixelForValue(tsMs);
+                            if (finite(px) && px >= chartArea.left - 0.5 && px <= chartArea.right + 0.5) {
+                                const x = drawVerticalLine(px, '#8e44ad', [4, 3]);
+                                const stateText = (precond.state !== null && precond.state !== undefined)
+                                    ? String(precond.state) : 'Unknown';
+                                drawLabel(
+                                    `Preconditioning (latest snapshot): ${stateText}`,
+                                    clamp(x + 4, chartArea.left, chartArea.right),
+                                    clamp(chartArea.top + 40, chartArea.top, chartArea.bottom),
+                                    x > (chartArea.left + chartArea.right) / 2 ? 'right' : 'left',
+                                    'top',
+                                    '#8e44ad'
+                                );
+                            }
+                        }
+                    }
+                } catch (err) {
+                    // Overlay drawing is additive-only; never break the chart.
+                }
+            }
+        };
+    }
+
+    // Extract in-range { x, y } points from the optional latest-snapshot
+    // weekly schedule layer. Accepts the common entry shapes (flat entry,
+    // array, or day/group map of arrays) and never mutates the layer.
+    _buildWeeklyScheduleSnapshotPoints(layer, rangeStart, rangeEnd) {
+        const points = [];
+        try {
+            if (!layer || typeof layer !== 'object') return points;
+            const raw = layer.schedule;
+            // Weekday name map. Numbers follow the cron/Nest convention:
+            // 0 and 7 both mean Sunday, 1..6 mean Monday..Saturday (identical
+            // under cron 0=Sun and ISO-8601 1=Mon, so 1=Monday payloads are
+            // unambiguous; only 0/7 need normalizing to Sunday).
+            const dayNameMap = {
+                sun: 0, sunday: 0, u: 0,
+                mon: 1, monday: 1, m: 1,
+                tue: 2, tues: 2, tuesday: 2, t: 2,
+                wed: 3, weds: 3, wednesday: 3, w: 3,
+                thu: 4, thur: 4, thurs: 4, thursday: 4, r: 4,
+                fri: 5, friday: 5, f: 5,
+                sat: 6, saturday: 6
+            };
+            const parseWeekdayValue = (v) => {
+                if (typeof v === 'number' && isFinite(v)) {
+                    const n = Math.trunc(v);
+                    if (n === 7) return 0;
+                    return (n >= 0 && n <= 6) ? n : null;
+                }
+                if (typeof v === 'string') {
+                    const s = v.trim().toLowerCase();
+                    if (!s) return null;
+                    if (/^\d+$/.test(s)) return parseWeekdayValue(Number(s));
+                    if (Object.prototype.hasOwnProperty.call(dayNameMap, s)) return dayNameMap[s];
+                }
+                return null;
+            };
+            const parseWeekdayKey = (key) => {
+                if (typeof key !== 'string' && typeof key !== 'number') return null;
+                const s = String(key).trim().toLowerCase();
+                if (!s) return null;
+                if (/^\d+$/.test(s)) return parseWeekdayValue(Number(s));
+                return Object.prototype.hasOwnProperty.call(dayNameMap, s) ? dayNameMap[s] : null;
+            };
+            const entries = [];
+            const addEntry = (entry, dayHint) => {
+                if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+                    entries.push({ entry, dayHint: (dayHint === undefined ? null : dayHint) });
+                }
+            };
+            if (Array.isArray(raw)) {
+                raw.forEach((e) => addEntry(e, null));
+            } else if (raw && typeof raw === 'object') {
+                if (Array.isArray(raw.entries)) raw.entries.forEach((e) => addEntry(e, null));
+                else if (Array.isArray(raw.schedule)) raw.schedule.forEach((e) => addEntry(e, null));
+                else {
+                    const entryKeys = ['timestampMs', 'startMs', 'timestamp', 'start', 'x', 'time', 'cool', 'heat',
+                        'coolingTarget', 'heatingTarget', 'y', 'target', 'value'];
+                    if (entryKeys.some((k) => raw[k] !== undefined && raw[k] !== null)) {
+                        addEntry(raw, null);
+                    } else {
+                        Object.keys(raw).forEach((k) => {
+                            const v = raw[k];
+                            const keyDay = parseWeekdayKey(k);
+                            // A weekday-named/numbered key scopes its nested
+                            // entries to that day without changing the existing
+                            // generic object-key fallback for other keys.
+                            const dayHint = keyDay === null ? null : [keyDay];
+                            if (Array.isArray(v)) v.forEach((e) => addEntry(e, dayHint));
+                            else if (v && typeof v === 'object' && !Array.isArray(v)) addEntry(v, dayHint);
+                        });
+                    }
+                }
+            }
+            const num = (v) => {
+                if (typeof v === 'number' && isFinite(v)) return v;
+                if (typeof v === 'string' && v.trim() !== '') {
+                    const n = Number(v);
+                    if (isFinite(n)) return n;
+                }
+                return null;
+            };
+            const readTime = (entry, keys) => {
+                for (const key of keys) {
+                    const v = entry[key];
+                    if (v === undefined || v === null) continue;
+                    const n = num(v);
+                    if (n !== null) return n;
+                    if (typeof v === 'string') {
+                        const parsed = Date.parse(v);
+                        if (!isNaN(parsed)) return parsed;
+                    }
+                }
+                return null;
+            };
+            const readValue = (obj, keys) => {
+                if (!obj || typeof obj !== 'object') return null;
+                for (const key of keys) {
+                    const n = num(obj[key]);
+                    if (n !== null) return n;
+                }
+                return null;
+            };
+            const coolKeys = ['coolingTarget', 'coolTemp', 'coolTarget', 'cooling_target', 'cool',
+                'targetCool', 'targetCooling', 'coolSetpoint', 'coolSetPoint'];
+            const heatKeys = ['heatingTarget', 'heatTemp', 'heatTarget', 'heating_target', 'heat',
+                'targetHeat', 'targetHeating', 'heatSetpoint', 'heatSetPoint'];
+            // Recurring weekly-schedule support: parse local clock times and
+            // weekday lists, then expand them across the visible range in the
+            // thermostat timezone using the shared zoned-time helpers.
+            const parseClockTime = (v) => {
+                if (v === undefined || v === null) return null;
+                if (typeof v === 'string') {
+                    const s = v.trim();
+                    if (!s) return null;
+                    const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+                    if (!m) return null;
+                    const hh = Number(m[1]);
+                    const mi = Number(m[2]);
+                    const ss = m[3] ? Number(m[3]) : 0;
+                    if (hh > 23 || mi > 59 || ss > 59) return null;
+                    return { hour: hh, minute: mi, second: ss };
+                }
+                if (typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= 0 && v < 1440) {
+                    return { hour: Math.floor(v / 60), minute: v % 60, second: 0 };
+                }
+                if (v && typeof v === 'object' && !Array.isArray(v)) {
+                    const mins = num(v.minutesOfDay !== undefined ? v.minutesOfDay : v.minutes_of_day);
+                    if (mins !== null && Math.floor(mins) === mins && mins >= 0 && mins < 1440) {
+                        return { hour: Math.floor(mins / 60), minute: mins % 60, second: 0 };
+                    }
+                    const hh = num(v.hour !== undefined ? v.hour : v.hours);
+                    const mi = num(v.minute !== undefined ? v.minute : v.minutes);
+                    if (hh !== null && mi !== null && hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59) {
+                        const ss = num(v.second !== undefined ? v.second : v.seconds);
+                        return {
+                            hour: Math.trunc(hh),
+                            minute: Math.trunc(mi),
+                            second: (ss !== null && ss >= 0 && ss <= 59) ? Math.trunc(ss) : 0
+                        };
+                    }
+                }
+                return null;
+            };
+            const clockKeys = ['time', 'startTime', 'start_time', 'start', 'localTime', 'local_time', 'clock'];
+            const readClockTime = (entry) => {
+                for (const key of clockKeys) {
+                    const parsed = parseClockTime(entry[key]);
+                    if (parsed !== null) return parsed;
+                }
+                return null;
+            };
+            const weekdayKeys = ['days_of_week', 'daysOfWeek', 'day_of_week', 'dayOfWeek', 'day', 'days', 'weekdays'];
+            const readWeekdays = (entry, dayHint) => {
+                for (const key of weekdayKeys) {
+                    const v = entry[key];
+                    if (v === undefined || v === null) continue;
+                    const list = Array.isArray(v)
+                        ? v
+                        : (typeof v === 'string' && v.indexOf(',') >= 0 ? v.split(',') : [v]);
+                    const out = [];
+                    for (const item of list) {
+                        const d = parseWeekdayValue(item);
+                        if (d !== null && out.indexOf(d) === -1) out.push(d);
+                    }
+                    if (out.length > 0) return out;
+                }
+                if (Array.isArray(dayHint) && dayHint.length > 0) return dayHint.slice();
+                return null; // missing/unparseable weekday list => every day
+            };
+            const resolveScheduleTimeZone = () => {
+                const candidates = [];
+                candidates.push(this.timeZone);
+                candidates.push(this.timezone);
+                candidates.push(this.time_zone);
+                if (typeof this.getTimeZone === 'function') {
+                    try { candidates.push(this.getTimeZone()); } catch (err) { /* ignore */ }
+                }
+                if (this.data && this.data[0]) candidates.push(this.data[0].time_zone);
+                candidates.push('UTC');
+                for (const c of candidates) {
+                    if (typeof c !== 'string' || !c) continue;
+                    try {
+                        new Intl.DateTimeFormat('en-US', { timeZone: c });
+                        return c;
+                    } catch (err) { /* try next candidate */ }
+                }
+                return 'UTC';
+            };
+            const tz = resolveScheduleTimeZone();
+            const wallToEpochMs = (year, month, day, clock) => {
+                const naive = Date.UTC(year, month - 1, day, clock.hour, clock.minute, clock.second);
+                const offset1 = getZoneOffsetMs(naive, tz);
+                let ts = naive - offset1;
+                const offset2 = getZoneOffsetMs(ts, tz);
+                if (offset2 !== offset1) ts = naive - offset2;
+                return ts;
+            };
+            const seen = new Set();
+            const pushPoint = (x, y, scheduleKind) => {
+                const key = x + '|' + y + '|' + (scheduleKind || '');
+                if (seen.has(key)) return;
+                seen.add(key);
+                const point = { x, y };
+                if (scheduleKind) point.scheduleKind = scheduleKind;
+                points.push(point);
+            };
+            const MAX_EXPANDED_POINTS = 2000;
+            const MAX_EXPANDED_DAYS = 400;
+            entries.forEach(({ entry, dayHint }) => {
+                const x = readTime(entry, ['timestampMs', 'startMs', 'timestamp', 'start', 'startTime', 'x', 'time', 'date']);
+
+                // Recurring weekly entry: expand local clock times across the
+                // finite visible range in the thermostat timezone.
+                if (x === null) {
+                    const clock = readClockTime(entry);
+                    if (clock === null) return;
+                    if (typeof rangeStart !== 'number' || !isFinite(rangeStart) ||
+                        typeof rangeEnd !== 'number' || !isFinite(rangeEnd)) {
+                        return;
+                    }
+                    const weekdays = readWeekdays(entry, dayHint);
+                    const targets = (entry.targets && typeof entry.targets === 'object') ? entry.targets : null;
+                    const explicit = readValue(entry, ['y', 'value', 'target', 'temp', 'temperature']);
+                    const coolVal = readValue(entry, coolKeys) !== null
+                        ? readValue(entry, coolKeys) : readValue(targets, coolKeys);
+                    const heatVal = readValue(entry, heatKeys) !== null
+                        ? readValue(entry, heatKeys) : readValue(targets, heatKeys);
+                    if (explicit === null && coolVal === null && heatVal === null) return;
+                    const emitAt = (ts) => {
+                        if (explicit !== null) {
+                            pushPoint(ts, explicit, null);
+                            return;
+                        }
+                        if (coolVal !== null) pushPoint(ts, coolVal, 'cool');
+                        if (heatVal !== null) pushPoint(ts, heatVal, 'heat');
+                    };
+                    let startParts;
+                    let endParts;
+                    try {
+                        startParts = getZonedParts(rangeStart, tz);
+                        endParts = getZonedParts(rangeEnd, tz);
+                    } catch (err) {
+                        return;
+                    }
+                    let dayUTC = Date.UTC(startParts.year, startParts.month - 1, startParts.day);
+                    const endDayUTC = Date.UTC(endParts.year, endParts.month - 1, endParts.day);
+                    const allowEveryDay = weekdays === null;
+                    let scannedDays = 0;
+                    while (dayUTC <= endDayUTC && scannedDays < MAX_EXPANDED_DAYS &&
+                        points.length < MAX_EXPANDED_POINTS) {
+                        scannedDays += 1;
+                        const dt = new Date(dayUTC);
+                        const dow = dt.getUTCDay();
+                        if (allowEveryDay || weekdays.indexOf(dow) !== -1) {
+                            const ts = wallToEpochMs(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate(), clock);
+                            if (ts >= rangeStart && ts <= rangeEnd) emitAt(ts);
+                        }
+                        dayUTC += 86400000;
+                    }
+                    return;
+                }
+
+                const endMs = readTime(entry, ['endMs', 'endTimestamp', 'end']);
+                if (typeof rangeStart === 'number' && isFinite(rangeStart)) {
+                    if (endMs !== null) {
+                        if (endMs < rangeStart) return;
+                    } else if (x < rangeStart) {
+                        return;
+                    }
+                }
+                if (typeof rangeEnd === 'number' && isFinite(rangeEnd) && x > rangeEnd) return;
+
+                const explicit = readValue(entry, ['y', 'value', 'target', 'temp', 'temperature']);
+                if (explicit !== null) {
+                    points.push({ x, y: explicit });
+                    return;
+                }
+                const targets = (entry.targets && typeof entry.targets === 'object') ? entry.targets : null;
+                const coolVal = readValue(entry, coolKeys) !== null
+                    ? readValue(entry, coolKeys) : readValue(targets, coolKeys);
+                const heatVal = readValue(entry, heatKeys) !== null
+                    ? readValue(entry, heatKeys) : readValue(targets, heatKeys);
+                if (coolVal !== null) points.push({ x, y: coolVal, scheduleKind: 'cool' });
+                if (heatVal !== null) points.push({ x, y: heatVal, scheduleKind: 'heat' });
+            });
+            points.sort((a, b) => a.x - b.x);
+        } catch (err) {
+            // Malformed schedule shapes degrade to "no latest snapshot layer".
+        }
+        return points;
+    }
+
     createTargetChart(timeSeriesData) {
+        if (timeSeriesData.length > 5000) timeSeriesData = this._limitChartSeriesPoints(timeSeriesData);
         // Pre-process data to avoid mapping during chart creation. Each point
         // carries its presence state so the tooltip can show it.
         const indoorTempData = [];
@@ -4504,6 +14036,39 @@ class NestDataViewer {
         const heatingTargetData = [];
         const schedCoolingTargetData = [];
         const schedHeatingTargetData = [];
+
+        // Visible range for latest-snapshot gating: the active date range when
+        // present, otherwise the full extent of the plotted data.
+        let visibleStart;
+        let visibleEnd;
+        try {
+            const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs)) {
+                visibleStart = activeRange.startMs;
+            }
+            if (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs)) {
+                visibleEnd = activeRange.endMs;
+            }
+            const toMs = (x) => {
+                if (typeof x === 'number' && isFinite(x)) return x;
+                if (typeof x === 'string' && x) {
+                    const parsed = Date.parse(x);
+                    return isNaN(parsed) ? null : parsed;
+                }
+                if (x instanceof Date && !isNaN(x.getTime())) return x.getTime();
+                return null;
+            };
+            for (let i = 0; i < timeSeriesData.length; i++) {
+                const ms = toMs(timeSeriesData[i] ? timeSeriesData[i].x : null);
+                if (ms === null) continue;
+                if (visibleStart === undefined || ms < visibleStart) visibleStart = ms;
+                if (visibleEnd === undefined || ms > visibleEnd) visibleEnd = ms;
+            }
+        } catch (err) {
+            visibleStart = undefined;
+            visibleEnd = undefined;
+        }
         
         for (let i = 0; i < timeSeriesData.length; i++) {
             const d = timeSeriesData[i];
@@ -4585,6 +14150,92 @@ class NestDataViewer {
             });
         }
         
+        // Latest-snapshot trait-context overlays. Built ONLY from the pure
+        // PresenceUtils.buildTraitChartOverlays helper; any missing piece
+        // degrades to "no overlays", keeping today's datasets/plugins intact.
+        let traitContextOverlays = null;
+        try {
+            const utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                let traitContext = {};
+                try {
+                    const extras = (typeof this.getFilteredChartExtras === 'function')
+                        ? this.getFilteredChartExtras() : null;
+                    if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                        !Array.isArray(extras.traitContext)) {
+                        traitContext = extras.traitContext;
+                    }
+                } catch (err) {
+                    traitContext = {};
+                }
+                traitContextOverlays = utils.buildTraitChartOverlays(traitContext, {
+                    chart: 'target',
+                    rangeStart: visibleStart,
+                    rangeEnd: visibleEnd
+                });
+            }
+        } catch (err) {
+            traitContextOverlays = null;
+        }
+
+        // Optional latest-snapshot weekly schedule layer. It is always offered
+        // as a hidden opt-in dataset alongside (never replacing) the historical
+        // schedCoolingTarget/schedHeatingTarget baseline above, which remains the
+        // authoritative scheduled baseline. It is hidden: true (opt-in) and
+        // clearly labelled as a latest snapshot (never as history). Only emitted
+        // when the helper returns a usable layer yielding in-range points.
+        try {
+            const layer = (traitContextOverlays && typeof traitContextOverlays === 'object')
+                ? traitContextOverlays.weeklyScheduleLayer : null;
+            if (layer && typeof layer === 'object') {
+                const snapshotPoints = this._buildWeeklyScheduleSnapshotPoints(layer, visibleStart, visibleEnd);
+                if (snapshotPoints.length > 0) {
+                    datasets.push({
+                        label: 'Scheduled Targets (latest snapshot)',
+                        data: snapshotPoints,
+                        borderColor: '#16a085',
+                        backgroundColor: 'rgba(22, 160, 133, 0.1)',
+                        borderWidth: 2,
+                        fill: false,
+                        stepped: 'before',
+                        borderDash: [2, 4],
+                        pointRadius: 0,
+                        pointHoverRadius: 4,
+                        tension: 0,
+                        spanGaps: false,
+                        hidden: true,
+                        // Optional latest-snapshot layer: opt-in only and
+                        // never a replacement for the historical baseline.
+                        optional: true
+                    });
+                }
+            }
+        } catch (err) {
+            // Latest-snapshot layer is additive-only.
+        }
+
+        // Append the chart-local overlay plugin only when the helper returned
+        // at least one overlay payload.
+        const chartPlugins = this.getDerivedExtrasPlugins();
+        try {
+            const ov = traitContextOverlays;
+            const hasOverlayPayload = !!ov && typeof ov === 'object' && (
+                (Array.isArray(ov.ecoThresholdLines) && ov.ecoThresholdLines.length > 0) ||
+                (Array.isArray(ov.remoteSensorPoints) && ov.remoteSensorPoints.length > 0) ||
+                !!ov.targetSnapshotMarker ||
+                !!ov.comfortBand ||
+                !!ov.ecoOverlay ||
+                !!ov.holdContext ||
+                !!ov.preconditioningAnnotation ||
+                !!ov.weeklyScheduleLayer
+            );
+            if (hasOverlayPayload) {
+                chartPlugins.push(this.createTargetTraitContextOverlayPlugin(ov));
+            }
+        } catch (err) {
+            // Keep the existing plugin list intact.
+        }
+
         // Defensive: destroy any existing instance on this canvas before
         // assigning a new Chart, or Chart.js throws 'Canvas is already in use'.
         this.charts = this.charts || {};
@@ -4605,7 +14256,7 @@ class NestDataViewer {
                 datasets
             },
             options: this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`),
-            plugins: this.getDerivedExtrasPlugins()
+            plugins: chartPlugins
         });
 
         // Append the presence-state line to this chart's tooltip callbacks.
@@ -4613,6 +14264,8 @@ class NestDataViewer {
     }
 
     createHumidityChart(timeSeriesData) {
+        this.charts = this.charts || {};
+        if (timeSeriesData.length > 5000) timeSeriesData = this._limitChartSeriesPoints(timeSeriesData);
         // Pre-process data to avoid mapping during chart creation
         const indoorHumidityData = [];
         const outdoorHumidityData = [];
@@ -4623,62 +14276,2137 @@ class NestDataViewer {
             outdoorHumidityData.push({ x: d.x, y: d.outdoorHumidity });
         }
         
-        this.charts.humidity = new Chart(document.getElementById('humidityChart'), {
+        const datasets = [
+            {
+                label: 'Indoor Humidity',
+                data: indoorHumidityData,
+                borderColor: '#9b59b6',
+                backgroundColor: 'rgba(155, 89, 182, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                tension: 0.3,
+                pointRadius: 0,
+                pointHoverRadius: 4
+            },
+            {
+                label: 'Outdoor Humidity',
+                data: outdoorHumidityData,
+                borderColor: '#3498db',
+                backgroundColor: 'rgba(52, 152, 219, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                tension: 0.3,
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                spanGaps: true
+            }
+        ];
+
+        // Humidity augmentations (weather series, derived delta, comfort/Eco
+        // shading, remote sensor snapshot markers). Built ONLY from the pure
+        // PresenceUtils.buildHumidityChartAugmentations helper; any missing
+        // piece or stub canvas degrades to the existing two-dataset chart.
+        let augmentation = null;
+        try {
+            const utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            if (utils && typeof utils.buildHumidityChartAugmentations === 'function') {
+                let traitContext = {};
+                let extras = null;
+                try {
+                    extras = (typeof this.getFilteredChartExtras === 'function')
+                        ? this.getFilteredChartExtras() : null;
+                    if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                        !Array.isArray(extras.traitContext)) {
+                        traitContext = extras.traitContext;
+                    }
+                } catch (err) {
+                    traitContext = {};
+                }
+                const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                    ? this.activeDateRange : null;
+                const rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                    ? activeRange.startMs : undefined;
+                const rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                    ? activeRange.endMs : undefined;
+                const points = Array.isArray(timeSeriesData) ? timeSeriesData : [];
+                const augmentOptions = {
+                    rangeStart,
+                    rangeEnd
+                };
+                if (extras && typeof extras === 'object') {
+                    augmentOptions.extras = extras;
+                }
+                if (Array.isArray(this.presenceEvents)) {
+                    augmentOptions.presenceEvents = this.presenceEvents;
+                }
+                if (Array.isArray(this.structureEvents)) {
+                    augmentOptions.structureEvents = this.structureEvents;
+                }
+                if (Array.isArray(this.data)) {
+                    augmentOptions.records = this.data;
+                }
+                augmentation = utils.buildHumidityChartAugmentations(points, traitContext, augmentOptions);
+            }
+        } catch (err) {
+            augmentation = null;
+        }
+
+        let humidityOverlayPlugin = null;
+        if (augmentation && typeof augmentation === 'object') {
+            const weatherSeries = Array.isArray(augmentation.weatherHumiditySeries)
+                ? augmentation.weatherHumiditySeries : [];
+            if (weatherSeries.length > 0) {
+                datasets.push({
+                    label: 'Weather Humidity',
+                    data: weatherSeries,
+                    borderColor: '#2ecc71',
+                    backgroundColor: 'rgba(46, 204, 113, 0.1)',
+                    borderWidth: 2,
+                    fill: false,
+                    tension: 0.3,
+                    pointRadius: 0,
+                    pointHoverRadius: 4,
+                    spanGaps: true
+                });
+            }
+
+            const deltaSeries = Array.isArray(augmentation.humidityDeltaSeries)
+                ? augmentation.humidityDeltaSeries : [];
+            if (deltaSeries.length > 0) {
+                datasets.push({
+                    label: 'Indoor-Outdoor Humidity Delta (derived)',
+                    data: deltaSeries,
+                    borderColor: '#e67e22',
+                    backgroundColor: 'rgba(230, 126, 34, 0.1)',
+                    borderWidth: 2,
+                    fill: false,
+                    tension: 0.3,
+                    borderDash: [5, 5],
+                    pointRadius: 0,
+                    pointHoverRadius: 4,
+                    spanGaps: true
+                });
+            }
+
+            const remotePoints = Array.isArray(augmentation.remoteSensorHumidityPoints)
+                ? augmentation.remoteSensorHumidityPoints : [];
+            // Point-only dataset so each remote snapshot (at its recorded
+            // timestamp) participates in Chart.js y-axis autoscaling. The
+            // overlay plugin below still draws the marker/label unchanged.
+            if (remotePoints.length > 0) {
+                try {
+                    const remoteDatasetPoints = [];
+                    for (let i = 0; i < remotePoints.length; i++) {
+                        const pt = remotePoints[i];
+                        if (!pt || typeof pt !== 'object') continue;
+                        const timestampMs = (pt.timestampMs instanceof Date)
+                            ? pt.timestampMs.getTime()
+                            : (typeof pt.timestampMs === 'number' && isFinite(pt.timestampMs)
+                                ? pt.timestampMs : null);
+                        const value = (typeof pt.value === 'number' && isFinite(pt.value)) ? pt.value : null;
+                        if (timestampMs === null || value === null) continue;
+                        remoteDatasetPoints.push({
+                            x: timestampMs,
+                            y: value,
+                            remoteSnapshot: true,
+                            status: pt.status !== undefined ? pt.status : null,
+                            source: pt.source
+                        });
+                    }
+                    if (remoteDatasetPoints.length > 0) {
+                        datasets.push({
+                            label: 'Remote sensor humidity (latest snapshot)',
+                            data: remoteDatasetPoints,
+                            type: 'line',
+                            yAxisID: 'y',
+                            showLine: false,
+                            pointRadius: 5,
+                            pointHoverRadius: 7,
+                            pointStyle: 'rectRot',
+                            borderColor: '#e91e63',
+                            backgroundColor: '#e91e63',
+                            borderDash: [4, 3],
+                            fill: false,
+                            spanGaps: false,
+                            tension: 0
+                        });
+                    }
+                } catch (err) {
+                    // Remote snapshot dataset is additive-only.
+                }
+            }
+            const hasComfort = !!augmentation.comfortShading && typeof augmentation.comfortShading === 'object';
+            const hasEco = !!augmentation.ecoOverlay && typeof augmentation.ecoOverlay === 'object';
+            const ecoBands = Array.isArray(augmentation.ecoBands) ? augmentation.ecoBands : [];
+            if (hasComfort || hasEco || ecoBands.length > 0 || remotePoints.length > 0) {
+                try {
+                    const overlays = {};
+                    overlays.ecoBands = Array.isArray(augmentation.ecoBands) ? augmentation.ecoBands : [];
+                    if (hasComfort) {
+                        const thresholds = (augmentation.comfortShading.thresholds &&
+                            typeof augmentation.comfortShading.thresholds === 'object')
+                            ? augmentation.comfortShading.thresholds : {};
+                        overlays.comfortBand = {
+                            heat: thresholds.maxIndoorHumidity,
+                            cool: thresholds.minIndoorHumidity
+                        };
+                    }
+                    if (hasEco) {
+                        overlays.ecoOverlay = augmentation.ecoOverlay;
+                    }
+                    if (remotePoints.length > 0) {
+                        overlays.remoteSensorPoints = remotePoints;
+                    }
+                    if (typeof this.createTraitContextOverlayPlugin === 'function') {
+                        humidityOverlayPlugin = this.createTraitContextOverlayPlugin(overlays);
+                    }
+                } catch (err) {
+                    humidityOverlayPlugin = null;
+                }
+            }
+        }
+
+        let chartPlugins = [];
+        try {
+            if (typeof this.getDerivedExtrasPlugins === 'function') {
+                const derivedPlugins = this.getDerivedExtrasPlugins();
+                if (Array.isArray(derivedPlugins)) chartPlugins = derivedPlugins.slice();
+            }
+        } catch (err) {
+            chartPlugins = [];
+        }
+        if (humidityOverlayPlugin) {
+            chartPlugins.push(humidityOverlayPlugin);
+        }
+
+        this.charts = this.charts || {};
+        if (this.charts.humidity) {
+            try {
+                if (typeof this.charts.humidity.destroy === 'function') {
+                    this.charts.humidity.destroy();
+                }
+            } catch (err) {
+                // Stub chart without a working destroy() — keep going.
+            }
+            this.charts.humidity = null;
+        }
+
+        const humidityCanvas = (typeof document !== 'undefined' && document && typeof document.getElementById === 'function')
+            ? document.getElementById('humidityChart') : null;
+        if (!humidityCanvas) return;
+
+        this.charts.humidity = new Chart(humidityCanvas, {
             type: 'line',
             data: {
-                datasets: [
-                    {
-                        label: 'Indoor Humidity',
-                        data: indoorHumidityData,
-                        borderColor: '#9b59b6',
-                        backgroundColor: 'rgba(155, 89, 182, 0.1)',
-                        borderWidth: 2,
-                        fill: false,
-                        tension: 0.3,
-                        pointRadius: 0,
-                        pointHoverRadius: 4
-                    },
-                    {
-                        label: 'Outdoor Humidity',
-                        data: outdoorHumidityData,
-                        borderColor: '#3498db',
-                        backgroundColor: 'rgba(52, 152, 219, 0.1)',
-                        borderWidth: 2,
-                        fill: false,
-                        tension: 0.3,
-                        pointRadius: 0,
-                        pointHoverRadius: 4,
-                        spanGaps: true
-                    }
-                ]
+                datasets
             },
-            options: this.getCommonChartOptions('Humidity (%)')
+            options: this.getCommonChartOptions('Humidity (%)'),
+            plugins: chartPlugins
         });
     }
 
+    // ------------------------------------------------------------------
+    // Comfort / Eco set-back & preconditioning chart.
+    //
+    // Historical Eco/away behaviour is inferred from runtime away counters
+    // and recorded evidence via the shared PresenceUtils helpers
+    // (summarizeEcoMode / buildEcoBands / normalizeEcoSnapshot/Settings),
+    // and is labelled runtime inferred. Configured Eco thresholds,
+    // preconditioning snapshots, schedule/hold events and other trait-derived
+    // reference lines are LABELLED latest snapshot and are omitted as markers
+    // when their timestamp falls outside the active range. Every series,
+    // shading region and marker is clipped to activeDateRange (or the data
+    // span when no active range is set). Missing Eco / preconditioning data
+    // surfaces an explicit unavailable state through #comfortEcoEmpty and the
+    // chart's availability flags; a missing canvas, stub document, stub Chart
+    // or missing PresenceUtils never throws.
+    // ------------------------------------------------------------------
+    createComfortEcoChart(dataToUse) {
+        this.charts = this.charts || {};
+
+        // Destroy any previous instance before re-creating.
+        if (this.charts.comfortEco) {
+            try {
+                if (typeof this.charts.comfortEco.destroy === 'function') {
+                    this.charts.comfortEco.destroy();
+                }
+            } catch (err) {
+                // Stub chart without a working destroy() — keep going.
+            }
+            this.charts.comfortEco = null;
+        }
+
+        const hasDocument = (typeof document !== 'undefined' && document &&
+            typeof document.getElementById === 'function');
+        const getElement = (id) => {
+            if (!hasDocument) return null;
+            try {
+                return document.getElementById(id);
+            } catch (err) {
+                return null;
+            }
+        };
+        const canvas = getElement('comfortEcoChart');
+        const emptyEl = getElement('comfortEcoEmpty');
+        const provenanceEl = getElement('comfortEcoProvenance');
+        const setElementText = (el, text) => {
+            if (!el) return;
+            try {
+                el.textContent = text;
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+        };
+        const setElementVisible = (el, visible) => {
+            if (!el) return;
+            try {
+                if (el.style) el.style.display = visible ? 'block' : 'none';
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+        };
+
+        // Shared numeric/timestamp coercion helpers.
+        const finite = (value) => (typeof value === 'number' && isFinite(value));
+        const num = (value) => {
+            if (finite(value)) return value;
+            if (typeof value === 'string' && value.trim() !== '') {
+                const parsed = Number(value);
+                if (isFinite(parsed)) return parsed;
+            }
+            return null;
+        };
+        const toMs = (value) => {
+            if (value === null || value === undefined) return null;
+            if (value instanceof Date) {
+                const ms = value.getTime();
+                return isFinite(ms) ? ms : null;
+            }
+            if (typeof value === 'number' && isFinite(value)) return value;
+            if (typeof value === 'string' && value) {
+                const parsed = Date.parse(value);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        const toIso = (ms) => {
+            try {
+                return new Date(ms).toISOString();
+            } catch (err) {
+                return String(ms);
+            }
+        };
+
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
+        }
+        const provenanceLabels = Object.assign({
+            exact_structuremode: 'exact structuremode',
+            runtime_inferred: 'runtime inferred',
+            trait_snapshot_latest: 'trait snapshot (latest)'
+        }, (utils && utils.PROVENANCE_LABELS && typeof utils.PROVENANCE_LABELS === 'object')
+            ? utils.PROVENANCE_LABELS : {});
+        const exactProvenanceLabel = provenanceLabels.exact_structuremode || 'exact structuremode';
+        const inferredProvenanceLabel = provenanceLabels.runtime_inferred || 'runtime inferred';
+        const latestSnapshotLabel = provenanceLabels.trait_snapshot_latest || 'trait snapshot (latest)';
+
+        let extras = null;
+        try {
+            extras = (typeof this.getFilteredChartExtras === 'function')
+                ? this.getFilteredChartExtras() : null;
+        } catch (err) {
+            extras = null;
+        }
+
+        // Resolve the latest-snapshot trait context the same way the other
+        // charts / panels do, falling back to the single context provider.
+        let traitContext = {};
+        try {
+            const extrasContext = (extras && extras.traitContext &&
+                typeof extras.traitContext === 'object' && !Array.isArray(extras.traitContext) &&
+                Object.keys(extras.traitContext).length > 0) ? extras.traitContext : null;
+            if (extrasContext) {
+                traitContext = extrasContext;
+            } else if (typeof this.getCurrentTraitContext === 'function') {
+                const current = this.getCurrentTraitContext();
+                if (current && typeof current === 'object' && !Array.isArray(current)) {
+                    traitContext = current;
+                }
+            }
+        } catch (err) {
+            traitContext = {};
+        }
+
+        // Raw recorded event lists / records (prefer the viewer's full lists,
+        // falling back to whatever the filtered extras bundle carries).
+        const rawRecords = Array.isArray(this.data) ? this.data : [];
+        let presenceEvents = [];
+        let structureEvents = [];
+        try {
+            if (Array.isArray(this.presenceEvents) && this.presenceEvents.length > 0) {
+                presenceEvents = this.presenceEvents;
+            } else if (extras && Array.isArray(extras.presenceEvents)) {
+                presenceEvents = extras.presenceEvents;
+            }
+            if (Array.isArray(this.structureEvents) && this.structureEvents.length > 0) {
+                structureEvents = this.structureEvents;
+            } else if (extras && Array.isArray(extras.structureEvents)) {
+                structureEvents = extras.structureEvents;
+            }
+        } catch (err) {
+            presenceEvents = Array.isArray(presenceEvents) ? presenceEvents : [];
+            structureEvents = Array.isArray(structureEvents) ? structureEvents : [];
+        }
+
+        // ---- Resolve active clip range: activeDateRange when present,
+        // otherwise the span of the data handed to the chart. ----------
+        const allPoints = Array.isArray(dataToUse)
+            ? dataToUse.filter(point => point && typeof point === 'object')
+            : [];
+        let rangeStart = null;
+        let rangeEnd = null;
+        try {
+            const active = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (active && finite(active.startMs)) rangeStart = active.startMs;
+            if (active && finite(active.endMs)) rangeEnd = active.endMs;
+        } catch (err) {
+            rangeStart = null;
+            rangeEnd = null;
+        }
+        let dataMin = null;
+        let dataMax = null;
+        for (let i = 0; i < allPoints.length; i++) {
+            const ms = toMs(allPoints[i].x !== undefined ? allPoints[i].x : allPoints[i].timestamp);
+            if (ms === null) continue;
+            if (dataMin === null || ms < dataMin) dataMin = ms;
+            if (dataMax === null || ms > dataMax) dataMax = ms;
+        }
+        if (rangeStart === null) rangeStart = dataMin;
+        if (rangeEnd === null) rangeEnd = dataMax;
+        const inRange = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return false;
+            if (rangeStart !== null && ms < rangeStart) return false;
+            if (rangeEnd !== null && ms > rangeEnd) return false;
+            return true;
+        };
+        const clipSpan = (startMs, endMs, extra) => {
+            if (!finite(startMs) || !finite(endMs) || endMs <= startMs) return null;
+            if (rangeStart !== null && endMs <= rangeStart) return null;
+            if (rangeEnd !== null && startMs >= rangeEnd) return null;
+            const clippedStart = (rangeStart !== null) ? Math.max(startMs, rangeStart) : startMs;
+            const clippedEnd = (rangeEnd !== null) ? Math.min(endMs, rangeEnd) : endMs;
+            if (clippedEnd <= clippedStart) return null;
+            return Object.assign({}, (extra && typeof extra === 'object') ? extra : {}, {
+                startMs: clippedStart,
+                endMs: clippedEnd
+            });
+        };
+
+        let points = [];
+        for (let i = 0; i < allPoints.length; i++) {
+            const ms = toMs(allPoints[i].x !== undefined ? allPoints[i].x : allPoints[i].timestamp);
+            if (ms === null || !inRange(ms)) continue;
+            points.push(allPoints[i]);
+        }
+        if (points.length > 5000) points = this._limitChartSeriesPoints(points);
+
+        // ---- Shared trait-context overlays (latest snapshot) ----------
+        let overlays = null;
+        try {
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                const overlayOptions = {
+                    chart: 'comfortEco',
+                    rangeStart: (rangeStart !== null) ? rangeStart : undefined,
+                    rangeEnd: (rangeEnd !== null) ? rangeEnd : undefined,
+                    extras
+                };
+                if (presenceEvents.length > 0) overlayOptions.presenceEvents = presenceEvents;
+                if (structureEvents.length > 0) overlayOptions.structureEvents = structureEvents;
+                if (rawRecords.length > 0) overlayOptions.records = rawRecords;
+                overlays = utils.buildTraitChartOverlays(traitContext, overlayOptions);
+            }
+        } catch (err) {
+            overlays = null;
+        }
+        overlays = (overlays && typeof overlays === 'object') ? overlays : {};
+
+        // ---- Explicit recorded Eco bands (range-clipped) --------------
+        let ecoBands = Array.isArray(overlays.ecoBands) ? overlays.ecoBands.slice() : [];
+        try {
+            if (utils && typeof utils.buildEcoBands === 'function') {
+                const bandResult = utils.buildEcoBands({
+                    presenceEvents,
+                    structureEvents,
+                    records: rawRecords,
+                    extras,
+                    traitContext
+                }, {
+                    rangeStart: (rangeStart !== null) ? rangeStart : undefined,
+                    rangeEnd: (rangeEnd !== null) ? rangeEnd : undefined
+                });
+                if (bandResult && Array.isArray(bandResult.bands) &&
+                    (bandResult.bands.length > 0 || ecoBands.length === 0)) {
+                    ecoBands = bandResult.bands;
+                }
+            }
+        } catch (err) {
+            // Keep the overlay-derived bands (or the empty list).
+        }
+        const clippedEcoBands = [];
+        for (let i = 0; i < ecoBands.length; i++) {
+            const band = ecoBands[i];
+            if (!band || typeof band !== 'object') continue;
+            const clipped = clipSpan(num(band.startMs), num(band.endMs), {
+                label: (typeof band.label === 'string' && band.label) ? band.label : 'Eco',
+                provenance: (typeof band.provenance === 'string' && band.provenance)
+                    ? band.provenance : 'runtime_inferred',
+                source: (typeof band.source === 'string' && band.source) ? band.source : 'recorded'
+            });
+            if (clipped) clippedEcoBands.push(clipped);
+        }
+        ecoBands = clippedEcoBands;
+
+        // ---- Existing Eco inference/summary helper (historical infer) --
+        const traitSnapshotSource = (this.traitSnapshots &&
+            typeof this.traitSnapshots === 'object' && !Array.isArray(this.traitSnapshots) &&
+            Object.keys(this.traitSnapshots).length > 0) ? this.traitSnapshots : traitContext;
+        let ecoSummary = null;
+        try {
+            if (utils && typeof utils.summarizeEcoMode === 'function') {
+                ecoSummary = utils.summarizeEcoMode(rawRecords, presenceEvents, traitSnapshotSource, {
+                    rangeStart: (rangeStart !== null) ? rangeStart : undefined,
+                    rangeEnd: (rangeEnd !== null) ? rangeEnd : undefined
+                });
+            }
+        } catch (err) {
+            ecoSummary = null;
+        }
+
+        // ---- Explicit Eco snapshot / settings normalization ------------
+        let normalizedEcoSnapshot = null;
+        let normalizedEcoSettings = null;
+        try {
+            if (utils && typeof utils.normalizeEcoSnapshot === 'function') {
+                normalizedEcoSnapshot = utils.normalizeEcoSnapshot(traitContext.eco || {});
+            }
+        } catch (err) {
+            normalizedEcoSnapshot = null;
+        }
+        try {
+            if (utils && typeof utils.normalizeEcoSettings === 'function') {
+                normalizedEcoSettings = utils.normalizeEcoSettings(traitContext.ecoSettings || {});
+            }
+        } catch (err) {
+            normalizedEcoSettings = null;
+        }
+
+        const entryUsable = (entry) => !!entry && typeof entry === 'object' &&
+            !Array.isArray(entry) && entry.available === true && entry.stale !== true;
+        const ecoTraitUsable = entryUsable(traitContext.eco);
+        const ecoSettingsUsable = entryUsable(traitContext.ecoSettings);
+        const precondEntry = (traitContext.preconditioning &&
+            typeof traitContext.preconditioning === 'object' &&
+            !Array.isArray(traitContext.preconditioning)) ? traitContext.preconditioning : null;
+        const precondUsable = entryUsable(precondEntry);
+
+        // ---- Latest-snapshot Eco thresholds (never hardcoded) ----------
+        let thresholdLines = [];
+        if (Array.isArray(overlays.ecoThresholdLines) && overlays.ecoThresholdLines.length > 0) {
+            thresholdLines = overlays.ecoThresholdLines.filter(line => line && typeof line === 'object' && num(line.value) !== null);
+        } else if (ecoSettingsUsable || normalizedEcoSettings) {
+            const settingsEntry = ecoSettingsUsable ? traitContext.ecoSettings : {};
+            const coolVal = num(settingsEntry.coolTemp) !== null ? num(settingsEntry.coolTemp)
+                : (num(settingsEntry.configuredCoolTemp) !== null ? num(settingsEntry.configuredCoolTemp)
+                    : (normalizedEcoSettings ? (num(normalizedEcoSettings.ecoCoolTemp) !== null
+                        ? num(normalizedEcoSettings.ecoCoolTemp) : num(normalizedEcoSettings.configuredCoolTemp)) : null));
+            const heatVal = num(settingsEntry.heatTemp) !== null ? num(settingsEntry.heatTemp)
+                : (num(settingsEntry.configuredHeatTemp) !== null ? num(settingsEntry.configuredHeatTemp)
+                    : (normalizedEcoSettings ? (num(normalizedEcoSettings.ecoHeatTemp) !== null
+                        ? num(normalizedEcoSettings.ecoHeatTemp) : num(normalizedEcoSettings.configuredHeatTemp)) : null));
+            const settingsTs = num(settingsEntry.timestampMs);
+            const settingsActor = (typeof settingsEntry.actorLabel === 'string' && settingsEntry.actorLabel)
+                ? settingsEntry.actorLabel : 'Unknown';
+            const unitSymbol = this.temperatureUnit === 'F' ? '\u00b0F' : '\u00b0C';
+            if (coolVal !== null) {
+                thresholdLines.push({
+                    value: coolVal,
+                    kind: 'cool',
+                    label: 'Eco cool threshold',
+                    displayValue: `${coolVal}\u00b0${unitSymbol.replace(/^\u00b0/, '')}`,
+                    source: 'latest snapshot',
+                    provenance: latestSnapshotLabel,
+                    timestampMs: settingsTs,
+                    actorLabel: settingsActor
+                });
+            }
+            if (heatVal !== null) {
+                thresholdLines.push({
+                    value: heatVal,
+                    kind: 'heat',
+                    label: 'Eco heat threshold',
+                    displayValue: `${heatVal}\u00b0${unitSymbol.replace(/^\u00b0/, '')}`,
+                    source: 'latest snapshot',
+                    provenance: latestSnapshotLabel,
+                    timestampMs: settingsTs,
+                    actorLabel: settingsActor
+                });
+            }
+        }
+
+        // ---- Latest-snapshot Eco overlay object (shared shape) ---------
+        let ecoOverlay = (overlays.ecoOverlay && typeof overlays.ecoOverlay === 'object')
+            ? overlays.ecoOverlay : null;
+        if (!ecoOverlay && (ecoTraitUsable || ecoSettingsUsable)) {
+            const ecoEntry = ecoTraitUsable ? traitContext.eco : {};
+            const settingsEntry = ecoSettingsUsable ? traitContext.ecoSettings : {};
+            const coolTemp = num(settingsEntry.coolTemp) !== null ? num(settingsEntry.coolTemp)
+                : (num(settingsEntry.configuredCoolTemp) !== null ? num(settingsEntry.configuredCoolTemp)
+                    : (normalizedEcoSettings ? num(normalizedEcoSettings.ecoCoolTemp) : null));
+            const heatTemp = num(settingsEntry.heatTemp) !== null ? num(settingsEntry.heatTemp)
+                : (num(settingsEntry.configuredHeatTemp) !== null ? num(settingsEntry.configuredHeatTemp)
+                    : (normalizedEcoSettings ? num(normalizedEcoSettings.ecoHeatTemp) : null));
+            let overlayTs = num(ecoEntry.timestampMs);
+            if (overlayTs === null) overlayTs = num(settingsEntry.timestampMs);
+            const stateVal = (ecoEntry.state !== undefined) ? ecoEntry.state
+                : ((normalizedEcoSnapshot && normalizedEcoSnapshot.rawMode !== undefined)
+                    ? normalizedEcoSnapshot.rawMode : null);
+            const displayState = (typeof ecoEntry.displayState === 'string' && ecoEntry.displayState)
+                ? ecoEntry.displayState
+                : ((normalizedEcoSnapshot && normalizedEcoSnapshot.displayState)
+                    ? normalizedEcoSnapshot.displayState : 'Unknown');
+            ecoOverlay = {
+                state: stateVal,
+                displayState,
+                reason: (ecoEntry.reason !== undefined) ? ecoEntry.reason : null,
+                reasonLabel: (typeof ecoEntry.reasonLabel === 'string' && ecoEntry.reasonLabel)
+                    ? ecoEntry.reasonLabel : 'Unknown',
+                coolTemp,
+                heatTemp,
+                label: 'Eco (latest snapshot)',
+                source: 'latest snapshot',
+                timestampMs: overlayTs,
+                actorLabel: (typeof ecoEntry.actorLabel === 'string' && ecoEntry.actorLabel)
+                    ? ecoEntry.actorLabel : 'Unknown'
+            };
+        }
+
+        // ---- Latest-snapshot preconditioning reference (range gated) ---
+        let preconditioningAnnotation = null;
+        if (overlays.preconditioningAnnotation && typeof overlays.preconditioningAnnotation === 'object') {
+            const ts = num(overlays.preconditioningAnnotation.timestampMs);
+            if (ts !== null && inRange(ts)) preconditioningAnnotation = overlays.preconditioningAnnotation;
+        }
+        if (!preconditioningAnnotation && precondUsable) {
+            let ts = num(precondEntry.timestampMs);
+            if (ts === null) ts = toMs(precondEntry.timeOfAction);
+            if (ts === null) ts = toMs(precondEntry.time_of_action);
+            if (ts === null) ts = toMs(precondEntry.timestampIso);
+            if (ts !== null && inRange(ts)) {
+                const stateVal = (precondEntry.state !== undefined && precondEntry.state !== null)
+                    ? precondEntry.state
+                    : ((precondEntry.preconditioningState !== undefined && precondEntry.preconditioningState !== null)
+                        ? precondEntry.preconditioningState : null);
+                preconditioningAnnotation = {
+                    state: stateVal,
+                    label: 'Preconditioning (latest snapshot)',
+                    source: 'latest snapshot',
+                    timestampMs: ts,
+                    actorLabel: (typeof precondEntry.actorLabel === 'string' && precondEntry.actorLabel)
+                        ? precondEntry.actorLabel : 'Unknown'
+                };
+            }
+        }
+
+        // ---- Event markers from PresenceUtils.extractTraitEvents ------
+        // Only actual event timestamps are used; out-of-range timestamps are
+        // omitted (never spread, interpolated or carried forward).
+        const markers = [];
+        const markerKeySet = Object.create(null);
+        const classifyMarkerKind = (traitKey, label) => {
+            const key = (typeof traitKey === 'string') ? traitKey : '';
+            const text = (typeof label === 'string') ? label : '';
+            if (/precondition/i.test(key) || /precondition/i.test(text)) return 'preconditioning_snapshot';
+            if (/eco/i.test(key) || /\beco\b/i.test(text)) return 'eco_snapshot';
+            if (/hold/i.test(key) || /hold/i.test(text)) return 'schedule_hold';
+            if (/schedule|setpoint|target/i.test(key) || /schedule|setpoint|target/i.test(text)) return 'schedule_hold';
+            return null;
+        };
+        const addMarker = (marker) => {
+            if (!marker || typeof marker !== 'object') return;
+            const ms = num(marker.timestampMs);
+            if (ms === null || !inRange(ms)) return;
+            const kind = marker.kind;
+            if (!kind) return;
+            const key = kind + '|' + ms + '|' + (marker.traitKey || '') + '|' + (marker.baseLabel || marker.label || '');
+            if (markerKeySet[key]) return;
+            markerKeySet[key] = true;
+            markers.push(Object.assign({}, marker, {
+                timestampMs: ms,
+                timestamp: toIso(ms)
+            }));
+        };
+        try {
+            if (utils && typeof utils.extractTraitEvents === 'function') {
+                const sourceMaps = [];
+                if (this.traitSnapshots && typeof this.traitSnapshots === 'object' &&
+                    !Array.isArray(this.traitSnapshots) && Object.keys(this.traitSnapshots).length > 0) {
+                    sourceMaps.push(this.traitSnapshots);
+                }
+                if (traitContext && typeof traitContext === 'object' &&
+                    !Array.isArray(traitContext) && Object.keys(traitContext).length > 0) {
+                    sourceMaps.push(traitContext);
+                }
+                if (extras && extras.traitContext && extras.traitContext !== traitContext &&
+                    typeof extras.traitContext === 'object' && !Array.isArray(extras.traitContext) &&
+                    Object.keys(extras.traitContext).length > 0) {
+                    sourceMaps.push(extras.traitContext);
+                }
+                for (let s = 0; s < sourceMaps.length; s++) {
+                    let extracted = [];
+                    try {
+                        extracted = utils.extractTraitEvents(sourceMaps[s]);
+                    } catch (err) {
+                        extracted = [];
+                    }
+                    if (!Array.isArray(extracted)) continue;
+                    for (let i = 0; i < extracted.length; i++) {
+                        const ev = extracted[i];
+                        if (!ev || typeof ev !== 'object') continue;
+                        const ms = num(ev.timestampMs);
+                        if (ms === null || !inRange(ms)) continue;
+                        const baseLabel = (typeof ev.label === 'string' && ev.label)
+                            ? ev.label : (ev.traitKey || 'Event');
+                        const kind = classifyMarkerKind(ev.traitKey, baseLabel);
+                        if (!kind) continue;
+                        const inferred = ev.provenance === 'inferred_runtime';
+                        const provenance = inferred ? 'runtime_inferred' : 'trait_snapshot_latest';
+                        const provenanceLabel = inferred ? inferredProvenanceLabel : latestSnapshotLabel;
+                        let labelText = baseLabel;
+                        if (inferred) {
+                            if (!/inferred/i.test(labelText)) labelText = `${labelText} (${provenanceLabel})`;
+                        } else if (!/latest snapshot/i.test(labelText)) {
+                            labelText = `${labelText} (latest snapshot)`;
+                        }
+                        addMarker({
+                            kind,
+                            traitKey: ev.traitKey || null,
+                            baseLabel,
+                            label: labelText,
+                            timestampMs: ms,
+                            timestamp: toIso(ms),
+                            provenance,
+                            provenanceLabel,
+                            source: inferred ? 'runtime inferred' : 'latest snapshot',
+                            actor: (ev.actorMethod !== undefined) ? ev.actorMethod : null,
+                            actorLabel: (typeof ev.actorLabel === 'string' && ev.actorLabel)
+                                ? ev.actorLabel : 'Unknown'
+                        });
+                    }
+                }
+            }
+        } catch (err) {
+            // Markers are additive-only; keep whatever was resolved.
+        }
+        // Supplement with the shared latest-snapshot event-marker helper
+        // (same actual timestamps, same range gating). Existing markers for
+        // the same family+timestamp are never duplicated.
+        try {
+            if (utils && typeof utils.buildRuntimeChartEventMarkers === 'function') {
+                const produced = utils.buildRuntimeChartEventMarkers(extras || {}, traitContext, {
+                    rangeStart: (rangeStart !== null) ? rangeStart : undefined,
+                    rangeEnd: (rangeEnd !== null) ? rangeEnd : undefined
+                });
+                const producedMarkers = (produced && Array.isArray(produced.markers)) ? produced.markers : [];
+                for (let i = 0; i < producedMarkers.length; i++) {
+                    const marker = producedMarkers[i];
+                    if (!marker || typeof marker !== 'object') continue;
+                    if (marker.kind !== 'eco_snapshot' && marker.kind !== 'preconditioning_snapshot' &&
+                        marker.kind !== 'schedule_hold') continue;
+                    const ms = num(marker.timestampMs);
+                    if (ms === null || !inRange(ms)) continue;
+                    const already = markers.some(existing => existing.kind === marker.kind &&
+                        existing.timestampMs === ms);
+                    if (already) continue;
+                    const labelText = (typeof marker.label === 'string' && marker.label)
+                        ? marker.label : 'Event';
+                    addMarker({
+                        kind: marker.kind,
+                        traitKey: null,
+                        baseLabel: labelText,
+                        label: /latest snapshot/i.test(labelText) ? labelText : `${labelText} (latest snapshot)`,
+                        timestampMs: ms,
+                        timestamp: toIso(ms),
+                        provenance: 'trait_snapshot_latest',
+                        provenanceLabel: latestSnapshotLabel,
+                        source: 'latest snapshot',
+                        actor: (marker.actor !== undefined) ? marker.actor : null,
+                        actorLabel: (typeof marker.actor === 'string' && marker.actor)
+                            ? marker.actor : 'Unknown'
+                    });
+                }
+            }
+        } catch (err) {
+            // Helper unavailable; extracted markers stand alone.
+        }
+        // Target snapshot marker (latest snapshot, range gated).
+        try {
+            const targetMarker = overlays.targetSnapshotMarker;
+            if (targetMarker && typeof targetMarker === 'object') {
+                const ms = num(targetMarker.timestampMs);
+                if (ms !== null && inRange(ms) &&
+                    !markers.some(existing => existing.kind === 'schedule_hold' && existing.timestampMs === ms)) {
+                    addMarker({
+                        kind: 'schedule_hold',
+                        traitKey: 'targetTemperatureSettings',
+                        baseLabel: 'Target snapshot',
+                        label: 'Target snapshot (latest snapshot)',
+                        timestampMs: ms,
+                        timestamp: toIso(ms),
+                        provenance: 'trait_snapshot_latest',
+                        provenanceLabel: latestSnapshotLabel,
+                        source: 'latest snapshot',
+                        actor: targetMarker.actor !== undefined ? targetMarker.actor : null,
+                        actorLabel: (typeof targetMarker.actorLabel === 'string' && targetMarker.actorLabel)
+                            ? targetMarker.actorLabel : 'Unknown'
+                    });
+                }
+            }
+        } catch (err) {
+            // Additive only.
+        }
+        // Weekly schedule snapshot marker: recorded timestamp only, never
+        // projected across the range. Omitted when outside the selected range.
+        try {
+            const scheduleLayer = (overlays.weeklyScheduleLayer && typeof overlays.weeklyScheduleLayer === 'object')
+                ? overlays.weeklyScheduleLayer : null;
+            if (scheduleLayer) {
+                let ms = num(scheduleLayer.timestampMs);
+                if (ms === null) ms = toMs(scheduleLayer.timeOfAction);
+                if (ms === null) ms = toMs(scheduleLayer.time_of_action);
+                if (ms === null) ms = toMs(scheduleLayer.log_time);
+                if (ms === null) ms = toMs(scheduleLayer.timestamp);
+                if (ms !== null && inRange(ms) &&
+                    !markers.some(existing => existing.kind === 'schedule_hold' && existing.timestampMs === ms)) {
+                    addMarker({
+                        kind: 'schedule_hold',
+                        traitKey: 'setPointScheduleSettings',
+                        baseLabel: 'Scheduled targets',
+                        label: 'Scheduled targets (latest snapshot)',
+                        timestampMs: ms,
+                        timestamp: toIso(ms),
+                        provenance: 'trait_snapshot_latest',
+                        provenanceLabel: latestSnapshotLabel,
+                        source: 'latest snapshot',
+                        actor: scheduleLayer.actor !== undefined ? scheduleLayer.actor : null,
+                        actorLabel: (typeof scheduleLayer.actorLabel === 'string' && scheduleLayer.actorLabel)
+                            ? scheduleLayer.actorLabel : 'Unknown'
+                    });
+                }
+            }
+        } catch (err) {
+            // Additive only.
+        }
+        markers.sort((a, b) => a.timestampMs - b.timestampMs);
+
+        // ---- Series derived from the filtered/clipped points -----------
+        const indoorData = [];
+        const homeCoolData = [];
+        const homeHeatData = [];
+        const activeCoolData = [];
+        const activeHeatData = [];
+        const awayCoolData = [];
+        const awayHeatData = [];
+        const deviationData = [];
+        for (let i = 0; i < points.length; i++) {
+            const point = points[i];
+            const x = point.x;
+            const indoor = num(point.indoorTemp);
+            if (indoor !== null) indoorData.push({ x, y: indoor });
+
+            // Scheduled targets come exclusively from recorded schedule fields.
+            // A missing scheduled value leaves a gap; active targets never
+            // substitute for it on a hold/setback row.
+            const schedCool = num(point.schedCoolingTarget);
+            const schedHeat = num(point.schedHeatingTarget);
+            if (schedCool !== null) homeCoolData.push({ x, y: schedCool });
+            if (schedHeat !== null) homeHeatData.push({ x, y: schedHeat });
+
+            // Recorded active targets are kept as their own distinct series.
+            const activeCool = num(point.coolingTarget);
+            const activeHeat = num(point.heatingTarget);
+            if (activeCool !== null) activeCoolData.push({ x, y: activeCool });
+            if (activeHeat !== null) activeHeatData.push({ x, y: activeHeat });
+
+            const awayCool = num(point.awayCoolingTemp);
+            const awayHeat = num(point.awayHeatingTemp);
+            if (awayCool !== null) awayCoolData.push({ x, y: awayCool });
+            if (awayHeat !== null) awayHeatData.push({ x, y: awayHeat });
+
+            // Deviation uses recorded scheduled targets only, never active ones.
+            let targetMid = null;
+            if (schedCool !== null && schedHeat !== null) targetMid = (schedCool + schedHeat) / 2;
+            else if (schedCool !== null) targetMid = schedCool;
+            else if (schedHeat !== null) targetMid = schedHeat;
+            if (indoor !== null && targetMid !== null) {
+                deviationData.push({ x, y: indoor - targetMid });
+            }
+        }
+
+        // ---- Home vs Eco/away shading regions (clipped) ----------------
+        const homeRegions = [];
+        const awayRegions = [];
+        const regionKeySet = Object.create(null);
+        const pushRegion = (list, startMs, endMs, kind, label, provenance) => {
+            const clipped = clipSpan(num(startMs), num(endMs), { kind, label, provenance });
+            if (!clipped) return;
+            const key = kind + '|' + clipped.startMs + '|' + clipped.endMs + '|' + (provenance || '');
+            if (regionKeySet[key]) return;
+            regionKeySet[key] = true;
+            list.push(clipped);
+        };
+        try {
+            const exactHistorySpans = (ecoSummary && ecoSummary.ecoModeHistory &&
+                Array.isArray(ecoSummary.ecoModeHistory.spans)) ? ecoSummary.ecoModeHistory.spans : [];
+            for (let i = 0; i < exactHistorySpans.length; i++) {
+                const span = exactHistorySpans[i];
+                if (!span || typeof span !== 'object') continue;
+                const startMs = num(span.startMs);
+                const endMs = num(span.endMs);
+                if (span.state === 'AWAY') {
+                    pushRegion(awayRegions, startMs, endMs, 'away',
+                        `Away (${exactProvenanceLabel})`, 'exact_structuremode');
+                } else if (span.state === 'HOME') {
+                    pushRegion(homeRegions, startMs, endMs, 'home',
+                        `Home (${exactProvenanceLabel})`, 'exact_structuremode');
+                }
+            }
+            const episodes = [];
+            if (ecoSummary && Array.isArray(ecoSummary.manualEpisodes)) {
+                for (let i = 0; i < ecoSummary.manualEpisodes.length; i++) episodes.push(ecoSummary.manualEpisodes[i]);
+            }
+            if (ecoSummary && Array.isArray(ecoSummary.autoEpisodes)) {
+                for (let i = 0; i < ecoSummary.autoEpisodes.length; i++) episodes.push(ecoSummary.autoEpisodes[i]);
+            }
+            for (let i = 0; i < episodes.length; i++) {
+                const episode = episodes[i];
+                if (!episode || typeof episode !== 'object') continue;
+                const startMs = toMs(episode.start !== undefined ? episode.start : episode.startMs);
+                const endMs = toMs(episode.end !== undefined ? episode.end : episode.endMs);
+                const source = (typeof episode.source === 'string' && episode.source)
+                    ? episode.source : 'away';
+                pushRegion(awayRegions, startMs, endMs, 'away',
+                    `Away ${source} (${inferredProvenanceLabel})`, 'runtime_inferred');
+            }
+        } catch (err) {
+            // Region derivation is additive-only.
+        }
+        try {
+            const spans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
+            for (let i = 0; i < spans.length; i++) {
+                const span = spans[i];
+                if (!span || typeof span !== 'object') continue;
+                const state = (typeof span.state === 'string') ? span.state.toLowerCase() : '';
+                const awayClass = (typeof span.awayClass === 'string') ? span.awayClass.toLowerCase() : '';
+                const isAway = /away/.test(state) || awayClass === 'manual' || awayClass === 'auto';
+                if (isAway) {
+                    const provenance = (typeof span.provenance === 'string' && span.provenance === 'exact_structuremode')
+                        ? 'exact_structuremode' : 'runtime_inferred';
+                    const provLabel = provenance === 'exact_structuremode'
+                        ? exactProvenanceLabel : inferredProvenanceLabel;
+                    pushRegion(awayRegions, num(span.startMs), num(span.endMs), 'away',
+                        `Away (${provLabel})`, provenance);
+                } else if (state === 'home') {
+                    const provenance = (typeof span.provenance === 'string' && span.provenance === 'exact_structuremode')
+                        ? 'exact_structuremode' : 'runtime_inferred';
+                    const provLabel = provenance === 'exact_structuremode'
+                        ? exactProvenanceLabel : inferredProvenanceLabel;
+                    pushRegion(homeRegions, num(span.startMs), num(span.endMs), 'home',
+                        `Home (${provLabel})`, provenance);
+                }
+            }
+        } catch (err) {
+            // Additive only.
+        }
+        // Runtime-derived point spans are used only when no higher-authority
+        // exact/presence spans already supplied that kind of region.
+        try {
+            const sortedPoints = points.slice().sort((a, b) => {
+                const am = toMs(a.x);
+                const bm = toMs(b.x);
+                return (am === null ? 0 : am) - (bm === null ? 0 : bm);
+            });
+            const runs = [];
+            for (let i = 0; i < sortedPoints.length; i++) {
+                const point = sortedPoints[i];
+                const ms = toMs(point.x);
+                if (ms === null || !inRange(ms)) continue;
+                let state = 'home';
+                try {
+                    state = (typeof this.getPresenceStateForPoint === 'function')
+                        ? this.getPresenceStateForPoint(point)
+                        : ((typeof point.presenceState === 'string') ? point.presenceState : 'home');
+                } catch (err) {
+                    state = 'home';
+                }
+                const away = typeof state === 'string' && state !== '' && state !== 'home';
+                const nextPoint = sortedPoints[i + 1];
+                const nextMs = nextPoint ? toMs(nextPoint.x) : null;
+                const ownInterval = num(point.ownIntervalMs);
+                let endMs = (ownInterval !== null && ownInterval > 0) ? ms + ownInterval
+                    : ((nextMs !== null && nextMs > ms) ? nextMs : null);
+                if (endMs === null) {
+                    if (rangeEnd !== null && rangeEnd > ms) endMs = rangeEnd;
+                    else endMs = ms;
+                }
+                if (endMs <= ms) continue;
+                const last = runs.length > 0 ? runs[runs.length - 1] : null;
+                if (last && last.away === away) {
+                    last.endMs = Math.max(last.endMs, endMs);
+                } else {
+                    runs.push({ away, startMs: ms, endMs });
+                }
+            }
+            for (let i = 0; i < runs.length; i++) {
+                const run = runs[i];
+                if (!run.away && homeRegions.length === 0) {
+                    pushRegion(homeRegions, run.startMs, run.endMs, 'home',
+                        `Home (${inferredProvenanceLabel})`, 'runtime_inferred');
+                } else if (run.away && awayRegions.length === 0 && ecoBands.length === 0) {
+                    pushRegion(awayRegions, run.startMs, run.endMs, 'away',
+                        `Away (${inferredProvenanceLabel})`, 'runtime_inferred');
+                }
+            }
+        } catch (err) {
+            // Additive only.
+        }
+
+        // ---- Availability flags / explicit empty state -----------------
+        let runtimeAwayEvidence = false;
+        for (let i = 0; i < points.length; i++) {
+            let state = 'home';
+            try {
+                state = (typeof this.getPresenceStateForPoint === 'function')
+                    ? this.getPresenceStateForPoint(points[i])
+                    : ((typeof points[i].presenceState === 'string') ? points[i].presenceState : 'home');
+            } catch (err) {
+                state = 'home';
+            }
+            if (typeof state === 'string' && state !== '' && state !== 'home') {
+                runtimeAwayEvidence = true;
+                break;
+            }
+        }
+        try {
+            if (ecoSummary && ecoSummary.totals && num(ecoSummary.totals.awayMs) > 0) runtimeAwayEvidence = true;
+            if (ecoSummary && ((Array.isArray(ecoSummary.manualEpisodes) && ecoSummary.manualEpisodes.length > 0) ||
+                (Array.isArray(ecoSummary.autoEpisodes) && ecoSummary.autoEpisodes.length > 0))) {
+                runtimeAwayEvidence = true;
+            }
+        } catch (err) {
+            // Keep whatever was derived.
+        }
+        const ecoHistoryAvailable = ecoBands.length > 0 ||
+            (ecoSummary && ecoSummary.availability && ecoSummary.availability.exactStructuremodeHistory === true &&
+                ((Array.isArray(ecoSummary.manualEpisodes) && ecoSummary.manualEpisodes.length > 0) ||
+                    (Array.isArray(ecoSummary.autoEpisodes) && ecoSummary.autoEpisodes.length > 0) ||
+                    ecoSummary.totals && num(ecoSummary.totals.awayMs) > 0));
+        const ecoAvailable = !!(ecoTraitUsable || ecoSettingsUsable ||
+            (normalizedEcoSnapshot && normalizedEcoSnapshot.available === true && normalizedEcoSnapshot.active !== null) ||
+            ecoOverlay || thresholdLines.length > 0 || ecoBands.length > 0 ||
+            runtimeAwayEvidence || awayRegions.length > 0 || ecoHistoryAvailable);
+        const preconditioningAvailable = !!(precondUsable || preconditioningAnnotation ||
+            markers.some(marker => marker.kind === 'preconditioning_snapshot'));
+        const hasSeriesData = indoorData.length > 0 || homeCoolData.length > 0 ||
+            homeHeatData.length > 0 || activeCoolData.length > 0 || activeHeatData.length > 0 ||
+            awayCoolData.length > 0 || awayHeatData.length > 0 ||
+            deviationData.length > 0;
+        const hasAnyData = hasSeriesData || homeRegions.length > 0 || awayRegions.length > 0 ||
+            ecoBands.length > 0 || markers.length > 0;
+        const anyUnavailable = !hasAnyData || !ecoAvailable || !preconditioningAvailable;
+        const severeEmpty = anyUnavailable;
+        // Both Eco (or inferred Eco/away history) and preconditioning context
+        // must be available for the chart to report full availability; a
+        // partial/missing side is surfaced through the dedicated per-source
+        // flags and the explicit #comfortEcoEmpty note instead of throwing.
+        const available = hasAnyData && ecoAvailable && preconditioningAvailable;
+
+        let emptyText = '';
+        if (!hasAnyData) {
+            emptyText = 'No comfort / Eco data available in the selected range (Eco and preconditioning unavailable).';
+        } else if (!ecoAvailable && !preconditioningAvailable) {
+            emptyText = 'Eco and preconditioning data unavailable (latest snapshot). Showing runtime comfort history only.';
+        } else if (!ecoAvailable) {
+            emptyText = 'Eco data unavailable (latest snapshot). Showing runtime comfort history and preconditioning references.';
+        } else if (!preconditioningAvailable) {
+            emptyText = 'Preconditioning data unavailable (latest snapshot). Showing Eco and runtime comfort history.';
+        }
+        if (emptyEl) {
+            if (anyUnavailable) {
+                setElementText(emptyEl, emptyText || 'No comfort / Eco data available.');
+                setElementVisible(emptyEl, true);
+            } else {
+                setElementText(emptyEl, '');
+                setElementVisible(emptyEl, false);
+            }
+        }
+        if (provenanceEl) {
+            setElementText(provenanceEl,
+                'Latest snapshot — not selected-range history. ' +
+                `Historical Eco/away behavior is ${inferredProvenanceLabel} (dashed). ` +
+                'Configured Eco thresholds, preconditioning snapshots and other trait-derived reference lines are latest snapshot only.');
+        }
+
+        // ---- Datasets ---------------------------------------------------
+        const datasets = [];
+        if (indoorData.length > 0) {
+            datasets.push({
+                label: 'Indoor Temperature',
+                data: indoorData,
+                borderColor: '#ff6b6b',
+                backgroundColor: 'rgba(255, 107, 107, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                tension: 0.3,
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                comfortEco: true
+            });
+        }
+        if (homeCoolData.length > 0) {
+            datasets.push({
+                label: 'Home Scheduled Cooling Target',
+                data: homeCoolData,
+                borderColor: '#45b7d1',
+                backgroundColor: 'rgba(69, 183, 209, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                borderDash: [3, 3],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false,
+                comfortEco: true
+            });
+        }
+        if (homeHeatData.length > 0) {
+            datasets.push({
+                label: 'Home Scheduled Heating Target',
+                data: homeHeatData,
+                borderColor: '#f39c12',
+                backgroundColor: 'rgba(243, 156, 18, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                borderDash: [3, 3],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false,
+                comfortEco: true
+            });
+        }
+        if (activeCoolData.length > 0) {
+            datasets.push({
+                label: 'Active Cooling Target (recorded)',
+                data: activeCoolData,
+                borderColor: '#45b7d1',
+                backgroundColor: 'rgba(69, 183, 209, 0.08)',
+                borderWidth: 1.5,
+                fill: false,
+                stepped: 'before',
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false,
+                activeTarget: true,
+                comfortEco: true
+            });
+        }
+        if (activeHeatData.length > 0) {
+            datasets.push({
+                label: 'Active Heating Target (recorded)',
+                data: activeHeatData,
+                borderColor: '#f39c12',
+                backgroundColor: 'rgba(243, 156, 18, 0.08)',
+                borderWidth: 1.5,
+                fill: false,
+                stepped: 'before',
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false,
+                activeTarget: true,
+                comfortEco: true
+            });
+        }
+        if (awayCoolData.length > 0) {
+            datasets.push({
+                label: `Eco/Away Cooling Target (${inferredProvenanceLabel} history)`,
+                data: awayCoolData,
+                borderColor: '#9b59b6',
+                backgroundColor: 'rgba(155, 89, 182, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                borderDash: [5, 4],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false,
+                inferredHistory: true,
+                comfortEco: true
+            });
+        }
+        if (awayHeatData.length > 0) {
+            datasets.push({
+                label: `Eco/Away Heating Target (${inferredProvenanceLabel} history)`,
+                data: awayHeatData,
+                borderColor: '#8e44ad',
+                backgroundColor: 'rgba(142, 68, 173, 0.1)',
+                borderWidth: 2,
+                fill: false,
+                stepped: 'before',
+                borderDash: [5, 4],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0,
+                spanGaps: false,
+                inferredHistory: true,
+                comfortEco: true
+            });
+        }
+        if (deviationData.length > 0) {
+            datasets.push({
+                label: 'Comfort Deviation (Indoor − Home Target)',
+                data: deviationData,
+                borderColor: '#2ecc71',
+                backgroundColor: 'rgba(46, 204, 113, 0.12)',
+                borderWidth: 2,
+                fill: false,
+                borderDash: [2, 4],
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0.3,
+                spanGaps: true,
+                comfortDeviation: true,
+                comfortEco: true
+            });
+        }
+
+        // Latest-snapshot Eco threshold reference lines (dashed, labelled).
+        for (let i = 0; i < thresholdLines.length; i++) {
+            const line = thresholdLines[i];
+            if (!line || typeof line !== 'object') continue;
+            const value = num(line.value);
+            if (value === null) continue;
+            const baseLabel = (typeof line.label === 'string' && line.label)
+                ? line.label : `Eco ${line.kind || 'threshold'} threshold`;
+            const label = /latest snapshot/i.test(baseLabel) ? baseLabel : `${baseLabel} (latest snapshot)`;
+            const refData = [];
+            if (rangeStart !== null && rangeEnd !== null && rangeEnd > rangeStart) {
+                refData.push({ x: rangeStart, y: value });
+                refData.push({ x: rangeEnd, y: value });
+            } else if (points.length > 0) {
+                refData.push({ x: points[0].x, y: value });
+                refData.push({ x: points[points.length - 1].x, y: value });
+            }
+            if (refData.length < 2) continue;
+            datasets.push({
+                label,
+                data: refData,
+                borderColor: line.kind === 'heat' ? '#e67e22' : '#2980b9',
+                backgroundColor: 'rgba(0, 0, 0, 0)',
+                borderWidth: 1.5,
+                borderDash: [6, 4],
+                pointRadius: 0,
+                pointHoverRadius: 0,
+                fill: false,
+                tension: 0,
+                spanGaps: true,
+                latestSnapshot: true,
+                referenceLine: true,
+                thresholdKind: line.kind || null,
+                source: 'latest snapshot',
+                provenance: latestSnapshotLabel,
+                comfortEco: true
+            });
+        }
+
+        // ---- Shared trait-context overlay plugin (latest snapshot) -----
+        let traitContextOverlayPlugin = null;
+        try {
+            const overlayBag = Object.assign({}, overlays, {
+                ecoBands,
+                ecoThresholdLines: thresholdLines
+            });
+            if (ecoOverlay) overlayBag.ecoOverlay = ecoOverlay;
+            if (preconditioningAnnotation) overlayBag.preconditioningAnnotation = preconditioningAnnotation;
+            const hasOverlayPayload = !!(ecoOverlay || thresholdLines.length > 0 || ecoBands.length > 0 ||
+                overlayBag.comfortBand || preconditioningAnnotation || overlayBag.targetSnapshotMarker ||
+                overlayBag.weeklyScheduleLayer ||
+                (Array.isArray(overlayBag.remoteSensorPoints) && overlayBag.remoteSensorPoints.length > 0));
+            if (hasOverlayPayload && typeof this.createTraitContextOverlayPlugin === 'function') {
+                traitContextOverlayPlugin = this.createTraitContextOverlayPlugin(overlayBag);
+            }
+        } catch (err) {
+            traitContextOverlayPlugin = null;
+        }
+
+        // ---- Custom shading/region plugin -----------------------------
+        const regions = [];
+        for (let i = 0; i < homeRegions.length; i++) {
+            regions.push(Object.assign({}, homeRegions[i], { fill: 'rgba(46, 204, 113, 0.08)' }));
+        }
+        for (let i = 0; i < awayRegions.length; i++) {
+            regions.push(Object.assign({}, awayRegions[i], { fill: 'rgba(230, 126, 34, 0.12)' }));
+        }
+        for (let i = 0; i < ecoBands.length; i++) {
+            const band = ecoBands[i];
+            const provenance = band.provenance || 'runtime_inferred';
+            const provenanceLabel = provenance === 'exact_structuremode'
+                ? exactProvenanceLabel
+                : (provenance === 'runtime_inferred' ? inferredProvenanceLabel : String(provenance));
+            regions.push(Object.assign({}, band, {
+                kind: 'eco',
+                fill: 'rgba(142, 68, 173, 0.14)',
+                label: `${band.label || 'Eco'} (${provenanceLabel})`,
+                provenance
+            }));
+        }
+        regions.sort((a, b) => a.startMs - b.startMs);
+        const viewer = this;
+        const comfortEcoShadingPlugin = {
+            id: 'comfortEcoShading',
+            beforeDraw: (chart) => {
+                try {
+                    if (!chart || !chart.ctx || !chart.chartArea || !chart.scales || !chart.scales.x) return;
+                    const ctx = chart.ctx;
+                    const area = chart.chartArea;
+                    const xScale = chart.scales.x;
+                    if (typeof xScale.getPixelForValue !== 'function' || typeof ctx.fillRect !== 'function') return;
+                    const viewMin = finite(xScale.min) ? xScale.min : rangeStart;
+                    const viewMax = finite(xScale.max) ? xScale.max : rangeEnd;
+                    for (let i = 0; i < regions.length; i++) {
+                        const region = regions[i];
+                        if (!region || typeof region !== 'object') continue;
+                        let startMs = num(region.startMs);
+                        let endMs = num(region.endMs);
+                        if (startMs === null || endMs === null || endMs <= startMs) continue;
+                        if (viewMin !== null) startMs = Math.max(startMs, viewMin);
+                        if (viewMax !== null) endMs = Math.min(endMs, viewMax);
+                        if (endMs <= startMs) continue;
+                        const pxStart = xScale.getPixelForValue(startMs);
+                        const pxEnd = xScale.getPixelForValue(endMs);
+                        if (!finite(pxStart) || !finite(pxEnd)) continue;
+                        const left = Math.max(area.left, Math.min(area.right, Math.min(pxStart, pxEnd)));
+                        const right = Math.max(area.left, Math.min(area.right, Math.max(pxStart, pxEnd)));
+                        if (right <= left) continue;
+                        try {
+                            if (typeof ctx.save === 'function') ctx.save();
+                            if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = region.fill;
+                            ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
+                            if (typeof ctx.restore === 'function') ctx.restore();
+                        } catch (drawErr) {
+                            // Drawing must never break the chart.
+                        }
+                        if (typeof ctx.fillText === 'function' && region.label) {
+                            try {
+                                if (typeof ctx.save === 'function') ctx.save();
+                                if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = '#555';
+                                if (!ctx.font) ctx.font = '10px sans-serif';
+                                ctx.fillText(String(region.label), left + 4, area.top + 12 + (i % 3) * 11);
+                                if (typeof ctx.restore === 'function') ctx.restore();
+                            } catch (labelErr) {
+                                // Ignore label failures on stub contexts.
+                            }
+                        }
+                    }
+                } catch (err) {
+                    // Region drawing is additive-only.
+                }
+            }
+        };
+
+        // ---- Custom event-marker plugin -------------------------------
+        const markerColors = {
+            schedule_hold: '#6c5ce7',
+            eco_snapshot: '#009688',
+            preconditioning_snapshot: '#e67e22'
+        };
+        const comfortEcoEventMarkersPlugin = {
+            id: 'comfortEcoEventMarkers',
+            afterDatasetsDraw: (chart) => {
+                const recorded = [];
+                try {
+                    if (!chart || typeof chart !== 'object') return;
+                    chart.$comfortEcoMarkers = recorded;
+                    const ctx = chart.ctx;
+                    const area = chart.chartArea;
+                    const xScale = chart.scales && chart.scales.x;
+                    if (!ctx || !area || !xScale || typeof xScale.getPixelForValue !== 'function') return;
+                    const canStroke = typeof ctx.beginPath === 'function' &&
+                        typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function' &&
+                        typeof ctx.stroke === 'function';
+                    for (let i = 0; i < markers.length; i++) {
+                        const marker = markers[i];
+                        if (!marker || typeof marker !== 'object') continue;
+                        const ms = num(marker.timestampMs);
+                        if (ms === null || !inRange(ms)) continue;
+                        const px = xScale.getPixelForValue(ms);
+                        if (!finite(px) || px < area.left - 0.5 || px > area.right + 0.5) continue;
+                        const x = Math.max(area.left, Math.min(area.right, px));
+                        const color = markerColors[marker.kind] || '#555555';
+                        try {
+                            if (typeof ctx.save === 'function') ctx.save();
+                            if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = color;
+                            if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1.5;
+                            if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+                            if (canStroke) {
+                                ctx.beginPath();
+                                ctx.moveTo(x, area.top);
+                                ctx.lineTo(x, area.bottom);
+                                ctx.stroke();
+                            }
+                            if (typeof ctx.fillText === 'function' && marker.label) {
+                                if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = color;
+                                if (typeof ctx.font !== 'undefined') ctx.font = '11px sans-serif';
+                                const alignRight = x > area.left + (area.right - area.left) - 160;
+                                ctx.fillText(String(marker.label),
+                                    alignRight ? Math.max(area.left, x - 6) : Math.min(area.right, x + 6),
+                                    area.top + 12 + (recorded.length % 4) * 12);
+                            }
+                            if (typeof ctx.restore === 'function') ctx.restore();
+                        } catch (drawErr) {
+                            // Marker drawing must never break the chart.
+                        }
+                        recorded.push(Object.assign({}, marker, { px, label: marker.label || '' }));
+                    }
+                    chart.$comfortEcoMarkers = recorded;
+                    if (viewer && typeof viewer === 'object') {
+                        viewer.comfortEcoMarkers = recorded;
+                    }
+                } catch (err) {
+                    try {
+                        if (chart && typeof chart === 'object') chart.$comfortEcoMarkers = recorded;
+                    } catch (innerErr) {
+                        // Never let marker recording break the chart.
+                    }
+                }
+            }
+        };
+
+        // ---- Plugins / options ---------------------------------------
+        const chartPlugins = [];
+        try {
+            if (typeof this.getDerivedExtrasPlugins === 'function') {
+                const derivedPlugins = this.getDerivedExtrasPlugins();
+                if (Array.isArray(derivedPlugins)) chartPlugins.push(...derivedPlugins);
+            }
+        } catch (err) {
+            // Keep going with the remaining plugins.
+        }
+        chartPlugins.push(comfortEcoShadingPlugin);
+        chartPlugins.push(comfortEcoEventMarkersPlugin);
+        if (traitContextOverlayPlugin) chartPlugins.push(traitContextOverlayPlugin);
+
+        let options = {};
+        try {
+            options = this.getCommonChartOptions(`Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`) || {};
+            if (options.scales && options.scales.x) {
+                options.scales.x = Object.assign({}, options.scales.x);
+                if (rangeStart !== null && rangeEnd !== null && rangeEnd > rangeStart) {
+                    options.scales.x.min = rangeStart;
+                    options.scales.x.max = rangeEnd;
+                }
+            }
+            options.$comfortEcoSnapshotNotes = [];
+            if (ecoOverlay && ecoOverlay.label) options.$comfortEcoSnapshotNotes.push(ecoOverlay.label);
+            if (thresholdLines.length > 0) {
+                for (let i = 0; i < thresholdLines.length; i++) {
+                    const line = thresholdLines[i];
+                    if (!line) continue;
+                    const baseLabel = (typeof line.label === 'string' && line.label) ? line.label : 'Eco threshold';
+                    options.$comfortEcoSnapshotNotes.push(
+                        /latest snapshot/i.test(baseLabel) ? baseLabel : `${baseLabel} (latest snapshot)`);
+                }
+            }
+            if (preconditioningAnnotation) {
+                options.$comfortEcoSnapshotNotes.push('Preconditioning snapshot (latest snapshot)');
+            }
+            try {
+                const scheduleLayer = (overlays.weeklyScheduleLayer && typeof overlays.weeklyScheduleLayer === 'object')
+                    ? overlays.weeklyScheduleLayer : null;
+                if (scheduleLayer) {
+                    let note = (typeof scheduleLayer.label === 'string' && scheduleLayer.label)
+                        ? scheduleLayer.label : 'Scheduled targets (latest snapshot)';
+                    let scheduleTs = num(scheduleLayer.timestampMs);
+                    if (scheduleTs === null && typeof scheduleLayer.timeOfAction !== 'undefined') {
+                        scheduleTs = toMs(scheduleLayer.timeOfAction);
+                    }
+                    if (scheduleTs !== null) note += ` — recorded ${toIso(scheduleTs)}`;
+                    options.$comfortEcoSnapshotNotes.push(note);
+                }
+            } catch (err) {
+                // Snapshot note is additive-only.
+            }
+            options.$comfortEcoAvailability = {
+                available,
+                empty: severeEmpty,
+                ecoAvailable,
+                preconditioningAvailable,
+                hasData: hasAnyData
+            };
+        } catch (err) {
+            options = {};
+        }
+
+        const ChartCtor = (typeof Chart !== 'undefined')
+            ? Chart
+            : ((typeof window !== 'undefined' && window && typeof window.Chart !== 'undefined') ? window.Chart : null);
+        if (!canvas || typeof ChartCtor !== 'function') {
+            this.charts.comfortEco = null;
+            return null;
+        }
+
+        let chart = null;
+        try {
+            chart = new ChartCtor(canvas, {
+                type: 'line',
+                data: { datasets },
+                options,
+                plugins: chartPlugins
+            });
+        } catch (err) {
+            chart = null;
+        }
+
+        if (chart && typeof chart === 'object') {
+            try {
+                chart.$comfortEcoAvailable = available;
+                chart.$comfortEcoEmpty = severeEmpty;
+                chart.$comfortEcoUnavailable = anyUnavailable;
+                chart.$comfortEcoEcoAvailable = ecoAvailable;
+                chart.$comfortEcoPreconditioningAvailable = preconditioningAvailable;
+                chart.$comfortEcoHasData = hasAnyData;
+                chart.$comfortEcoEcoHistoryAvailable = ecoHistoryAvailable;
+                chart.$comfortEcoMarkers = markers.slice();
+                chart.$comfortEcoEventMarkers = markers.slice();
+                chart.$comfortEcoLatestSnapshotMarkers = markers.filter(marker =>
+                    marker.provenance === 'trait_snapshot_latest');
+                chart.$comfortEcoInferredMarkers = markers.filter(marker =>
+                    marker.provenance === 'runtime_inferred');
+                chart.$comfortEcoRegions = regions.slice();
+                chart.$comfortEcoShadingRegions = regions.slice();
+                chart.$comfortEcoBands = ecoBands.slice();
+                chart.$comfortEcoThresholds = thresholdLines.slice();
+                chart.$comfortEcoScheduledCoolData = homeCoolData.slice();
+                chart.$comfortEcoScheduledHeatData = homeHeatData.slice();
+                chart.$comfortEcoActiveCoolData = activeCoolData.slice();
+                chart.$comfortEcoActiveHeatData = activeHeatData.slice();
+                chart.$comfortEcoDatasets = datasets.slice();
+                chart.$comfortEcoEcoOverlay = ecoOverlay;
+                chart.$comfortEcoPreconditioning = preconditioningAnnotation;
+                chart.$comfortEcoRange = {
+                    startMs: rangeStart,
+                    endMs: rangeEnd
+                };
+                chart.$comfortEcoEmptyText = emptyText;
+            } catch (err) {
+                // Stub chart object — never throw.
+            }
+        }
+        this.charts.comfortEco = chart;
+        return chart;
+    }
+
+    // ------------------------------------------------------------------
+    // Equipment stage / aux / emergency / airwave chart.
+    // All metrics (runs, short cycles, coverage, availability, totals) come
+    // from PresenceUtils.summarizeEquipmentState — the single source of
+    // truth. Per-interval chart points only re-shape the same records for
+    // rendering. Defensive: a missing canvas, stub document, stub Chart or
+    // missing PresenceUtils never throws.
+    // ------------------------------------------------------------------
+    _equipmentFiniteNumber(value) {
+        if (typeof value === 'number') return isFinite(value) ? value : null;
+        if (typeof value === 'string' && value.trim() !== '') {
+            const parsed = Number(value);
+            if (isFinite(parsed)) return parsed;
+        }
+        return null;
+    }
+
+    _equipmentTimestampMs(value) {
+        if (value === null || value === undefined) return null;
+        if (value instanceof Date) {
+            const ms = value.getTime();
+            return isFinite(ms) ? ms : null;
+        }
+        if (typeof value === 'number') return isFinite(value) ? value : null;
+        if (typeof value === 'string' && value.trim() !== '') {
+            const parsed = Date.parse(value);
+            if (isFinite(parsed)) return parsed;
+            const numeric = Number(value);
+            if (isFinite(numeric)) return numeric;
+        }
+        return null;
+    }
+
+    _equipmentFieldMs(rec, names) {
+        if (!rec || typeof rec !== 'object') return 0;
+        for (let i = 0; i < names.length; i++) {
+            const value = this._equipmentFiniteNumber(rec[names[i]]);
+            if (value !== null) return value > 0 ? value : 0;
+        }
+        return 0;
+    }
+
+    _equipmentRecordStartMs(rec) {
+        if (!rec || typeof rec !== 'object') return null;
+        let ms = this._equipmentTimestampMs(rec.timestamp);
+        if (ms === null) ms = this._equipmentTimestampMs(rec.interval_start);
+        if (ms === null) ms = this._equipmentTimestampMs(rec.intervalStart);
+        if (ms === null) ms = this._equipmentTimestampMs(rec.x);
+        return ms;
+    }
+
+    // Data cadence: honour an explicit interval field when present, else the
+    // median positive gap between consecutive record timestamps, else 15 min.
+    _deriveEquipmentIntervalMs(records) {
+        const DEFAULT_INTERVAL_MS = 900000;
+        const list = Array.isArray(records) ? records : [];
+        const explicitNames = ['interval_ms', 'intervalMs', 'expected_interval_ms', 'expectedIntervalMs'];
+        for (let i = 0; i < list.length; i++) {
+            const rec = list[i];
+            if (!rec || typeof rec !== 'object') continue;
+            for (let j = 0; j < explicitNames.length; j++) {
+                const v = this._equipmentFiniteNumber(rec[explicitNames[j]]);
+                if (v !== null && v > 0 && v <= 86400000) return v;
+            }
+            const minutes = this._equipmentFiniteNumber(rec.interval_minutes !== undefined
+                ? rec.interval_minutes : rec.intervalMinutes);
+            if (minutes !== null && minutes > 0 && minutes <= 1440) return minutes * 60000;
+        }
+        const stamps = [];
+        for (let i = 0; i < list.length; i++) {
+            const ms = this._equipmentRecordStartMs(list[i]);
+            if (ms !== null) stamps.push(ms);
+        }
+        if (stamps.length >= 2) {
+            stamps.sort((a, b) => a - b);
+            const diffs = [];
+            for (let i = 1; i < stamps.length; i++) {
+                const diff = stamps[i] - stamps[i - 1];
+                if (diff > 0 && diff <= 86400000) diffs.push(diff);
+            }
+            if (diffs.length > 0) {
+                diffs.sort((a, b) => a - b);
+                const mid = Math.floor(diffs.length / 2);
+                const median = (diffs.length % 2 === 1)
+                    ? diffs[mid] : (diffs[mid - 1] + diffs[mid]) / 2;
+                if (median > 0) return median;
+            }
+        }
+        return DEFAULT_INTERVAL_MS;
+    }
+
+    _formatEquipmentDuration(ms) {
+        const n = this._equipmentFiniteNumber(ms);
+        if (n === null || n <= 0) return '0m';
+        const totalMinutes = n / 60000;
+        if (totalMinutes < 1) return `${Math.round(n / 1000)}s`;
+        if (totalMinutes < 60) return `${Math.round(totalMinutes)}m`;
+        const hours = Math.floor(totalMinutes / 60);
+        const minutes = Math.round(totalMinutes % 60);
+        return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+    }
+
+    // Per-interval records clipped to [rangeStart, rangeEnd] for rendering
+    // only; values are the same ms fields summarizeEquipmentState consumes.
+    _buildEquipmentIntervalPoints(records, rangeStart, rangeEnd, intervalMs) {
+        const points = [];
+        if (!Array.isArray(records)) return points;
+        const hasStart = typeof rangeStart === 'number' && isFinite(rangeStart);
+        const hasEnd = typeof rangeEnd === 'number' && isFinite(rangeEnd);
+        for (let i = 0; i < records.length; i++) {
+            const rec = records[i];
+            if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+            const startMs = this._equipmentRecordStartMs(rec);
+            if (startMs === null) continue;
+            const endRaw = this._equipmentTimestampMs(rec.interval_end !== undefined ? rec.interval_end : rec.intervalEnd);
+            const duration = (endRaw !== null && endRaw > startMs) ? (endRaw - startMs) : intervalMs;
+            if (!(duration > 0)) continue;
+            let clipStart = startMs;
+            let clipEnd = startMs + duration;
+            if (hasStart && clipStart < rangeStart) clipStart = rangeStart;
+            if (hasEnd && clipEnd > rangeEnd) clipEnd = rangeEnd;
+            if (clipEnd <= clipStart) continue;
+            const factor = (clipEnd - clipStart) / duration;
+            const scale = (names) => this._equipmentFieldMs(rec, names) * factor;
+            const heatMode = scale(['heat_mode_time', 'heatModeTime']);
+            const coolMode = scale(['cool_mode_time', 'coolModeTime']);
+            const heatCoolMode = scale(['heatcool_mode_time', 'heatCoolModeTime']);
+            const offMode = scale(['off_mode_time', 'offModeTime']);
+            let mode = 'off';
+            if (heatCoolMode > 0) mode = 'heatcool';
+            else if (heatMode > 0) mode = 'heat';
+            else if (coolMode > 0) mode = 'cool';
+            points.push({
+                x: clipStart,
+                mode: mode,
+                heating: scale(['heating_time', 'heatingTime']),
+                cooling: scale(['cooling_time', 'coolingTime']),
+                off: scale(['off_time', 'offTime']),
+                heat1: scale(['heat_stage1_time', 'heatStage1Time']),
+                heat2: scale(['heat_stage2_time', 'heatStage2Time']),
+                heat3: scale(['heat_stage3_time', 'heatStage3Time']),
+                cool1: scale(['cool_stage1_time', 'coolStage1Time']),
+                cool2: scale(['cool_stage2_time', 'coolStage2Time']),
+                cool3: scale(['cool_stage3_time', 'coolStage3Time']),
+                auxHeat: scale(['aux_heat_time', 'auxHeatTime']),
+                emergencyHeat: scale(['emergency_heat_time', 'emergencyHeatTime']),
+                altHeat1: scale(['alt_heat1_time', 'altHeat1Time']),
+                altHeat2: scale(['alt_heat2_time', 'altHeat2Time']),
+                fan: scale(['fan_time', 'fanTime']),
+                airwave: scale(['airwave_time', 'airwaveTime']),
+                heatMode: heatMode,
+                coolMode: coolMode,
+                heatCoolMode: heatCoolMode,
+                offMode: offMode
+            });
+        }
+        points.sort((a, b) => a.x - b.x);
+        return points;
+    }
+
+    // Switch the visible equipment-chart group: 'totals' | 'stages' | 'modes'.
+    // Dataset visibility grouping (no separate control element required).
+    setEquipmentStageView(view) {
+        const chart = this.charts && this.charts.equipmentStage;
+        if (!chart || typeof chart !== 'object') return null;
+        const target = (view === 'totals' || view === 'stages' || view === 'modes') ? view : 'stages';
+        try {
+            const datasets = (chart.data && Array.isArray(chart.data.datasets))
+                ? chart.data.datasets : [];
+            for (let i = 0; i < datasets.length; i++) {
+                const ds = datasets[i];
+                if (!ds || typeof ds !== 'object') continue;
+                const group = ds.equipmentView || 'stages';
+                ds.hidden = group !== target;
+            }
+            chart.$equipmentStageView = target;
+            if (chart.options && typeof chart.options === 'object') {
+                chart.options.$equipmentStageView = target;
+            }
+            if (typeof chart.update === 'function') chart.update();
+        } catch (err) {
+            // Stub chart — never throw.
+        }
+        return target;
+    }
+
+    createEquipmentStageChart(timeSeriesData) {
+        this.charts = this.charts || {};
+
+        // Destroy any previous instance before re-creating.
+        if (this.charts.equipmentStage) {
+            try {
+                if (typeof this.charts.equipmentStage.destroy === 'function') {
+                    this.charts.equipmentStage.destroy();
+                }
+            } catch (err) {
+                // Stub chart without a working destroy() — keep going.
+            }
+            this.charts.equipmentStage = null;
+        }
+
+        const hasDocument = (typeof document !== 'undefined' && document &&
+            typeof document.getElementById === 'function');
+        const getElement = (id) => {
+            if (!hasDocument) return null;
+            try {
+                return document.getElementById(id);
+            } catch (err) {
+                return null;
+            }
+        };
+        const canvas = getElement('equipmentStageChart');
+        const emptyEl = getElement('equipmentStageEmpty');
+        const setElementText = (el, text) => {
+            if (!el) return;
+            try {
+                el.textContent = text;
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+        };
+        const setElementVisible = (el, visible) => {
+            if (!el) return;
+            try {
+                if (el.style) el.style.display = visible ? 'block' : 'none';
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+        };
+
+        // Range bounds from the active date range / zoom window.
+        let rangeStart;
+        let rangeEnd;
+        try {
+            const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs)) {
+                rangeStart = activeRange.startMs;
+            }
+            if (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs)) {
+                rangeEnd = activeRange.endMs;
+            }
+        } catch (err) {
+            // Leave bounds undefined.
+        }
+
+        // Raw filtered records: the same source getFilteredTimeSeriesData()
+        // starts from (prepared points are accepted as a fallback).
+        let sourceRecords = [];
+        try {
+            if (Array.isArray(this.filteredData) && this.filteredData.length > 0) {
+                sourceRecords = this.filteredData;
+            } else if (Array.isArray(this.data)) {
+                sourceRecords = this.data;
+            } else if (Array.isArray(timeSeriesData)) {
+                sourceRecords = timeSeriesData;
+            }
+        } catch (err) {
+            sourceRecords = Array.isArray(timeSeriesData) ? timeSeriesData : [];
+        }
+        if ((!Array.isArray(sourceRecords) || sourceRecords.length === 0) &&
+            Array.isArray(timeSeriesData)) {
+            sourceRecords = timeSeriesData;
+        }
+
+        const expectedIntervalMs = this._deriveEquipmentIntervalMs(sourceRecords);
+
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
+        }
+
+        const showUnavailable = (message) => {
+            setElementText(emptyEl, message);
+            setElementVisible(emptyEl, true);
+            if (canvas) {
+                try {
+                    if (canvas.style) canvas.style.display = 'none';
+                } catch (err) {
+                    // Read-only stub canvas — never throw.
+                }
+            }
+            this.charts.equipmentStage = null;
+            return null;
+        };
+
+        if (!utils || typeof utils.summarizeEquipmentState !== 'function') {
+            return showUnavailable('Equipment stage data unavailable: analysis helpers could not be loaded.');
+        }
+
+        let summary = null;
+        try {
+            const summaryOptions = {
+                expectedIntervalMs: expectedIntervalMs,
+                defaultIntervalMs: expectedIntervalMs,
+                gapToleranceMs: 0,
+                shortCycleThresholdMs: 300000
+            };
+            if (typeof rangeStart === 'number' && isFinite(rangeStart)) {
+                summaryOptions.rangeStart = rangeStart;
+            }
+            if (typeof rangeEnd === 'number' && isFinite(rangeEnd)) {
+                summaryOptions.rangeEnd = rangeEnd;
+            }
+            summary = utils.summarizeEquipmentState(sourceRecords, summaryOptions);
+        } catch (err) {
+            summary = null;
+        }
+
+        if (!summary || typeof summary !== 'object') {
+            return showUnavailable('No equipment stage data available for the selected range.');
+        }
+
+        const coverage = (summary.coverage && typeof summary.coverage === 'object') ? summary.coverage : {};
+        const availability = (summary.availability && typeof summary.availability === 'object')
+            ? summary.availability : {};
+        const intervalCount = this._equipmentFiniteNumber(coverage.intervalCount) || 0;
+        const hasRecords = availability.hasRecords === true;
+        if (!hasRecords || intervalCount === 0) {
+            return showUnavailable('No equipment records with interval timestamps in the selected range — nothing to chart.');
+        }
+
+        const points = this._buildEquipmentIntervalPoints(sourceRecords, rangeStart, rangeEnd, expectedIntervalMs);
+        if (points.length === 0) {
+            return showUnavailable('No equipment intervals fall inside the selected range.');
+        }
+
+        // Single source of truth: availability and the initial visible group are
+        // both derived from the built interval points that also feed the datasets.
+        // Supported equipment fields include stage/aux/emergency/alt/fan/airwave
+        // runtimes AND recorded heat/cool/heatcool/off mode durations.
+        const pointHasPositive = (point, keys) => {
+            for (let i = 0; i < keys.length; i++) {
+                const n = this._equipmentFiniteNumber(point[keys[i]]);
+                if (n !== null && n > 0) return true;
+            }
+            return false;
+        };
+        const stageKeys = ['heat1', 'heat2', 'heat3', 'cool1', 'cool2', 'cool3',
+            'auxHeat', 'emergencyHeat', 'altHeat1', 'altHeat2', 'fan', 'airwave'];
+        const totalKeys = ['heating', 'cooling', 'off'];
+        const modeKeys = ['heatMode', 'coolMode', 'heatCoolMode', 'offMode'];
+        const groupHasData = {
+            stages: points.some(point => pointHasPositive(point, stageKeys)),
+            totals: points.some(point => pointHasPositive(point, totalKeys)),
+            modes: points.some(point => pointHasPositive(point, modeKeys))
+        };
+        const hasAnyEquipmentField = groupHasData.stages || groupHasData.modes || groupHasData.totals;
+
+        if (!hasAnyEquipmentField) {
+            return showUnavailable('Equipment records are present, but none contain stage, fan, aux/emergency/alt heat, aggregate heating/cooling/off runtime totals, or heat/cool/heat+cool/off mode duration data for the selected range.');
+        }
+
+        const toMinutes = (ms) => {
+            const n = this._equipmentFiniteNumber(ms);
+            return (n === null || n <= 0) ? 0 : n / 60000;
+        };
+
+        // Dataset groups: 'totals' (aggregate heating/cooling/off per interval),
+        // 'stages' (every stage/aux/emergency/alt/fan/airwave series), and
+        // 'modes' (heat/cool/heatcool/off mode timeline). All groups are built
+        // and tagged; visibility is switched via setEquipmentStageView().
+        // Initial view prefers stages, then modes, then totals, then stages.
+        let activeView = 'stages';
+        if (groupHasData.stages) activeView = 'stages';
+        else if (groupHasData.modes) activeView = 'modes';
+        else if (groupHasData.totals) activeView = 'totals';
+        const datasetSpecs = [
+            { key: 'heating', label: 'Heating Total', view: 'totals', border: '#f39c12', fill: 'rgba(243, 156, 18, 0.55)' },
+            { key: 'cooling', label: 'Cooling Total', view: 'totals', border: '#45b7d1', fill: 'rgba(69, 183, 209, 0.55)' },
+            { key: 'off', label: 'Off Total', view: 'totals', border: '#95a5a6', fill: 'rgba(149, 165, 166, 0.45)' },
+            { key: 'heat1', label: 'Heat Stage 1', view: 'stages', border: '#e67e22', fill: 'rgba(230, 126, 34, 0.6)' },
+            { key: 'heat2', label: 'Heat Stage 2', view: 'stages', border: '#d35400', fill: 'rgba(211, 84, 0, 0.6)' },
+            { key: 'heat3', label: 'Heat Stage 3', view: 'stages', border: '#c0392b', fill: 'rgba(192, 57, 43, 0.6)' },
+            { key: 'cool1', label: 'Cool Stage 1', view: 'stages', border: '#3498db', fill: 'rgba(52, 152, 219, 0.6)' },
+            { key: 'cool2', label: 'Cool Stage 2', view: 'stages', border: '#2980b9', fill: 'rgba(41, 128, 185, 0.6)' },
+            { key: 'cool3', label: 'Cool Stage 3', view: 'stages', border: '#1f618d', fill: 'rgba(31, 97, 141, 0.6)' },
+            { key: 'auxHeat', label: 'Aux Heat', view: 'stages', border: '#8e44ad', fill: 'rgba(142, 68, 173, 0.6)' },
+            { key: 'emergencyHeat', label: 'Emergency Heat', view: 'stages', border: '#c0392b', fill: 'rgba(231, 76, 60, 0.6)' },
+            { key: 'altHeat1', label: 'Alt Heat 1', view: 'stages', border: '#16a085', fill: 'rgba(22, 160, 133, 0.55)' },
+            { key: 'altHeat2', label: 'Alt Heat 2', view: 'stages', border: '#27ae60', fill: 'rgba(39, 174, 96, 0.55)' },
+            { key: 'fan', label: 'Fan', view: 'stages', border: '#7f8c8d', fill: 'rgba(127, 140, 141, 0.55)' },
+            { key: 'airwave', label: 'Airwave', view: 'stages', border: '#00b894', fill: 'rgba(0, 184, 148, 0.55)' },
+            { key: 'heatMode', label: 'Heat Mode', view: 'modes', border: '#f39c12', fill: 'rgba(243, 156, 18, 0.65)' },
+            { key: 'coolMode', label: 'Cool Mode', view: 'modes', border: '#45b7d1', fill: 'rgba(69, 183, 209, 0.65)' },
+            { key: 'heatCoolMode', label: 'Heat+Cool Mode', view: 'modes', border: '#9b59b6', fill: 'rgba(155, 89, 182, 0.65)' },
+            { key: 'offMode', label: 'Off Mode', view: 'modes', border: '#95a5a6', fill: 'rgba(149, 165, 166, 0.55)' }
+        ];
+        const chartPoints = points.length > 5000
+            ? this._limitChartSeriesPoints(points)
+            : points;
+        const datasets = datasetSpecs.map(spec => ({
+            label: `${spec.label} (minutes)`,
+            data: chartPoints.map(point => ({ x: point.x, y: toMinutes(point[spec.key]) })),
+            backgroundColor: spec.fill,
+            borderColor: spec.border,
+            borderWidth: 1,
+            equipmentView: spec.view,
+            equipmentKey: spec.key,
+            hidden: spec.view !== activeView
+        }));
+
+        // Diagnostics: runs/short cycles are explicitly derived from
+        // contiguous runtime intervals only (gap tolerance 0, gaps never
+        // bridged); coverage gaps are data coverage gaps, not proven outages.
+        const runs = (summary.runs && typeof summary.runs === 'object') ? summary.runs : {};
+        const shortCycles = (summary.shortCycles && typeof summary.shortCycles === 'object') ? summary.shortCycles : {};
+        const gapToleranceMs = 0;
+        const thresholdMs = this._equipmentFiniteNumber(shortCycles.thresholdMs);
+        const coveragePct = this._equipmentFiniteNumber(coverage.coveragePct);
+        const gapsRaw = Array.isArray(coverage.gaps) ? coverage.gaps : [];
+        const gaps = [];
+        const hasStart = typeof rangeStart === 'number' && isFinite(rangeStart);
+        const hasEnd = typeof rangeEnd === 'number' && isFinite(rangeEnd);
+        for (let i = 0; i < gapsRaw.length; i++) {
+            const gap = gapsRaw[i];
+            if (!gap || typeof gap !== 'object') continue;
+            let gStart = this._equipmentTimestampMs(gap.startMs !== undefined ? gap.startMs : gap.start);
+            let gEnd = this._equipmentTimestampMs(gap.endMs !== undefined ? gap.endMs : gap.end);
+            if (gStart === null || gEnd === null) continue;
+            if (hasStart && gStart < rangeStart) gStart = rangeStart;
+            if (hasEnd && gEnd > rangeEnd) gEnd = rangeEnd;
+            if (gEnd <= gStart) continue;
+            gaps.push({ startMs: gStart, endMs: gEnd, durationMs: gEnd - gStart });
+        }
+        const gapDurationMs = gaps.reduce((sum, gap) => sum + gap.durationMs, 0);
+        const diagnostics = [
+            `Run lengths (derived from contiguous runtime intervals only; gaps within gap tolerance ${gapToleranceMs} ms, gaps never bridged): ` +
+                `count=${this._equipmentFiniteNumber(runs.count) || 0}, ` +
+                `mean=${this._formatEquipmentDuration(runs.meanMs)}, ` +
+                `median=${this._formatEquipmentDuration(runs.medianMs)}, ` +
+                `max=${this._formatEquipmentDuration(runs.maxMs)}, ` +
+                `min=${this._formatEquipmentDuration(runs.minMs)}`,
+            `Short cycles (derived from contiguous runtime intervals only; gaps never bridged; threshold ${this._formatEquipmentDuration(thresholdMs === null ? 300000 : thresholdMs)}): ` +
+                `count=${this._equipmentFiniteNumber(shortCycles.count) || 0}`,
+            `Data coverage (data coverage gaps — not proven outages): ` +
+                `${coveragePct === null ? 0 : Math.round(coveragePct * 10) / 10}% covered, ` +
+                `${intervalCount} intervals, ` +
+                `${gaps.length} data coverage gap${gaps.length === 1 ? '' : 's'} (${this._formatEquipmentDuration(gapDurationMs)} missing data)`,
+            `Runtime totals (from summarizeEquipmentState): heating=${this._formatEquipmentDuration(summary.runtime && summary.runtime.heating)}, ` +
+                `cooling=${this._formatEquipmentDuration(summary.runtime && summary.runtime.cooling)}, ` +
+                `fan=${this._formatEquipmentDuration(summary.runtime && summary.runtime.fan)}, ` +
+                `aux=${this._formatEquipmentDuration(summary.runtime && summary.runtime.auxHeat)}, ` +
+                `emergency=${this._formatEquipmentDuration(summary.runtime && summary.runtime.emergencyHeat)}, ` +
+                `airwave=${this._formatEquipmentDuration(summary.runtime && summary.runtime.airwave)}`
+        ];
+
+        let options = {};
+        try {
+            const baseOptions = this.getCommonChartOptions('Equipment runtime (minutes)') || {};
+            const baseScales = baseOptions.scales || {};
+            options = Object.assign({}, baseOptions, {
+                scales: Object.assign({}, baseScales, {
+                    x: Object.assign({}, baseScales.x || {}, { stacked: true }),
+                    y: Object.assign({}, baseScales.y || {}, { stacked: true, beginAtZero: true })
+                })
+            });
+            options.$equipmentDiagnostics = diagnostics.slice();
+            options.$equipmentStageView = activeView;
+            const tooltip = options.plugins && options.plugins.tooltip;
+            if (tooltip) {
+                const callbacks = tooltip.callbacks || (tooltip.callbacks = {});
+                const baseAfterBody = callbacks.afterBody;
+                callbacks.afterBody = (tooltipItems, tooltipOptions) => {
+                    let lines = [];
+                    try {
+                        if (typeof baseAfterBody === 'function') {
+                            const produced = baseAfterBody(tooltipItems, tooltipOptions);
+                            if (Array.isArray(produced)) lines = lines.concat(produced);
+                            else if (produced !== null && produced !== undefined) lines.push(produced);
+                        }
+                    } catch (err) {
+                        // Keep the common callback output unchanged.
+                    }
+                    return lines.concat(diagnostics);
+                };
+            }
+        } catch (err) {
+            options = {};
+        }
+
+        setElementVisible(emptyEl, false);
+        if (!canvas) {
+            this.charts.equipmentStage = null;
+            return null;
+        }
+        try {
+            if (canvas.style) canvas.style.display = '';
+        } catch (err) {
+            // Read-only stub canvas — never throw.
+        }
+
+        const ChartCtor = (typeof Chart !== 'undefined')
+            ? Chart
+            : ((typeof window !== 'undefined' && window && typeof window.Chart !== 'undefined') ? window.Chart : null);
+        if (typeof ChartCtor !== 'function') {
+            this.charts.equipmentStage = null;
+            return null;
+        }
+
+        let chart = null;
+        try {
+            chart = new ChartCtor(canvas, {
+                type: 'bar',
+                data: { datasets },
+                options
+            });
+        } catch (err) {
+            chart = null;
+        }
+
+        if (chart && typeof chart === 'object') {
+            try {
+                chart.$equipmentStageView = activeView;
+                chart.$equipmentStageDiagnostics = diagnostics.slice();
+                chart.$equipmentStageSummary = summary;
+                chart.$equipmentStageRuns = runs;
+                chart.$equipmentStageShortCycles = shortCycles;
+                chart.$equipmentStageCoverage = Object.assign({}, coverage, { gaps });
+                chart.$equipmentStageCoverageGaps = gaps.slice();
+                chart.$equipmentStageRange = { startMs: rangeStart, endMs: rangeEnd };
+                chart.$equipmentStageIntervalMs = expectedIntervalMs;
+                chart.$equipmentStageEmpty = false;
+            } catch (err) {
+                // Stub chart object — never throw.
+            }
+        }
+        this.charts.equipmentStage = chart;
+        try {
+            const viewSelectEl = (typeof document !== 'undefined' && document && typeof document.getElementById === 'function')
+                ? document.getElementById('equipmentStageView') : null;
+            if (viewSelectEl) viewSelectEl.value = activeView;
+        } catch (err) {
+            // Missing/unwritable stub select element — never throw.
+        }
+        return chart;
+    }
+
     createRuntimeChart(timeSeriesData) {
+        if (timeSeriesData.length > 5000) timeSeriesData = this._limitChartSeriesPoints(timeSeriesData);
+        const breakdownFields = [
+            'heatStage1Time', 'heatStage2Time', 'heatStage3Time',
+            'coolStage1Time', 'coolStage2Time', 'coolStage3Time',
+            'auxHeatTime', 'emergencyHeatTime', 'altHeat1Time', 'altHeat2Time',
+            'fanTime', 'airwaveTime', 'offModeTime', 'heatModeTime',
+            'coolModeTime', 'heatcoolModeTime'
+        ];
         // Pre-process runtime data to avoid mapping during aggregation
         const runtimeData = [];
         for (let i = 0; i < timeSeriesData.length; i++) {
             const d = timeSeriesData[i];
-            runtimeData.push({
+            const point = {
                 x: d.x,
                 coolingTime: d.coolingTime,
                 heatingTime: d.heatingTime
-            });
+            };
+            for (const field of breakdownFields) {
+                if (Number.isFinite(d[field])) {
+                    point[field] = d[field];
+                }
+            }
+            runtimeData.push(point);
         }
         
         if (this.dataWorker && runtimeData.length > 1000) {
-            // Use worker for large datasets
+            // Use worker for large datasets. Tag the request so an older
+            // full-range reply cannot overwrite a newer filtered chart.
+            const requestId = ++this._workerAggregationSeq;
+            this._runtimeAggregationRequestId = requestId;
             this.dataWorker.postMessage({
                 type: 'aggregateRuntime',
                 data: {
                     runtimeData: runtimeData,
                     aggregationType: this.runtimeAggregation,
-                    timeZone: this.getDisplayTimeZone()
+                    timeZone: this.getDisplayTimeZone(),
+                    requestId: requestId
                 }
             });
         } else {
+            // Any in-flight large aggregation reply is now stale.
+            this._runtimeAggregationRequestId = null;
             // Process synchronously for small datasets
             const aggregatedRuntimeData = this.aggregateRuntimeData(runtimeData, this.runtimeAggregation, this.getDisplayTimeZone());
             this.updateRuntimeChartWithData(aggregatedRuntimeData, this.runtimeAggregation);
@@ -4688,6 +16416,2160 @@ class NestDataViewer {
     updateRuntimeChart() {
         const timeSeriesData = this.getFilteredTimeSeriesData();
         this.createRuntimeChart(timeSeriesData);
+    }
+
+    // Hook mirroring updateRuntimeChart(): rebuild the comfort / Eco chart
+    // from the current filtered time series when its canvas exists. Null-safe
+    // under stub documents: missing document/canvas is a no-op, never throws.
+    updateComfortEcoChart() {
+        if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+        const canvas = document.getElementById('comfortEcoChart');
+        if (!canvas) return;
+        if (typeof this.createComfortEcoChart !== 'function') return;
+        const timeSeriesData = this.getFilteredTimeSeriesData();
+        this.createComfortEcoChart(timeSeriesData);
+    }
+
+    // ------------------------------------------------------------------
+    // Automation / actor timeline chart.
+    //
+    // Markers come EXCLUSIVELY from PresenceUtils.extractTraitEvents() /
+    // extractTraitEventsWithSkipped(): no synthetic, interpolated, carried
+    // forward or spread events are ever emitted. Each marker is placed at the
+    // helper's own timestampMs; snapshots without a parseable timestamp
+    // (current-state-only traits) produce no marker. Events outside the
+    // active range (activeDateRange and/or the span of dataToUse) are clipped
+    // out. The chart is constructed defensively: missing canvas, missing
+    // PresenceUtils, stub Chart or getElementById never throw.
+    // ------------------------------------------------------------------
+    createRcsChart(dataToUse) {
+        try {
+            return this._createRcsChartImpl(dataToUse);
+        } catch (err) {
+            // Malformed panel/data or hostile stubs must never throw.
+            try {
+                if (this.charts && this.charts.rcs) {
+                    if (typeof this.charts.rcs.destroy === 'function') this.charts.rcs.destroy();
+                    this.charts.rcs = null;
+                }
+            } catch (destroyErr) {
+                /* ignore */
+            }
+            let notice = '';
+            try {
+                notice = (this.rcsPanel && typeof this.rcsPanel.snapshotNotice === 'string')
+                    ? this.rcsPanel.snapshotNotice : '';
+            } catch (noticeErr) {
+                notice = '';
+            }
+            this.rcsChartPayload = {
+                rendered: false,
+                reason: 'no_sensor_history',
+                hasSensorHistory: false,
+                snapshotOnly: true,
+                snapshotNotice: notice,
+                datasets: [],
+                points: [],
+                annotations: [],
+                rangeStartMs: null,
+                rangeEndMs: null
+            };
+            try {
+                if (typeof document !== 'undefined' && document &&
+                    typeof document.getElementById === 'function') {
+                    const emptyEl = document.getElementById('rcsChartEmptyState');
+                    if (emptyEl && emptyEl.style) emptyEl.style.display = 'block';
+                    if (emptyEl && 'hidden' in emptyEl) emptyEl.hidden = false;
+                }
+            } catch (domErr) {
+                /* ignore */
+            }
+            return null;
+        }
+    }
+
+    _createRcsChartImpl(dataToUse) {
+        this.charts = this.charts || {};
+
+        // Destroy any previous instance before re-creating.
+        const destroyExisting = () => {
+            if (this.charts.rcs) {
+                try {
+                    if (typeof this.charts.rcs.destroy === 'function') {
+                        this.charts.rcs.destroy();
+                    }
+                } catch (err) {
+                    // Stub chart without a working destroy() — keep going.
+                }
+                this.charts.rcs = null;
+            }
+        };
+        destroyExisting();
+
+        const hasDocument = (typeof document !== 'undefined' && document &&
+            typeof document.getElementById === 'function');
+        let canvas = null;
+        let emptyEl = null;
+        try {
+            canvas = hasDocument ? document.getElementById('rcsChart') : null;
+            emptyEl = hasDocument ? document.getElementById('rcsChartEmptyState') : null;
+        } catch (err) {
+            canvas = null;
+            emptyEl = null;
+        }
+        const setEmptyState = (isEmpty) => {
+            try {
+                if (emptyEl && emptyEl.style) {
+                    emptyEl.style.display = isEmpty ? 'block' : 'none';
+                }
+                if (emptyEl && 'hidden' in emptyEl) {
+                    emptyEl.hidden = !isEmpty;
+                }
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+        };
+
+        // Resolve the sensor panel model; never recompute sensor history by
+        // hand when the panel already exposes it.
+        let panel = null;
+        try {
+            panel = (typeof this.renderRcsPanel === 'function')
+                ? this.renderRcsPanel()
+                : this.rcsPanel;
+        } catch (err) {
+            panel = (this.rcsPanel && typeof this.rcsPanel === 'object') ? this.rcsPanel : null;
+        }
+        if (!panel || typeof panel !== 'object') {
+            panel = (this.rcsPanel && typeof this.rcsPanel === 'object') ? this.rcsPanel : {};
+        }
+
+        const isPlainObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+        const str = (value) => (typeof value === 'string') ? value : '';
+        const finiteNum = (value) => {
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value.trim() !== '') {
+                const parsed = Number(value);
+                return isFinite(parsed) ? parsed : null;
+            }
+            return null;
+        };
+        const msFromValue = (value) => {
+            if (value instanceof Date) {
+                const t = value.getTime();
+                return isFinite(t) ? t : null;
+            }
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string' && value.trim() !== '') {
+                const trimmed = value.trim();
+                if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+                    const n = Number(trimmed);
+                    if (isFinite(n)) return n;
+                }
+                const parsed = Date.parse(trimmed);
+                return isNaN(parsed) ? null : parsed;
+            }
+            return null;
+        };
+        const isoFromMs = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return '';
+            try {
+                return new Date(ms).toISOString();
+            } catch (err) {
+                return '';
+            }
+        };
+        const safeGet = (obj, key) => {
+            try {
+                if (!obj || typeof obj !== 'object') return undefined;
+                return obj[key];
+            } catch (err) {
+                return undefined;
+            }
+        };
+        const safeKeys = (obj) => {
+            try {
+                if (!obj || typeof obj !== 'object') return [];
+                return Object.keys(obj);
+            } catch (err) {
+                return [];
+            }
+        };
+
+        // Selected-range bounds: explicit active date range when present,
+        // otherwise the span of the supplied time series points.
+        let rangeStartMs = null;
+        let rangeEndMs = null;
+        let explicitRange = false;
+        try {
+            const active = isPlainObject(this.activeDateRange) ? this.activeDateRange : null;
+            if (active) {
+                const s = msFromValue(active.startMs);
+                const e = msFromValue(active.endMs);
+                if (s !== null || e !== null) {
+                    explicitRange = true;
+                    rangeStartMs = s;
+                    rangeEndMs = e;
+                }
+            }
+        } catch (err) {
+            rangeStartMs = null;
+            rangeEndMs = null;
+        }
+        const dataPoints = Array.isArray(dataToUse) ? dataToUse : [];
+        if (rangeStartMs === null || rangeEndMs === null) {
+            let minX = null;
+            let maxX = null;
+            for (const point of dataPoints) {
+                if (!point || typeof point !== 'object') continue;
+                const rawX = (point.x !== undefined) ? point.x
+                    : (point.timestamp !== undefined ? point.timestamp
+                        : (point.timestampMs !== undefined ? point.timestampMs
+                            : point.interval_start));
+                const xMs = msFromValue(rawX);
+                if (xMs === null) continue;
+                if (minX === null || xMs < minX) minX = xMs;
+                if (maxX === null || xMs > maxX) maxX = xMs;
+            }
+            if (minX !== null || maxX !== null) {
+                if (rangeStartMs === null) rangeStartMs = minX;
+                if (rangeEndMs === null) rangeEndMs = maxX;
+            }
+        }
+        const inRange = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return false;
+            if (explicitRange) {
+                if (rangeStartMs !== null && ms < rangeStartMs) return false;
+                if (rangeEndMs !== null && ms > rangeEndMs) return false;
+                return true;
+            }
+            if (rangeStartMs !== null && ms < rangeStartMs) return false;
+            if (rangeEndMs !== null && ms > rangeEndMs) return false;
+            return true;
+        };
+
+        const snapshotNotice = str(panel.snapshotNotice);
+        const panelHasHistory = panel.hasSensorHistory === true;
+        const panelSnapshotOnly = panel.snapshotOnly === true;
+
+        // ---- Sensor identity registry --------------------------------
+        const sensorMeta = new Map();
+        const sensorKeyFor = (id, entityResourceId, name) => {
+            const erid = str(entityResourceId).toLowerCase();
+            if (erid) return 'entity:' + erid;
+            const nm = str(name).toLowerCase().replace(/\s+/g, ' ').trim();
+            if (nm) return 'name:' + nm;
+            const sid = str(id).toLowerCase();
+            return sid ? 'id:' + sid : 'sensor:unknown';
+        };
+        const entrySources = (obj) => {
+            const out = [];
+            if (!isPlainObject(obj)) return out;
+            out.push(obj);
+            for (const k of ['payload', 'value', 'data']) {
+                const v = safeGet(obj, k);
+                if (isPlainObject(v)) out.push(v);
+            }
+            return out;
+        };
+        const firstEntryValue = (obj, keys) => {
+            const sources = entrySources(obj);
+            for (const source of sources) {
+                for (const k of keys) {
+                    const v = safeGet(source, k);
+                    if (v !== undefined && v !== null && v !== '') return v;
+                }
+            }
+            return undefined;
+        };
+        const registerSensor = (seed) => {
+            if (!isPlainObject(seed)) return null;
+            const id = str(firstEntryValue(seed, ['id', 'sensorId', 'sensor_id',
+                'entityResourceId', 'entity_resource_id', 'name',
+                'deviceName', 'device_name'])) || 'sensor';
+            const name = str(firstEntryValue(seed, ['name', 'sensorName', 'sensor_name',
+                'deviceName', 'device_name'])) || id;
+            const entityResourceId = str(firstEntryValue(seed, ['entityResourceId',
+                'entity_resource_id', 'sensorId', 'sensor_id',
+                'deviceId', 'device_id'])) || null;
+            const traitKey = str(firstEntryValue(seed, ['traitKey', 'trait_key', 'metric'])) || '';
+            const key = sensorKeyFor(id, entityResourceId, name);
+            let meta = sensorMeta.get(key);
+            if (!meta) {
+                meta = {
+                    key,
+                    id: id,
+                    name: name,
+                    entityResourceId: entityResourceId,
+                    traitKey: traitKey,
+                    temperature: null,
+                    humidity: null,
+                    battery: null,
+                    status: '',
+                    timestampMs: null,
+                    metricTimestamps: { temperature: null, humidity: null, battery: null },
+                    metricTimestampsProvided: { temperature: false, humidity: false, battery: false },
+                    temperatureTimestampMs: null,
+                    humidityTimestampMs: null,
+                    stale: false
+                };
+                sensorMeta.set(key, meta);
+            }
+            if (!meta.entityResourceId && entityResourceId) meta.entityResourceId = entityResourceId;
+            if ((!meta.name || meta.name === meta.id) && name) meta.name = name;
+            if (!meta.traitKey) meta.traitKey = traitKey;
+            return meta;
+        };
+
+        // Register panel sensors (already display-normalized latest values).
+        const panelSensors = [];
+        const pushPanelSensors = (list) => {
+            if (!Array.isArray(list)) return;
+            for (const item of list) {
+                if (!isPlainObject(item)) continue;
+                panelSensors.push(item);
+                registerSensor(item);
+            }
+        };
+        pushPanelSensors(safeGet(panel, 'sensors'));
+        pushPanelSensors(safeGet(panel, 'associatedSensors'));
+        if (isPlainObject(safeGet(panel, 'activeSensor'))) {
+            panelSensors.push(safeGet(panel, 'activeSensor'));
+            registerSensor(safeGet(panel, 'activeSensor'));
+        }
+        // Record latest snapshot trait values from panel sensors (annotations only).
+        for (const sensor of panelSensors) {
+            const meta = registerSensor(sensor);
+            if (!meta) continue;
+            const temp = finiteNum(safeGet(sensor, 'temperature'));
+            const hum = finiteNum(safeGet(sensor, 'humidity'));
+            const batt = finiteNum(safeGet(sensor, 'battery'));
+            if (temp !== null) meta.temperature = temp;
+            if (hum !== null) meta.humidity = hum;
+            if (batt !== null) meta.battery = batt;
+            const status = str(safeGet(sensor, 'status'));
+            if (status) meta.status = status;
+            const readMetricTs = (metric) => {
+                const mt = safeGet(sensor, 'metricTimestamps');
+                if (isPlainObject(mt)) {
+                    const direct = msFromValue(safeGet(mt, metric));
+                    if (direct !== null) return direct;
+                }
+                const lmb = safeGet(sensor, 'latestByMetric');
+                if (isPlainObject(lmb)) {
+                    const entry = safeGet(lmb, metric);
+                    if (isPlainObject(entry)) {
+                        const fromEntry = msFromValue(safeGet(entry, 'timestampMs'));
+                        if (fromEntry !== null) return fromEntry;
+                    }
+                }
+                return msFromValue(safeGet(sensor, metric + 'TimestampMs'));
+            };
+            const panelProvidesMetricTs = isPlainObject(safeGet(sensor, 'metricTimestamps'))
+                || isPlainObject(safeGet(sensor, 'latestByMetric'));
+            const tempTs = readMetricTs('temperature');
+            const humTs = readMetricTs('humidity');
+            if (panelProvidesMetricTs) {
+                if (!isPlainObject(meta.metricTimestamps)) {
+                    meta.metricTimestamps = { temperature: null, humidity: null, battery: null };
+                }
+                if (!isPlainObject(meta.metricTimestampsProvided)) {
+                    meta.metricTimestampsProvided = { temperature: false, humidity: false, battery: false };
+                }
+                meta.metricTimestampsProvided.temperature = true;
+                meta.metricTimestamps.temperature = tempTs;
+                meta.temperatureTimestampMs = tempTs;
+                if (humTs !== null || safeGet(sensor, 'humidity') !== undefined) {
+                    meta.metricTimestampsProvided.humidity = true;
+                    meta.metricTimestamps.humidity = humTs;
+                    meta.humidityTimestampMs = humTs;
+                }
+            } else {
+                if (tempTs !== null) {
+                    if (!isPlainObject(meta.metricTimestamps)) {
+                        meta.metricTimestamps = { temperature: null, humidity: null, battery: null };
+                    }
+                    meta.metricTimestamps.temperature = tempTs;
+                    meta.temperatureTimestampMs = tempTs;
+                }
+                if (humTs !== null) {
+                    if (!isPlainObject(meta.metricTimestamps)) {
+                        meta.metricTimestamps = { temperature: null, humidity: null, battery: null };
+                    }
+                    meta.metricTimestamps.humidity = humTs;
+                    meta.humidityTimestampMs = humTs;
+                }
+            }
+            const ts = msFromValue(safeGet(sensor, 'timestampMs'));
+            if (ts !== null && (meta.timestampMs === null || ts > meta.timestampMs)) {
+                meta.timestampMs = ts;
+            }
+            if (safeGet(sensor, 'stale') === true) meta.stale = true;
+        }
+
+        // ---- Recorded sensor samples --------------------------------
+        // Each entry: { key, x, y, metric }. Only real recorded samples with
+        // finite timestamps are collected — never interpolated or synthesized.
+        const recorded = [];
+        const seenSample = new Set();
+        const TIMESTAMP_KEYS = ['timestampMs', 'timestamp_ms', 'timestamp',
+            'timestampIso', 'timestamp_iso', 'logTime', 'log_time', 'logTimeMs',
+            'loggedTime', '_timeMs', 'eventTimestamp', 'event_timestamp',
+            'timeOfAction', 'time_of_action', 'lastUpdateTime', 'last_update_time',
+            'recordedAt', 'recorded_at', 'observedAt', 'observed_at',
+            'timeMs', 'time_ms', 'time', 'ts', 't', 'x', 'at', 'date',
+            'interval_start', 'intervalStart'];
+        const TEMP_KEYS = ['temperature', 'temp', 'temperatureC', 'temperature_c',
+            'temperatureF', 'temperature_f', 'temperatureValue', 'temperature_value',
+            'sensorTemperature', 'sensor_temperature', 'remoteTemperature',
+            'remote_temperature', 'indoorTemp', 'indoor_temp'];
+        const HUM_KEYS = ['humidity', 'relativeHumidity', 'relative_humidity',
+            'humidityPercent', 'humidity_percent', 'sensorHumidity', 'sensor_humidity',
+            'remoteHumidity', 'remote_humidity'];
+        const GENERIC_VALUE_KEYS = ['value', 'y', 'reading', 'measurement', 'val'];
+        const firstFinite = (obj, keys) => {
+            const sources = entrySources(obj);
+            for (const source of sources) {
+                for (const k of keys) {
+                    const v = finiteNum(safeGet(source, k));
+                    if (v !== null) return v;
+                }
+            }
+            return null;
+        };
+        const timestampFromContainer = (obj) => {
+            if (!isPlainObject(obj)) return null;
+            for (const k of TIMESTAMP_KEYS) {
+                const raw = safeGet(obj, k);
+                if (raw === undefined || raw === null || raw === '') continue;
+                const ms = msFromValue(raw);
+                if (ms !== null) return ms;
+            }
+            return null;
+        };
+        const sampleTimestamp = (entry) => {
+            const top = timestampFromContainer(entry);
+            if (top !== null) return top;
+            const payload = safeGet(entry, 'payload');
+            if (isPlainObject(payload)) return timestampFromContainer(payload);
+            return null;
+        };
+        const metricForHint = (hint) => {
+            const h = String(hint || '').toLowerCase();
+            if (!h) return null;
+            if (/humid/.test(h)) return 'humidity';
+            if (/batt|volt/.test(h)) return null;
+            if (/temp|thermal|heat|cool/.test(h)) return 'temperature';
+            return null;
+        };
+        const addRecordedPoint = (meta, entry, metricHint) => {
+            if (!meta || !isPlainObject(entry)) return;
+            const ms = sampleTimestamp(entry);
+            if (ms === null) return;
+            const entryMetricHint = firstEntryValue(entry, ['metric'])
+                || firstEntryValue(entry, ['traitKey', 'trait_key', 'type', 'kind']);
+            const hint = metricForHint(entryMetricHint)
+                || metricForHint(metricHint)
+                || metricForHint(meta.traitKey);
+            const temp = firstFinite(entry, TEMP_KEYS);
+            const hum = firstFinite(entry, HUM_KEYS);
+            const generic = firstFinite(entry, GENERIC_VALUE_KEYS);
+            const push = (metric, value) => {
+                if (value === null) return;
+                if (!inRange(ms)) return;
+                const dedupeKey = meta.key + '|' + metric + '|' + ms + '|' + value;
+                if (seenSample.has(dedupeKey)) return;
+                seenSample.add(dedupeKey);
+                recorded.push({ key: meta.key, x: ms, y: value, metric });
+            };
+            if (temp !== null && hum !== null) {
+                push('temperature', temp);
+                push('humidity', hum);
+                return;
+            }
+            if (hint === 'humidity') {
+                if (hum !== null) push('humidity', hum);
+                else if (generic !== null) push('humidity', generic);
+                else if (temp !== null) push('temperature', temp);
+                return;
+            }
+            if (hint === 'temperature') {
+                if (temp !== null) push('temperature', temp);
+                else if (generic !== null) push('temperature', generic);
+                else if (hum !== null) push('humidity', hum);
+                return;
+            }
+            if (temp !== null) push('temperature', temp);
+            if (hum !== null) push('humidity', hum);
+            if (temp === null && hum === null && generic !== null) {
+                const fallbackHint = metricForHint(meta.traitKey) || 'temperature';
+                push(fallbackHint, generic);
+            }
+        };
+        const explicitSampleArrays = (obj) => {
+            const out = [];
+            if (!isPlainObject(obj)) return out;
+            const listKeys = ['samples', 'history', 'series', 'records', 'points',
+                'measurements', 'readings', 'entries', 'sensorSamples', 'sensor_samples',
+                'historySamples', 'history_samples', 'temperatureSamples', 'humiditySamples',
+                'temperatureHistory', 'humidityHistory'];
+            for (const k of listKeys) {
+                const v = safeGet(obj, k);
+                if (Array.isArray(v)) {
+                    out.push({ list: v, explicit: true, key: k });
+                } else if (isPlainObject(v)) {
+                    for (const ck of ['samples', 'points', 'history', 'series', 'records',
+                        'readings', 'measurements', 'data', 'values']) {
+                        const cv = safeGet(v, ck);
+                        if (Array.isArray(cv)) out.push({ list: cv, explicit: true, key: k + '.' + ck });
+                    }
+                }
+            }
+            return out;
+        };
+        const SAMPLE_IDENTITY_KEYS = ['id', 'sensorId', 'sensor_id', 'entityResourceId',
+            'entity_resource_id', 'deviceId', 'device_id', 'deviceName', 'device_name',
+            'sensorName', 'sensor_name', 'name', 'traitKey', 'trait_key', 'metric',
+            'type', 'kind'];
+        const ingestSampleList = (list, seed, metricHint) => {
+            if (!Array.isArray(list)) return;
+            const meta = registerSensor(seed) || registerSensor({});
+            if (!meta) return;
+            for (const item of list) {
+                if (!isPlainObject(item)) continue;
+                const mergedSeed = Object.assign({}, seed || {}, item);
+                const nestedSources = entrySources(item).slice(1);
+                for (const k of SAMPLE_IDENTITY_KEYS) {
+                    const topVal = safeGet(item, k);
+                    if (topVal !== undefined && topVal !== null && topVal !== '') continue;
+                    for (const source of nestedSources) {
+                        const v = safeGet(source, k);
+                        if (v !== undefined && v !== null && v !== '') {
+                            mergedSeed[k] = v;
+                            break;
+                        }
+                    }
+                }
+                const itemMeta = registerSensor(mergedSeed) || meta;
+                addRecordedPoint(itemMeta, item, metricHint);
+            }
+        };
+        const ingestContainer = (container, depth) => {
+            if (!isPlainObject(container) || (typeof depth === 'number' && depth > 3)) return;
+            const level = typeof depth === 'number' ? depth : 0;
+            const handledListKeys = new Set();
+            for (const k of safeKeys(container)) {
+                const v = safeGet(container, k);
+                if (Array.isArray(v)) {
+                    const nk = String(k).toLowerCase().replace(/[^a-z0-9]/g, '');
+                    if (['samples', 'history', 'series', 'records', 'points', 'measurements',
+                        'readings', 'sensordata', 'sensorsamples', 'sensorsamples',
+                        'sensorreadings', 'sensorentries'].includes(nk)) {
+                        handledListKeys.add(k);
+                        ingestSampleList(v, container, metricForHint(k) || safeGet(container, 'traitKey') || k);
+                    } else if (nk === 'entries' || nk === 'snapshots') {
+                        handledListKeys.add(k);
+                        // Multiple trait entries with distinct recorded timestamps
+                        // are real recorded sensor samples (mirrors the panel's
+                        // history rule); a single snapshot stays annotation-only.
+                        const stamps = new Set();
+                        const latestByIdentity = new Map();
+                        const identityForItem = (item) => {
+                            const erid = str(firstEntryValue(item, ['entityResourceId',
+                                'entity_resource_id', 'deviceId', 'device_id',
+                                'sensorId', 'sensor_id']))
+                                || str(firstEntryValue(container, ['entityResourceId',
+                                    'entity_resource_id', 'deviceId', 'device_id',
+                                    'sensorId', 'sensor_id']));
+                            if (erid) return 'entity:' + erid.toLowerCase();
+                            const nm = str(firstEntryValue(item, ['name', 'sensorName',
+                                'sensor_name', 'deviceName', 'device_name']))
+                                || str(firstEntryValue(container, ['name', 'sensorName',
+                                    'sensor_name', 'deviceName', 'device_name']));
+                            if (nm) return 'name:' + nm.toLowerCase().replace(/\s+/g, ' ').trim();
+                            return 'sensor:unknown';
+                        };
+                        for (const item of v) {
+                            if (!isPlainObject(item)) continue;
+                            const ms = sampleTimestamp(item);
+                            if (ms === null) continue;
+                            stamps.add(ms);
+                            const ik = identityForItem(item);
+                            const prev = latestByIdentity.get(ik);
+                            if (prev === undefined || ms > prev) latestByIdentity.set(ik, ms);
+                        }
+                        if (stamps.size >= 2) {
+                            // Samples at a sensor's latest snapshot timestamp stay
+                            // annotation-only, mirroring the panel samples rule.
+                            const historical = v.filter((item) => {
+                                if (!isPlainObject(item)) return false;
+                                const ms = sampleTimestamp(item);
+                                if (ms === null) return true;
+                                return ms !== latestByIdentity.get(identityForItem(item));
+                            });
+                            ingestSampleList(historical, container, metricForHint(k)
+                                || safeGet(container, 'traitKey') || k);
+                        }
+                    }
+                    continue;
+                }
+                if (isPlainObject(v)) {
+                    const nkRaw = String(k);
+                    const nk = nkRaw.toLowerCase().replace(/[^a-z0-9]/g, '');
+                    const looksSensor = /sensor|rcs|trait|sample|history|series|comfort/.test(nk);
+                    if (level === 0 || looksSensor) {
+                        const childSeed = Object.assign({}, v, {
+                            entityResourceId: str(safeGet(v, 'entityResourceId'))
+                                || str(safeGet(v, 'entity_resource_id'))
+                                || str(safeGet(container, 'entityResourceId'))
+                                || undefined,
+                            name: str(safeGet(v, 'name'))
+                                || str(safeGet(container, 'name'))
+                                || undefined,
+                            traitKey: str(safeGet(v, 'traitKey')) || nkRaw
+                        });
+                        ingestContainer(childSeed, level + 1);
+                    }
+                }
+            }
+            // Explicit sample lists directly on this container.
+            const lists = explicitSampleArrays(container);
+            for (const item of lists) {
+                if (handledListKeys.has(item.key)) continue;
+                ingestSampleList(item.list, container, metricForHint(item.key)
+                    || safeGet(container, 'traitKey') || item.key);
+            }
+        };
+
+        // 1) Panel sensor sample arrays (if a panel exposes them).
+        // Samples at the sensor's latest snapshot timestamp stay annotation-only,
+        // mirroring the latest-snapshot history rule.
+        for (const sensor of panelSensors) {
+            const lists = explicitSampleArrays(sensor);
+            const latestMs = msFromValue(safeGet(sensor, 'timestampMs'));
+            for (const item of lists) {
+                const list = latestMs === null ? item.list : item.list.filter((entry) => {
+                    if (!isPlainObject(entry)) return false;
+                    const ms = sampleTimestamp(entry);
+                    return ms === null || ms !== latestMs;
+                });
+                ingestSampleList(list, sensor, metricForHint(item.key));
+            }
+        }
+
+        // 2) Trait snapshot buckets / extras containers.
+        try {
+            const extrasCandidates = [this.traitSnapshots];
+            try {
+                if (typeof this.getFilteredChartExtras === 'function') {
+                    const extras = this.getFilteredChartExtras();
+                    if (extras && typeof extras === 'object') {
+                        extrasCandidates.push(extras.traitContext);
+                        extrasCandidates.push(extras.sensorSamples);
+                    }
+                }
+            } catch (err) {
+                /* extras are optional */
+            }
+            if (this.chartExtras && typeof this.chartExtras === 'object') {
+                extrasCandidates.push(this.chartExtras.traitContext);
+            }
+            if (this.filteredChartExtras && typeof this.filteredChartExtras === 'object') {
+                extrasCandidates.push(this.filteredChartExtras.traitContext);
+            }
+            for (const candidate of extrasCandidates) {
+                if (isPlainObject(candidate)) ingestContainer(candidate, 0);
+            }
+        } catch (err) {
+            /* trait containers are best-effort */
+        }
+
+        // 3) Recorded samples attached to the supplied chart data records.
+        for (const record of dataPoints) {
+            if (!isPlainObject(record)) continue;
+            const recordHasIdentity = !!(str(safeGet(record, 'entityResourceId'))
+                || str(safeGet(record, 'entity_resource_id'))
+                || str(safeGet(record, 'sensorId')) || str(safeGet(record, 'sensor_id'))
+                || str(safeGet(record, 'sensorName')) || str(safeGet(record, 'sensor_name'))
+                || str(safeGet(record, 'deviceName')));
+            if (recordHasIdentity) {
+                const meta = registerSensor(record);
+                if (meta) addRecordedPoint(meta, record, safeGet(record, 'traitKey'));
+            }
+            const lists = explicitSampleArrays(record);
+            for (const item of lists) {
+                const seed = Object.assign({}, record, {
+                    entityResourceId: str(safeGet(record, 'entityResourceId'))
+                        || str(safeGet(record, 'sensorId')) || undefined,
+                    name: str(safeGet(record, 'sensorName'))
+                        || str(safeGet(record, 'name')) || undefined
+                });
+                ingestSampleList(item.list, seed, metricForHint(item.key)
+                    || safeGet(record, 'traitKey') || item.key);
+            }
+            for (const k of safeKeys(record)) {
+                const nk = String(k).toLowerCase().replace(/[^a-z0-9]/g, '');
+                if (!/sensor|rcs/.test(nk)) continue;
+                const v = safeGet(record, k);
+                if (isPlainObject(v)) ingestContainer(v, 0);
+            }
+        }
+
+        // ---- Build datasets (recorded timestamps only) ---------------
+        const datasets = [];
+        const allPoints = [];
+        const bySensorMetric = new Map();
+        for (const sample of recorded) {
+            const mapKey = sample.key + '|' + sample.metric;
+            let bucket = bySensorMetric.get(mapKey);
+            if (!bucket) {
+                bucket = { key: sample.key, metric: sample.metric, points: [] };
+                bySensorMetric.set(mapKey, bucket);
+            }
+            bucket.points.push(sample);
+        }
+        for (const bucket of bySensorMetric.values()) {
+            const meta = sensorMeta.get(bucket.key);
+            if (!meta) continue;
+            // Sort by recorded timestamp; never synthesize intermediate points.
+            bucket.points.sort((a, b) => a.x - b.x);
+            const points = [];
+            for (const sample of bucket.points) {
+                const point = {
+                    x: sample.x,
+                    y: sample.y,
+                    timestampMs: sample.x,
+                    timestampIso: isoFromMs(sample.x),
+                    metric: bucket.metric,
+                    sensorId: meta.id,
+                    sensorName: meta.name,
+                    name: meta.name,
+                    entityResourceId: meta.entityResourceId,
+                    rangeStartMs: rangeStartMs,
+                    rangeEndMs: rangeEndMs,
+                    recorded: true,
+                    synthetic: false
+                };
+                points.push(point);
+                allPoints.push(point);
+            }
+            if (points.length === 0) continue;
+            const metricLabel = bucket.metric === 'humidity' ? 'Humidity' : 'Temperature';
+            datasets.push({
+                label: (meta.name || meta.id || 'Remote sensor') + ' — ' + metricLabel
+                    + ' (recorded samples)',
+                metric: bucket.metric,
+                sensorId: meta.id,
+                sensorName: meta.name,
+                name: meta.name,
+                entityResourceId: meta.entityResourceId,
+                rangeStartMs: rangeStartMs,
+                rangeEndMs: rangeEndMs,
+                data: points
+            });
+        }
+        allPoints.sort((a, b) => a.x - b.x);
+
+        // ---- Latest snapshot annotations (never historical points) ---
+        // Keep the full, unfiltered list for panel-only consumption, and
+        // partition out chart-eligible readings: dated (finite timestampMs)
+        // and inside the active selected range.
+        const snapshotAnnotations = [];
+        const annotations = [];
+        const annotateSnapshot = (meta, metric, value) => {
+            const own = (metric === 'temperature')
+                ? meta.temperatureTimestampMs
+                : (metric === 'humidity' ? meta.humidityTimestampMs : null);
+            const provided = isPlainObject(meta.metricTimestampsProvided)
+                && meta.metricTimestampsProvided[metric] === true;
+            const ownMs = (typeof own === 'number' && isFinite(own)) ? own : null;
+            const ms = provided ? ownMs : (ownMs !== null ? ownMs : meta.timestampMs);
+            const dated = typeof ms === 'number' && isFinite(ms);
+            const isInRange = dated ? inRange(ms) : null;
+            const base = {
+                type: 'latest_snapshot',
+                kind: 'reference_line',
+                label: 'Latest snapshot — ' + (meta.name || meta.id) + ' ' + metric,
+                metric: metric,
+                value: value,
+                sensorId: meta.id,
+                sensorName: meta.name,
+                name: meta.name,
+                entityResourceId: meta.entityResourceId,
+                timestampMs: dated ? ms : null,
+                timestampIso: isoFromMs(dated ? ms : null),
+                rangeStartMs: rangeStartMs,
+                rangeEndMs: rangeEndMs,
+                snapshotOnly: true,
+                isHistorical: false,
+                inRange: isInRange,
+                undated: !dated
+            };
+            snapshotAnnotations.push(base);
+            if (dated && isInRange === true) {
+                annotations.push(Object.assign({}, base, { x: ms }));
+            }
+        };
+        for (const meta of sensorMeta.values()) {
+            const hasValue = meta.temperature !== null || meta.humidity !== null;
+            if (!hasValue) continue;
+            if (meta.temperature !== null) annotateSnapshot(meta, 'temperature', meta.temperature);
+            if (meta.humidity !== null) annotateSnapshot(meta, 'humidity', meta.humidity);
+        }
+        const compareSnapshotAnnotations = (a, b) => {
+            const at = (typeof a.timestampMs === 'number' && isFinite(a.timestampMs)) ? a.timestampMs : Infinity;
+            const bt = (typeof b.timestampMs === 'number' && isFinite(b.timestampMs)) ? b.timestampMs : Infinity;
+            if (at !== bt) return at - bt;
+            const am = String(a.metric || '');
+            const bm = String(b.metric || '');
+            if (am !== bm) return am < bm ? -1 : 1;
+            const as = String(a.sensorId || '');
+            const bs = String(b.sensorId || '');
+            return as < bs ? -1 : (as > bs ? 1 : 0);
+        };
+        snapshotAnnotations.sort(compareSnapshotAnnotations);
+        annotations.sort(compareSnapshotAnnotations);
+
+        const hasRecordedSamples = allPoints.length > 0;
+        const hasSensorHistory = panelHasHistory || hasRecordedSamples;
+        const snapshotOnly = !hasSensorHistory;
+        const effectiveNotice = snapshotNotice || (snapshotOnly
+            ? 'Values are single trait snapshots (latest recorded values) and must not be read as historical sensor curves.'
+            : '');
+
+        if (!hasRecordedSamples) {
+            // No recorded samples: never construct a Chart, destroy any
+            // existing instance, show the empty state and record payload.
+            destroyExisting();
+            setEmptyState(true);
+            try {
+                if (emptyEl && effectiveNotice) emptyEl.textContent = effectiveNotice;
+            } catch (err) {
+                /* read-only stub element */
+            }
+            this.rcsChartPayload = {
+                rendered: false,
+                reason: hasSensorHistory ? 'no_recorded_samples' : 'no_sensor_history',
+                hasSensorHistory: hasSensorHistory,
+                snapshotOnly: snapshotOnly,
+                snapshotNotice: effectiveNotice,
+                datasets: [],
+                points: [],
+                annotations: annotations.map((a) => Object.assign({}, a)),
+                snapshotAnnotations: snapshotAnnotations.map((a) => Object.assign({}, a)),
+                panelOnlySnapshotAnnotations: snapshotAnnotations.map((a) => Object.assign({}, a)),
+                rangeStartMs: rangeStartMs,
+                rangeEndMs: rangeEndMs
+            };
+            return null;
+        }
+
+        setEmptyState(false);
+
+        const payload = {
+            rendered: true,
+            reason: null,
+            hasSensorHistory: true,
+            snapshotOnly: false,
+            snapshotNotice: effectiveNotice,
+            datasets: datasets.map((ds) => ({
+                label: ds.label,
+                metric: ds.metric,
+                sensorId: ds.sensorId,
+                sensorName: ds.sensorName,
+                name: ds.name,
+                entityResourceId: ds.entityResourceId,
+                rangeStartMs: ds.rangeStartMs,
+                rangeEndMs: ds.rangeEndMs,
+                data: ds.data.map((pt) => Object.assign({}, pt))
+            })),
+            points: allPoints.map((pt) => Object.assign({}, pt)),
+            annotations: annotations.map((a) => Object.assign({}, a)),
+            snapshotAnnotations: snapshotAnnotations.map((a) => Object.assign({}, a)),
+            panelOnlySnapshotAnnotations: snapshotAnnotations.map((a) => Object.assign({}, a)),
+            rangeStartMs: rangeStartMs,
+            rangeEndMs: rangeEndMs
+        };
+        this.rcsChartPayload = payload;
+
+        const ChartCtor = (typeof Chart !== 'undefined')
+            ? Chart
+            : ((typeof window !== 'undefined' && window && typeof window.Chart !== 'undefined')
+                ? window.Chart : null);
+        if (!canvas || typeof ChartCtor !== 'function') {
+            return null;
+        }
+
+        const chartDatasets = datasets.map((ds) => ({
+            label: ds.label,
+            data: ds.data.map((pt) => ({ x: pt.x, y: pt.y })),
+            showLine: true,
+            fill: false,
+            tension: 0,
+            spanGaps: false,
+            borderColor: ds.metric === 'humidity' ? '#2980b9' : '#e67e22',
+            backgroundColor: ds.metric === 'humidity' ? '#2980b9' : '#e67e22',
+            pointRadius: 3,
+            pointHoverRadius: 5,
+            metric: ds.metric,
+            sensorId: ds.sensorId,
+            entityResourceId: ds.entityResourceId
+        }));
+
+        const latestSnapshotAnnotationPlugin = {
+            id: 'rcsLatestSnapshotAnnotations',
+            afterUpdate: (chart) => {
+                try {
+                    if (chart && typeof chart === 'object') {
+                        chart.$rcsAnnotations = annotations.map((a) => Object.assign({}, a));
+                        chart.$rcsPoints = allPoints.map((pt) => Object.assign({}, pt));
+                        chart.$rcsDatasets = payload.datasets;
+                        chart.$rcsRange = { startMs: rangeStartMs, endMs: rangeEndMs };
+                    }
+                } catch (err) {
+                    /* stub chart */
+                }
+            },
+            afterDraw: (chart) => {
+                try {
+                    const ctx = chart && chart.ctx;
+                    const area = chart && chart.chartArea;
+                    const scales = chart && chart.scales;
+                    if (!ctx || typeof ctx.fillText !== 'function' || !area || !scales) return;
+                    const yScale = scales.y;
+                    const xScale = scales.x;
+                    if (!yScale || typeof yScale.getPixelForValue !== 'function') return;
+                    if (!xScale || typeof xScale.getPixelForValue !== 'function') return;
+                    ctx.save();
+                    ctx.font = '11px sans-serif';
+                    ctx.fillStyle = '#555';
+                    for (let i = 0; i < annotations.length; i++) {
+                        const a = annotations[i];
+                        if (typeof a.value !== 'number' || !isFinite(a.value)) continue;
+                        if (typeof a.timestampMs !== 'number' || !isFinite(a.timestampMs)) continue;
+                        let xPx = xScale.getPixelForValue(a.timestampMs);
+                        if (typeof xPx !== 'number' || !isFinite(xPx)) {
+                            xPx = (typeof a.x === 'number' && isFinite(a.x)) ? a.x : NaN;
+                        }
+                        if (typeof xPx !== 'number' || !isFinite(xPx)) continue;
+                        const minX = area.left + 4;
+                        const maxX = Math.max(minX, area.right - 60);
+                        xPx = Math.min(maxX, Math.max(minX, xPx));
+                        const yPx = yScale.getPixelForValue(a.value);
+                        if (!isFinite(yPx)) continue;
+                        ctx.fillText(a.label, xPx, Math.max(area.top + 12, yPx - 4));
+                    }
+                    ctx.restore();
+                } catch (err) {
+                    /* drawing must never break the chart */
+                }
+            }
+        };
+
+        let options = {};
+        try {
+            options = (typeof this.getCommonChartOptions === 'function')
+                ? (this.getCommonChartOptions('Remote Comfort Sensing') || {}) : {};
+        } catch (err) {
+            options = {};
+        }
+
+        let chart = null;
+        try {
+            chart = new ChartCtor(canvas, {
+                type: 'scatter',
+                data: { datasets: chartDatasets },
+                options: options,
+                plugins: [latestSnapshotAnnotationPlugin]
+            });
+        } catch (err) {
+            chart = null;
+        }
+
+        if (chart && typeof chart === 'object') {
+            try {
+                chart.$rcsAnnotations = annotations.map((a) => Object.assign({}, a));
+                chart.$rcsPoints = allPoints.map((pt) => Object.assign({}, pt));
+                chart.$rcsDatasets = payload.datasets;
+                chart.$rcsRange = { startMs: rangeStartMs, endMs: rangeEndMs };
+                chart.$rcsPayload = payload;
+            } catch (err) {
+                /* stub chart object — never throw */
+            }
+        }
+        this.charts.rcs = chart;
+        return chart;
+    }
+
+    createUtilityProgramChart(dataToUse) {
+        try {
+            return this._createUtilityProgramChartImpl(dataToUse);
+        } catch (err) {
+            // Malformed panel/data or hostile stubs must never throw.
+            try {
+                if (this.charts && this.charts.utilityProgram) {
+                    if (typeof this.charts.utilityProgram.destroy === 'function') {
+                        this.charts.utilityProgram.destroy();
+                    }
+                    this.charts.utilityProgram = null;
+                }
+            } catch (destroyErr) {
+                /* ignore */
+            }
+            let notice = 'Latest snapshot — not selected-range history';
+            try {
+                if (this.utilityProgramPanel && typeof this.utilityProgramPanel.snapshotNotice === 'string' &&
+                    this.utilityProgramPanel.snapshotNotice) {
+                    notice = this.utilityProgramPanel.snapshotNotice;
+                }
+            } catch (noticeErr) {
+                /* ignore */
+            }
+            this.utilityProgramChartPayload = {
+                rendered: false,
+                hasProgramEvents: false,
+                events: [],
+                markers: [],
+                bands: [],
+                annotations: [],
+                rangeStartMs: null,
+                rangeEndMs: null,
+                provenanceSummary: {},
+                snapshotNotice: notice
+            };
+            try {
+                if (typeof document !== 'undefined' && document &&
+                    typeof document.getElementById === 'function') {
+                    const emptyEl = document.getElementById('utilityProgramChartEmptyState');
+                    if (emptyEl && emptyEl.style) emptyEl.style.display = 'block';
+                    if (emptyEl && 'hidden' in emptyEl) emptyEl.hidden = false;
+                }
+            } catch (domErr) {
+                /* ignore */
+            }
+            return null;
+        }
+    }
+
+    _createUtilityProgramChartImpl(dataToUse) {
+        this.charts = this.charts || {};
+
+        // Destroy any previous instance before re-creating.
+        const destroyExisting = () => {
+            if (this.charts.utilityProgram) {
+                try {
+                    if (typeof this.charts.utilityProgram.destroy === 'function') {
+                        this.charts.utilityProgram.destroy();
+                    }
+                } catch (err) {
+                    // Stub chart without a working destroy() — keep going.
+                }
+                this.charts.utilityProgram = null;
+            }
+        };
+        destroyExisting();
+
+        const hasDocument = (typeof document !== 'undefined' && document &&
+            typeof document.getElementById === 'function');
+        const getElement = (id) => {
+            if (!hasDocument) return null;
+            try {
+                return document.getElementById(id);
+            } catch (err) {
+                return null;
+            }
+        };
+        const canvas = getElement('utilityProgramChart');
+        const emptyEl = getElement('utilityProgramChartEmptyState');
+        const setEmptyState = (isEmpty) => {
+            try {
+                if (emptyEl && emptyEl.style) {
+                    emptyEl.style.display = isEmpty ? 'block' : 'none';
+                }
+                if (emptyEl && 'hidden' in emptyEl) {
+                    emptyEl.hidden = !isEmpty;
+                }
+                if (isEmpty && emptyEl && !emptyEl.textContent) {
+                    emptyEl.textContent = 'No utility program events in the selected range.';
+                }
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+            try {
+                if (canvas && canvas.style) {
+                    canvas.style.display = isEmpty ? 'none' : '';
+                }
+            } catch (err) {
+                // Read-only stub canvas — never throw.
+            }
+        };
+
+        const isPlainObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+        const str = (value) => (typeof value === 'string') ? value : '';
+        const finiteNum = (value) => (typeof value === 'number' && isFinite(value)) ? value : null;
+        const msFromValue = (value) => {
+            if (value === null || value === undefined || value === '') return null;
+            if (value instanceof Date) {
+                const t = value.getTime();
+                return isFinite(t) ? t : null;
+            }
+            if (typeof value === 'number') return isFinite(value) ? value : null;
+            if (typeof value === 'string') {
+                const trimmed = value.trim();
+                if (!trimmed) return null;
+                if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+                    const n = Number(trimmed);
+                    return isFinite(n) ? n : null;
+                }
+                const parsed = Date.parse(trimmed);
+                return isNaN(parsed) ? null : parsed;
+            }
+            if (isPlainObject(value)) {
+                const direct = msFromValue(value.timestampMs);
+                if (direct !== null) return direct;
+                if (typeof value.seconds === 'number' && isFinite(value.seconds)) return value.seconds * 1000;
+                if (value.timestamp !== undefined) return msFromValue(value.timestamp);
+            }
+            return null;
+        };
+        const isoFromMs = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return '';
+            try {
+                return new Date(ms).toISOString();
+            } catch (err) {
+                return '';
+            }
+        };
+        const safeGet = (obj, key) => {
+            try {
+                if (!obj || typeof obj !== 'object') return undefined;
+                return obj[key];
+            } catch (err) {
+                return undefined;
+            }
+        };
+
+        // Resolve the already-implemented panel model; never re-parse traits.
+        let panel = null;
+        try {
+            panel = (typeof this.renderUtilityProgramPanel === 'function')
+                ? this.renderUtilityProgramPanel()
+                : this.utilityProgramPanel;
+        } catch (err) {
+            panel = (this.utilityProgramPanel && typeof this.utilityProgramPanel === 'object')
+                ? this.utilityProgramPanel : null;
+        }
+        if (!isPlainObject(panel)) {
+            panel = isPlainObject(this.utilityProgramPanel) ? this.utilityProgramPanel : {};
+        }
+
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
+        }
+
+        const ACTOR_VOCAB = ['Local', 'Mobile app', 'Schedule learning', 'System/Utility', 'Unknown'];
+        const ACTOR_COLORS = {
+            'Local': '#2980b9',
+            'Mobile app': '#e67e22',
+            'Schedule learning': '#8e44ad',
+            'System/Utility': '#7f8c8d',
+            'Unknown': '#95a5a6'
+        };
+        const ACTOR_KEYS = {
+            'Local': 'local',
+            'Mobile app': 'mobile_app',
+            'Schedule learning': 'schedule_learning',
+            'System/Utility': 'system_utility',
+            'Unknown': 'unknown'
+        };
+        const normalizeActor = (raw, fallbackLabel) => {
+            const matchVocab = (text) => {
+                if (typeof text !== 'string' || !text) return null;
+                const trimmed = text.trim();
+                if (!trimmed) return null;
+                for (let i = 0; i < ACTOR_VOCAB.length; i++) {
+                    if (ACTOR_VOCAB[i].toLowerCase() === trimmed.toLowerCase()) return ACTOR_VOCAB[i];
+                }
+                return null;
+            };
+            const mapRaw = (text) => {
+                if (typeof text !== 'string' || !text) return null;
+                try {
+                    if (utils && typeof utils.normalizeActorMethodLabel === 'function') {
+                        const label = utils.normalizeActorMethodLabel(text);
+                        const vocab = matchVocab(label);
+                        if (vocab) return vocab;
+                    }
+                } catch (err) {
+                    // Fall through to the inline vocabulary.
+                }
+                const key = text.toUpperCase();
+                if (key.indexOf('SCHEDULE_LEARNING') !== -1 || key.indexOf('SCHEDULE LEARNING') !== -1) {
+                    return 'Schedule learning';
+                }
+                if (key.indexOf('MOBILE_APP') !== -1 || key.indexOf('MOBILE APP') !== -1 ||
+                    key.indexOf('PHONE') !== -1 || key.indexOf('IOS') !== -1 ||
+                    key === 'APP' || key.indexOf('_APP') !== -1) {
+                    return 'Mobile app';
+                }
+                if (key.indexOf('LOCAL') !== -1) return 'Local';
+                if (key.indexOf('STRUCTURE_OR_UTILITY') !== -1 || key.indexOf('SYSTEM') !== -1 ||
+                    key.indexOf('UTILITY') !== -1 || key.indexOf('NOBODY') !== -1) {
+                    return 'System/Utility';
+                }
+                return null;
+            };
+            return matchVocab(raw) || matchVocab(fallbackLabel) ||
+                mapRaw(raw) || mapRaw(fallbackLabel) || 'Unknown';
+        };
+
+        // Selected-range bounds: explicit active range first, then data span.
+        let rangeStartMs = null;
+        let rangeEndMs = null;
+        try {
+            const active = isPlainObject(this.activeDateRange) ? this.activeDateRange : null;
+            if (active) {
+                rangeStartMs = msFromValue(safeGet(active, 'startMs'));
+                if (rangeStartMs === null) rangeStartMs = msFromValue(safeGet(active, 'start'));
+                rangeEndMs = msFromValue(safeGet(active, 'endMs'));
+                if (rangeEndMs === null) rangeEndMs = msFromValue(safeGet(active, 'end'));
+            }
+        } catch (err) {
+            rangeStartMs = null;
+            rangeEndMs = null;
+        }
+        const points = Array.isArray(dataToUse) ? dataToUse : [];
+        if (rangeStartMs === null || rangeEndMs === null) {
+            let minX = null;
+            let maxX = null;
+            for (let i = 0; i < points.length; i++) {
+                const point = points[i];
+                if (!point || typeof point !== 'object') continue;
+                const rawX = (point.x !== undefined) ? point.x
+                    : (point.timestamp !== undefined ? point.timestamp
+                        : (point.timestampMs !== undefined ? point.timestampMs : point.interval_start));
+                const xMs = msFromValue(rawX);
+                if (xMs === null) continue;
+                if (minX === null || xMs < minX) minX = xMs;
+                if (maxX === null || xMs > maxX) maxX = xMs;
+            }
+            if (rangeStartMs === null && minX !== null) rangeStartMs = minX;
+            if (rangeEndMs === null && maxX !== null) rangeEndMs = maxX;
+        }
+        const withinRange = (ms) => {
+            if (typeof ms !== 'number' || !isFinite(ms)) return false;
+            if (rangeStartMs !== null && ms < rangeStartMs) return false;
+            if (rangeEndMs !== null && ms > rangeEndMs) return false;
+            return true;
+        };
+
+        const snapshotNotice = str(safeGet(panel, 'snapshotNotice')) ||
+            str(safeGet(safeGet(panel, 'currentSettings'), 'snapshotNotice')) ||
+            'Latest snapshot — not selected-range history';
+
+        const rawEvents = Array.isArray(safeGet(panel, 'events')) ? safeGet(panel, 'events') : [];
+        const includeInRange = (raw) => {
+            const ev = isPlainObject(raw) ? raw : null;
+            if (!ev) return null;
+            const program = str(safeGet(ev, 'program')) || '';
+            const kind = str(safeGet(ev, 'kind')) || '';
+            const eventGuid = str(safeGet(ev, 'eventGuid')) || '';
+            const state = str(safeGet(ev, 'state')) || '';
+            const scheduleMode = str(safeGet(ev, 'scheduleMode')) || '';
+            const stopReason = str(safeGet(ev, 'stopReason')) || '';
+            const partner = str(safeGet(ev, 'partner')) || '';
+            const provenance = str(safeGet(ev, 'provenance')) || '';
+            const source = str(safeGet(ev, 'source')) || '';
+            const entityResourceId = str(safeGet(ev, 'entityResourceId')).trim() || null;
+            const deviceResourceId = str(safeGet(ev, 'deviceResourceId')).trim() || null;
+            const deviceId = str(safeGet(ev, 'deviceId')).trim() || null;
+            const deviceName = str(safeGet(ev, 'deviceName')).trim() || null;
+            const whereId = str(safeGet(ev, 'whereId')).trim() || null;
+            const entityKey = str(safeGet(ev, 'entityKey')).trim() ||
+                entityResourceId || deviceResourceId || deviceId || whereId || deviceName || '';
+            const rawActor = str(safeGet(ev, 'actor')) || '';
+            const rawActorLabel = str(safeGet(ev, 'actorLabel')) || '';
+            const actorLabel = normalizeActor(rawActor, rawActorLabel);
+            const actorKey = ACTOR_KEYS[actorLabel] || 'unknown';
+            const color = ACTOR_COLORS[actorLabel] || ACTOR_COLORS.Unknown;
+
+            const rawStart = msFromValue(safeGet(ev, 'startMs'));
+            const rawEnd = msFromValue(safeGet(ev, 'endMs'));
+            const rawTimestamp = msFromValue(safeGet(ev, 'timestampMs'));
+            const isBand = rawStart !== null && rawEnd !== null && rawEnd > rawStart;
+            let bandStart = null;
+            let bandEnd = null;
+            let bandOverlaps = false;
+            if (isBand) {
+                const overlapStart = (rangeStartMs !== null) ? Math.max(rawStart, rangeStartMs) : rawStart;
+                const overlapEnd = (rangeEndMs !== null) ? Math.min(rawEnd, rangeEndMs) : rawEnd;
+                if (overlapEnd >= overlapStart) {
+                    bandOverlaps = true;
+                    bandStart = overlapStart;
+                    bandEnd = overlapEnd;
+                }
+            }
+            const pointMs = isBand
+                ? (rawStart !== null ? rawStart : rawEnd)
+                : ((rawTimestamp !== null) ? rawTimestamp
+                    : (rawStart !== null ? rawStart : rawEnd));
+            const pointInRange = pointMs !== null && withinRange(pointMs);
+            if (!pointInRange && !bandOverlaps) return null;
+            let eventMs = pointMs;
+            if (!withinRange(eventMs)) {
+                if (bandOverlaps) eventMs = bandStart;
+                else return null;
+            }
+            if (eventMs === null || !withinRange(eventMs)) return null;
+
+            const labelParts = [];
+            if (program || kind) {
+                labelParts.push(program && kind ? `${program} — ${kind}` : (program || kind));
+            }
+            if (rawActorLabel || rawActor) labelParts.push(`actor: ${actorLabel}`);
+            if (scheduleMode) labelParts.push(`schedule: ${scheduleMode}`);
+            if (stopReason) labelParts.push(`stop: ${stopReason}`);
+            if (eventGuid) labelParts.push(`event: ${eventGuid}`);
+            if (entityResourceId) labelParts.push(`entity: ${entityResourceId}`);
+            if (deviceName) labelParts.push(`device: ${deviceName}`);
+            if (deviceId) labelParts.push(`deviceId: ${deviceId}`);
+            if (whereId) labelParts.push(`where: ${whereId}`);
+            if (provenance) labelParts.push(`provenance: ${provenance}`);
+            const label = labelParts.join(' | ') || 'Utility program event';
+
+            const eventObj = {
+                id: str(safeGet(ev, 'id')) || '',
+                program: program,
+                kind: kind,
+                eventGuid: eventGuid,
+                state: state,
+                scheduleMode: scheduleMode,
+                stopReason: stopReason,
+                actor: actorLabel,
+                actorLabel: actorLabel,
+                actorRaw: rawActor,
+                actorKey: actorKey,
+                partner: partner,
+                entityResourceId: entityResourceId,
+                deviceResourceId: deviceResourceId,
+                deviceId: deviceId,
+                deviceName: deviceName,
+                whereId: whereId,
+                entityKey: entityKey,
+                provenance: provenance,
+                source: source,
+                startMs: bandOverlaps ? bandStart : rawStart,
+                endMs: bandOverlaps ? bandEnd : rawEnd,
+                originalStartMs: rawStart,
+                originalEndMs: rawEnd,
+                timestampMs: eventMs,
+                timestampIso: isoFromMs(eventMs),
+                inRange: true,
+                latestSnapshotOnly: false,
+                isBand: isBand,
+                label: label,
+                color: color
+            };
+            const marker = Object.assign({}, eventObj, {
+                x: eventMs,
+                timestampMs: eventMs,
+                label: label,
+                borderColor: color,
+                backgroundColor: color
+            });
+            let band = null;
+            if (isBand && bandOverlaps && bandEnd > bandStart) {
+                band = Object.assign({}, eventObj, {
+                    startMs: bandStart,
+                    endMs: bandEnd,
+                    x: bandStart,
+                    x2: bandEnd,
+                    timestampMs: bandStart,
+                    timestampIso: isoFromMs(bandStart),
+                    label: label,
+                    borderColor: color,
+                    backgroundColor: color
+                });
+            }
+            return { event: eventObj, marker: marker, band: band };
+        };
+
+        const includedEvents = [];
+        const markers = [];
+        const bands = [];
+        for (let i = 0; i < rawEvents.length; i++) {
+            const result = includeInRange(rawEvents[i]);
+            if (!result) continue;
+            includedEvents.push(result.event);
+            markers.push(result.marker);
+            if (result.band) bands.push(result.band);
+        }
+        const sortByTime = (a, b) => {
+            if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs;
+            return String(a.label || '').localeCompare(String(b.label || ''));
+        };
+        includedEvents.sort(sortByTime);
+        markers.sort(sortByTime);
+        bands.sort((a, b) => (a.startMs !== b.startMs) ? a.startMs - b.startMs : a.endMs - b.endMs);
+
+        // Latest-snapshot current settings become annotations only. They are
+        // never turned into historical event markers/bands.
+        const annotations = [];
+        const seenSettings = new WeakSet();
+        const seenAnnotationKeys = {};
+        const addSettingsAnnotation = (record, fallbackProgram) => {
+            if (!isPlainObject(record)) return;
+            if (seenSettings.has(record)) return;
+            seenSettings.add(record);
+            const ts = msFromValue(safeGet(record, 'timestampMs'));
+            if (ts === null) return;
+            if (!withinRange(ts)) return;
+            const program = str(safeGet(record, 'program')) || str(fallbackProgram) || '';
+            const kind = str(safeGet(record, 'kind')) || '';
+            const eventGuid = str(safeGet(record, 'eventGuid')) || '';
+            const state = str(safeGet(record, 'state')) || '';
+            const scheduleMode = str(safeGet(record, 'scheduleMode')) || '';
+            const stopReason = str(safeGet(record, 'stopReason')) || '';
+            const partner = str(safeGet(record, 'partner')) || '';
+            const provenance = str(safeGet(record, 'provenance')) || snapshotNotice;
+            const rawActor = str(safeGet(record, 'actor')) || '';
+            const rawActorLabel = str(safeGet(record, 'actorLabel')) || '';
+            const actorLabel = normalizeActor(rawActor, rawActorLabel);
+            const actorKey = ACTOR_KEYS[actorLabel] || 'unknown';
+            const color = ACTOR_COLORS[actorLabel] || ACTOR_COLORS.Unknown;
+            const dedupeKey = [ts, program, kind, eventGuid, state, scheduleMode, stopReason, actorLabel]
+                .join('\u0001');
+            if (seenAnnotationKeys[dedupeKey]) return;
+            seenAnnotationKeys[dedupeKey] = true;
+            const parts = [snapshotNotice];
+            if (program) parts.push(`${program} settings`);
+            if (state) parts.push(`state: ${state}`);
+            if (scheduleMode) parts.push(`schedule: ${scheduleMode}`);
+            if (stopReason) parts.push(`stop: ${stopReason}`);
+            if (eventGuid) parts.push(`event: ${eventGuid}`);
+            if (partner) parts.push(`partner: ${partner}`);
+            if (rawActorLabel || rawActor) parts.push(`actor: ${actorLabel}`);
+            if (provenance) parts.push(`provenance: ${provenance}`);
+            annotations.push({
+                timestampMs: ts,
+                timestampIso: isoFromMs(ts),
+                x: ts,
+                program: program,
+                kind: kind,
+                eventGuid: eventGuid,
+                state: state,
+                scheduleMode: scheduleMode,
+                stopReason: stopReason,
+                partner: partner,
+                provenance: provenance,
+                actor: actorLabel,
+                actorLabel: actorLabel,
+                actorRaw: rawActor,
+                actorKey: actorKey,
+                latestSnapshotOnly: true,
+                snapshotOnly: true,
+                inRange: true,
+                snapshotNotice: snapshotNotice,
+                label: parts.join(' | '),
+                color: color
+            });
+        };
+        let currentSettings = {};
+        try {
+            const cs = safeGet(panel, 'currentSettings');
+            if (isPlainObject(cs)) currentSettings = cs;
+        } catch (err) {
+            currentSettings = {};
+        }
+        addSettingsAnnotation(currentSettings, '');
+        const settingsContainers = [safeGet(currentSettings, 'programs'), safeGet(currentSettings, 'entries')];
+        for (let c = 0; c < settingsContainers.length; c++) {
+            const container = settingsContainers[c];
+            if (!isPlainObject(container)) continue;
+            let keys = [];
+            try { keys = Object.keys(container); } catch (err) { keys = []; }
+            for (let k = 0; k < keys.length; k++) {
+                const key = keys[k];
+                const value = safeGet(container, key);
+                if (!isPlainObject(value)) continue;
+                const fallbackProgram = (c === 0) ? key : '';
+                addSettingsAnnotation(value, fallbackProgram);
+            }
+        }
+        annotations.sort(sortByTime);
+
+        const hasProgramEvents = includedEvents.length > 0;
+
+        let provenanceSummary = {};
+        try {
+            const rawSummary = safeGet(panel, 'provenanceSummary');
+            if (isPlainObject(rawSummary)) {
+                const summaryKeys = Object.keys(rawSummary);
+                for (let i = 0; i < summaryKeys.length; i++) {
+                    const key = summaryKeys[i];
+                    const value = safeGet(rawSummary, key);
+                    if (typeof value === 'number' && isFinite(value)) provenanceSummary[key] = value;
+                }
+            } else {
+                for (let i = 0; i < includedEvents.length; i++) {
+                    const prov = includedEvents[i].provenance || snapshotNotice;
+                    provenanceSummary[prov] = (provenanceSummary[prov] || 0) + 1;
+                }
+            }
+        } catch (err) {
+            provenanceSummary = {};
+        }
+
+        const payload = {
+            rendered: false,
+            hasProgramEvents: hasProgramEvents,
+            events: includedEvents,
+            markers: markers,
+            bands: bands,
+            annotations: annotations,
+            rangeStartMs: rangeStartMs,
+            rangeEndMs: rangeEndMs,
+            provenanceSummary: provenanceSummary,
+            snapshotNotice: snapshotNotice
+        };
+        this.utilityProgramChartPayload = payload;
+
+        if (!hasProgramEvents) {
+            setEmptyState(true);
+            this.charts.utilityProgram = null;
+            return null;
+        }
+
+        const ChartCtor = (typeof Chart !== 'undefined')
+            ? Chart
+            : ((typeof window !== 'undefined' && window && typeof window.Chart !== 'undefined')
+                ? window.Chart : null);
+        if (!canvas || typeof ChartCtor !== 'function') {
+            setEmptyState(false);
+            this.charts.utilityProgram = null;
+            return null;
+        }
+
+        // Group marker points and band spans by actor vocabulary so each
+        // actor gets a deterministic color/legend key.
+        const actorOrder = ACTOR_VOCAB.slice();
+        const markersByActor = {};
+        for (let i = 0; i < markers.length; i++) {
+            const m = markers[i];
+            if (!markersByActor[m.actor]) markersByActor[m.actor] = [];
+            markersByActor[m.actor].push(m);
+        }
+        const bandsByActor = {};
+        for (let i = 0; i < bands.length; i++) {
+            const b = bands[i];
+            if (!bandsByActor[b.actor]) bandsByActor[b.actor] = [];
+            bandsByActor[b.actor].push(b);
+        }
+        const actors = actorOrder.filter((a) => markersByActor[a] || bandsByActor[a]);
+        const datasets = [];
+        for (let i = 0; i < actors.length; i++) {
+            const actor = actors[i];
+            const color = ACTOR_COLORS[actor] || ACTOR_COLORS.Unknown;
+            const actorMarkers = markersByActor[actor] || [];
+            if (actorMarkers.length > 0) {
+                datasets.push({
+                    label: `Utility programs — ${actor}`,
+                    data: actorMarkers.map((m) => Object.assign({}, m, { x: m.timestampMs, y: 0 })),
+                    showLine: false,
+                    borderColor: color,
+                    backgroundColor: color,
+                    pointRadius: 7,
+                    pointHoverRadius: 9,
+                    pointStyle: 'rectRot',
+                    $utilityProgramActor: actor,
+                    $utilityProgramActorKey: ACTOR_KEYS[actor] || 'unknown',
+                    $utilityProgramKind: 'marker'
+                });
+            }
+            const actorBands = bandsByActor[actor] || [];
+            if (actorBands.length > 0) {
+                const bandPoints = [];
+                for (let j = 0; j < actorBands.length; j++) {
+                    const b = actorBands[j];
+                    bandPoints.push(Object.assign({}, b, { x: b.startMs, y: 0 }));
+                    bandPoints.push(Object.assign({}, b, { x: b.endMs, y: 0 }));
+                }
+                datasets.push({
+                    label: `Utility program bands — ${actor}`,
+                    data: bandPoints,
+                    showLine: true,
+                    borderColor: color,
+                    backgroundColor: 'rgba(0,0,0,0.06)',
+                    fill: false,
+                    tension: 0,
+                    pointRadius: 0,
+                    borderWidth: 3,
+                    $utilityProgramActor: actor,
+                    $utilityProgramActorKey: ACTOR_KEYS[actor] || 'unknown',
+                    $utilityProgramKind: 'band'
+                });
+            }
+        }
+
+        const annotationPlugin = {
+            id: 'utilityProgramAnnotations',
+            afterUpdate: (chart) => {
+                try {
+                    if (chart && typeof chart === 'object') {
+                        chart.$utilityProgramPayload = payload;
+                        chart.$utilityProgramEvents = includedEvents.map((e) => Object.assign({}, e));
+                        chart.$utilityProgramMarkers = markers.map((m) => Object.assign({}, m));
+                        chart.$utilityProgramBands = bands.map((b) => Object.assign({}, b));
+                        chart.$utilityProgramAnnotations = annotations.map((a) => Object.assign({}, a));
+                    }
+                } catch (err) {
+                    /* stub chart */
+                }
+            },
+            afterDraw: (chart) => {
+                try {
+                    const ctx = chart && chart.ctx;
+                    const area = chart && chart.chartArea;
+                    const scales = chart && chart.scales;
+                    if (!ctx || typeof ctx.fillText !== 'function' || !area || !scales) return;
+                    const xScale = scales.x;
+                    if (!xScale || typeof xScale.getPixelForValue !== 'function') return;
+                    ctx.save();
+                    for (let i = 0; i < bands.length; i++) {
+                        const b = bands[i];
+                        const x1 = xScale.getPixelForValue(b.startMs);
+                        const x2 = xScale.getPixelForValue(b.endMs);
+                        if (!isFinite(x1) || !isFinite(x2)) continue;
+                        ctx.fillStyle = 'rgba(0,0,0,0.06)';
+                        ctx.fillRect(Math.min(x1, x2), area.top, Math.abs(x2 - x1), area.bottom - area.top);
+                    }
+                    ctx.font = '11px sans-serif';
+                    for (let i = 0; i < annotations.length; i++) {
+                        const a = annotations[i];
+                        const x = xScale.getPixelForValue(a.timestampMs);
+                        if (!isFinite(x)) continue;
+                        ctx.fillStyle = a.color || '#555';
+                        ctx.fillText(a.label, Math.max(area.left + 4, x), area.top + 14 + ((i % 4) * 14));
+                    }
+                    ctx.restore();
+                } catch (err) {
+                    /* drawing must never break the chart */
+                }
+            }
+        };
+
+        let options = {};
+        try {
+            const base = (typeof this.getCommonChartOptions === 'function')
+                ? (this.getCommonChartOptions('Utility Programs') || {}) : {};
+            options = Object.assign({}, base);
+            options.plugins = Object.assign({}, options.plugins || {});
+            options.plugins.tooltip = Object.assign({}, options.plugins.tooltip || {});
+            const existingCallbacks = options.plugins.tooltip.callbacks || {};
+            options.plugins.tooltip.callbacks = Object.assign({}, existingCallbacks, {
+                label: (context) => {
+                    try {
+                        const raw = (context && context.raw) ? context.raw : {};
+                        return raw.label || 'Utility program event';
+                    } catch (err) {
+                        return 'Utility program event';
+                    }
+                }
+            });
+        } catch (err) {
+            options = {};
+        }
+
+        let chart = null;
+        try {
+            chart = new ChartCtor(canvas, {
+                type: 'scatter',
+                data: { datasets: datasets },
+                options: options,
+                plugins: [annotationPlugin]
+            });
+        } catch (err) {
+            chart = null;
+        }
+
+        if (chart && typeof chart === 'object') {
+            payload.rendered = true;
+            try {
+                chart.$utilityProgramPayload = payload;
+                chart.$utilityProgramEvents = includedEvents.map((e) => Object.assign({}, e));
+                chart.$utilityProgramMarkers = markers.map((m) => Object.assign({}, m));
+                chart.$utilityProgramBands = bands.map((b) => Object.assign({}, b));
+                chart.$utilityProgramAnnotations = annotations.map((a) => Object.assign({}, a));
+                chart.$utilityProgramRange = { startMs: rangeStartMs, endMs: rangeEndMs };
+                chart.$utilityProgramActors = actors.slice();
+                chart.$utilityProgramActorsByLabel = Object.assign({}, markersByActor);
+                chart.$utilityProgramAvailable = true;
+                chart.$utilityProgramEmpty = false;
+            } catch (err) {
+                /* stub chart object — never throw */
+            }
+            this.charts.utilityProgram = chart;
+            setEmptyState(false);
+            return chart;
+        }
+
+        payload.rendered = false;
+        this.charts.utilityProgram = null;
+        setEmptyState(true);
+        return null;
+    }
+
+    createAutomationTimelineChart(dataToUse) {
+        this.charts = this.charts || {};
+
+        // Destroy any previous instance before re-creating.
+        if (this.charts.automationTimeline) {
+            try {
+                if (typeof this.charts.automationTimeline.destroy === 'function') {
+                    this.charts.automationTimeline.destroy();
+                }
+            } catch (err) {
+                // Stub chart without a working destroy() — keep going.
+            }
+            this.charts.automationTimeline = null;
+        }
+
+        const hasDocument = (typeof document !== 'undefined' && document &&
+            typeof document.getElementById === 'function');
+        const canvas = hasDocument ? document.getElementById('automationTimelineChart') : null;
+        const emptyEl = hasDocument ? document.getElementById('automationTimelineEmpty') : null;
+        const setEmptyState = (isEmpty) => {
+            try {
+                if (emptyEl && emptyEl.style) {
+                    emptyEl.style.display = isEmpty ? 'block' : 'none';
+                }
+            } catch (err) {
+                // Read-only stub element — never throw.
+            }
+        };
+
+        const laneOrder = [
+            'Presence',
+            'Eco',
+            'Setpoint/Schedule/Hold',
+            'Utility/Seasonal Savings',
+            'Preconditioning/Fan',
+            'Notifications',
+            'Other'
+        ];
+        const provenanceOrder = ['explicit_snapshot', 'inferred_runtime', 'exact_structuremode'];
+        const laneIndex = (lane) => {
+            const idx = laneOrder.indexOf(lane);
+            return idx === -1 ? laneOrder.length - 1 : idx;
+        };
+        // Derive the category lane purely from traitKey (never from file paths
+        // or device ids).
+        const classifyLane = (traitKey) => {
+            const key = (typeof traitKey === 'string') ? traitKey : '';
+            if (!key) return 'Other';
+            if (/notification|message|alert|reminder/i.test(key)) return 'Notifications';
+            if (/precondition|fan/i.test(key)) return 'Preconditioning/Fan';
+            if (/utility|seasonal|savings|demand|energy|rebate/i.test(key)) return 'Utility/Seasonal Savings';
+            if (/target|setpoint|schedule|hold|thermostat|occupancy/i.test(key)) return 'Setpoint/Schedule/Hold';
+            if (/eco/i.test(key)) return 'Eco';
+            if (/presence|structure|away|home|occupan/i.test(key)) return 'Presence';
+            return 'Other';
+        };
+        const normalizeProvenance = (provenance) => {
+            if (provenance === 'inferred_runtime') return 'inferred_runtime';
+            if (provenance === 'exact_structuremode') return 'exact_structuremode';
+            return 'explicit_snapshot';
+        };
+
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
+        }
+
+        const extractTraitEventsSafe = (sources) => {
+            let events = [];
+            let skipped = 0;
+            if (!utils || (typeof utils.extractTraitEvents !== 'function' &&
+                typeof utils.extractTraitEventsWithSkipped !== 'function')) {
+                return { events, skipped };
+            }
+            try {
+                let extracted = null;
+                if (typeof utils.extractTraitEventsWithSkipped === 'function') {
+                    try {
+                        extracted = utils.extractTraitEventsWithSkipped(sources);
+                    } catch (err) {
+                        extracted = null;
+                    }
+                }
+                if (extracted && Array.isArray(extracted.events)) {
+                    events = extracted.events;
+                    skipped = Number.isFinite(extracted.skipped) ? extracted.skipped : 0;
+                } else if (typeof utils.extractTraitEvents === 'function') {
+                    const list = utils.extractTraitEvents(sources);
+                    events = Array.isArray(list) ? list : [];
+                    skipped = Number.isFinite(events.skippedCount) ? events.skippedCount : 0;
+                }
+            } catch (err) {
+                events = [];
+                skipped = 0;
+            }
+            return { events, skipped };
+        };
+
+        let events = [];
+        let skipped = 0;
+        if (utils && (typeof utils.extractTraitEvents === 'function' ||
+            typeof utils.extractTraitEventsWithSkipped === 'function')) {
+            let sources = null;
+            let extras = null;
+            try {
+                extras = (typeof this.getFilteredChartExtras === 'function')
+                    ? this.getFilteredChartExtras() : null;
+            } catch (err) {
+                extras = null;
+            }
+            if (this.traitSnapshots && typeof this.traitSnapshots === 'object' &&
+                Object.keys(this.traitSnapshots).length > 0) {
+                sources = this.traitSnapshots;
+            } else if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                !Array.isArray(extras.traitContext)) {
+                sources = extras.traitContext;
+            }
+
+            const traitResult = extractTraitEventsSafe(sources);
+            events = traitResult.events;
+            skipped = traitResult.skipped;
+
+            // Imported Message Center notifications are normalized once by the
+            // canonical buildMessageCenterNotifications() helper (never by
+            // re-parsing raw JSONL here) and mapped into trait-snapshot-shaped
+            // entries so they flow through the exact same extraction and
+            // range-clipping path as trait snapshots. Notifications without a
+            // finite timestampMs omit logTime and are counted as skipped.
+            let notifications = [];
+            try {
+                if (typeof this.buildMessageCenterNotifications === 'function') {
+                    const built = this.buildMessageCenterNotifications();
+                    notifications = Array.isArray(built) ? built : [];
+                }
+            } catch (err) {
+                notifications = [];
+            }
+            if (notifications.length > 0) {
+                const notificationMeta = [];
+                const notificationSources = [];
+                for (let i = 0; i < notifications.length; i++) {
+                    const raw = notifications[i];
+                    const item = (raw && typeof raw === 'object') ? raw : {};
+                    const ts = (typeof item.timestampMs === 'number' && isFinite(item.timestampMs))
+                        ? item.timestampMs : null;
+                    const title = (typeof item.title === 'string' && item.title.trim())
+                        ? item.title.trim() : 'Message center notification';
+                    const kind = (typeof item.kind === 'string' && item.kind.trim())
+                        ? item.kind.trim() : 'message center';
+                    const actorLabel = (typeof item.actorLabel === 'string' && item.actorLabel)
+                        ? item.actorLabel : 'Unknown';
+                    const payload = {
+                        __automationMessageCenter: true,
+                        __automationNotificationIndex: notificationMeta.length,
+                        title: title,
+                        kind: kind,
+                        text: (typeof item.text === 'string') ? item.text : '',
+                        source: (typeof item.source === 'string' && item.source)
+                            ? item.source : 'message center'
+                    };
+                    notificationMeta.push({ title, kind, actorLabel });
+                    const entry = {
+                        traitKey: 'app_notification',
+                        sourcePath: 'message center',
+                        provenance: 'explicit_snapshot',
+                        payload: payload
+                    };
+                    if (ts !== null) entry.logTime = ts;
+                    notificationSources.push(entry);
+                }
+                const notificationResult = extractTraitEventsSafe(notificationSources);
+                for (let i = 0; i < notificationResult.events.length; i++) {
+                    const ev = notificationResult.events[i];
+                    const p = (ev && ev.payload) ? ev.payload : null;
+                    if (!p || p.__automationMessageCenter !== true) continue;
+                    const meta = notificationMeta[p.__automationNotificationIndex];
+                    if (!meta) continue;
+                    ev.label = meta.title;
+                    ev.displayState = meta.kind;
+                    ev.actorLabel = meta.actorLabel;
+                }
+                events = events.concat(notificationResult.events);
+                skipped += notificationResult.skipped;
+            }
+        }
+
+        // Resolve the active clip range: activeDateRange when present, else
+        // the span of the time-series data handed to the chart.
+        let rangeStart = null;
+        let rangeEnd = null;
+        try {
+            const active = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (active && typeof active.startMs === 'number' && isFinite(active.startMs)) {
+                rangeStart = active.startMs;
+            }
+            if (active && typeof active.endMs === 'number' && isFinite(active.endMs)) {
+                rangeEnd = active.endMs;
+            }
+        } catch (err) {
+            rangeStart = null;
+            rangeEnd = null;
+        }
+        if (rangeStart === null || rangeEnd === null) {
+            const toMs = (value) => {
+                if (value === null || value === undefined) return null;
+                if (value instanceof Date) return value.getTime();
+                if (typeof value === 'number') return value;
+                const parsed = new Date(value).getTime();
+                return Number.isFinite(parsed) ? parsed : null;
+            };
+            const points = Array.isArray(dataToUse) ? dataToUse : [];
+            for (let i = 0; i < points.length; i++) {
+                const p = points[i];
+                if (!p || typeof p !== 'object') continue;
+                const ms = toMs(p.x !== undefined ? p.x : p.timestamp);
+                if (ms === null) continue;
+                if (rangeStart === null || ms < rangeStart) rangeStart = ms;
+                if (rangeEnd === null || ms > rangeEnd) rangeEnd = ms;
+            }
+        }
+
+        // Clip events to the active range; keep only events that carry the
+        // helper's own finite timestampMs.
+        const clipped = [];
+        for (let i = 0; i < events.length; i++) {
+            const ev = events[i];
+            if (!ev || typeof ev !== 'object') continue;
+            const ts = ev.timestampMs;
+            if (typeof ts !== 'number' || !isFinite(ts)) continue;
+            if (rangeStart !== null && ts < rangeStart) continue;
+            if (rangeEnd !== null && ts > rangeEnd) continue;
+            clipped.push(ev);
+        }
+        clipped.sort((a, b) => a.timestampMs - b.timestampMs);
+
+        // Group into lane+provenance datasets so inferred_runtime markers can
+        // be drawn with a dashed style. Actor labels come straight from the
+        // helper's actorLabel.
+        const laneColors = {
+            'Presence': '#3498db',
+            'Eco': '#27ae60',
+            'Setpoint/Schedule/Hold': '#e67e22',
+            'Utility/Seasonal Savings': '#9b59b6',
+            'Preconditioning/Fan': '#16a085',
+            'Notifications': '#e74c3c',
+            'Other': '#7f8c8d'
+        };
+        const buckets = {};
+        const actorSet = {};
+        const provenanceSet = {};
+        for (let i = 0; i < clipped.length; i++) {
+            const ev = clipped[i];
+            const lane = classifyLane(ev.traitKey);
+            const provenance = normalizeProvenance(ev.provenance);
+            const actorLabel = (typeof ev.actorLabel === 'string' && ev.actorLabel)
+                ? ev.actorLabel : 'Unknown';
+            actorSet[actorLabel] = true;
+            provenanceSet[provenance] = true;
+            const bucketKey = lane + '|' + provenance;
+            if (!buckets[bucketKey]) {
+                buckets[bucketKey] = { lane, provenance, points: [] };
+            }
+            buckets[bucketKey].points.push({
+                x: ev.timestampMs,
+                y: laneIndex(lane),
+                timestampMs: ev.timestampMs,
+                provenance,
+                actorLabel,
+                traitKey: ev.traitKey || null,
+                label: ev.label || null,
+                displayState: ev.displayState || null,
+                changeReasonLabel: ev.changeReasonLabel || null,
+                sourcePath: ev.sourcePath || ''
+            });
+        }
+
+        const datasets = [];
+        const bucketKeys = Object.keys(buckets);
+        for (let i = 0; i < bucketKeys.length; i++) {
+            const entry = buckets[bucketKeys[i]];
+            const color = laneColors[entry.lane] || laneColors.Other;
+            const inferred = entry.provenance === 'inferred_runtime';
+            datasets.push({
+                label: entry.lane + ' — ' + entry.provenance,
+                data: entry.points,
+                showLine: false,
+                borderColor: color,
+                backgroundColor: color,
+                borderWidth: inferred ? 2 : 0,
+                borderDash: inferred ? [6, 4] : [],
+                pointRadius: 6,
+                pointHoverRadius: 8,
+                pointBorderColor: color,
+                pointBackgroundColor: inferred ? 'rgba(255,255,255,0.65)' : color,
+                pointBorderWidth: 2,
+                pointStyle: inferred ? 'triangle' : 'circle',
+                $provenance: entry.provenance,
+                $lane: entry.lane
+            });
+        }
+
+        const actors = Object.keys(actorSet).sort();
+        const provenanceLegendEntries = provenanceOrder.map((prov) => ({
+            provenance: prov,
+            dashed: prov === 'inferred_runtime',
+            present: provenanceSet[prov] === true
+        }));
+        const isAvailable = clipped.length > 0;
+
+        setEmptyState(!isAvailable);
+
+        const ChartCtor = (typeof Chart !== 'undefined')
+            ? Chart
+            : ((typeof window !== 'undefined' && window && typeof window.Chart !== 'undefined') ? window.Chart : null);
+        if (!canvas || typeof ChartCtor !== 'function') {
+            return null;
+        }
+
+        // Inline legend plugin: documents provenance labels (dashed for
+        // inferred_runtime) and the actor labels surfaced by the helper.
+        const provenanceLegendPlugin = {
+            id: 'automationTimelineProvenanceLegend',
+            afterUpdate: (chart) => {
+                try {
+                    if (chart && typeof chart === 'object') {
+                        chart.$automationTimelineLegendEntries = provenanceLegendEntries.map((e) => ({
+                            provenance: e.provenance,
+                            dashed: e.dashed,
+                            present: e.present
+                        }));
+                        chart.$automationTimelineActors = actors.slice();
+                    }
+                } catch (err) {
+                    // Stub chart object — never throw.
+                }
+            },
+            afterDraw: (chart) => {
+                try {
+                    const ctx = chart && chart.ctx;
+                    const area = chart && chart.chartArea;
+                    if (!ctx || typeof ctx.fillText !== 'function' || !area) return;
+                    ctx.save();
+                    ctx.font = '11px sans-serif';
+                    ctx.fillStyle = '#555';
+                    const lines = [];
+                    for (let i = 0; i < provenanceLegendEntries.length; i++) {
+                        const e = provenanceLegendEntries[i];
+                        lines.push('Provenance: ' + e.provenance +
+                            (e.dashed ? ' (dashed)' : '') +
+                            (e.present ? '' : ' (none)'));
+                    }
+                    lines.push('Actors: ' + (actors.length > 0 ? actors.join(', ') : 'None'));
+                    for (let i = 0; i < lines.length; i++) {
+                        ctx.fillText(lines[i], area.left + 8, area.top + 14 + (i * 14));
+                    }
+                    ctx.restore();
+                } catch (err) {
+                    // Drawing must never break the chart.
+                }
+            }
+        };
+
+        let options = {};
+        try {
+            options = this.getCommonChartOptions('Automation lane') || {};
+            options.plugins = options.plugins || {};
+            options.plugins.tooltip = options.plugins.tooltip || {};
+            const existingCallbacks = options.plugins.tooltip.callbacks || {};
+            options.plugins.tooltip.callbacks = Object.assign({}, existingCallbacks, {
+                label: (context) => {
+                    try {
+                        const raw = (context && context.raw) ? context.raw : {};
+                        const traitLabel = raw.label || raw.traitKey || 'Event';
+                        const lines = [
+                            traitLabel + (raw.traitKey ? ' (' + raw.traitKey + ')' : ''),
+                            'Provenance: ' + (raw.provenance || 'explicit_snapshot'),
+                            'Actor: ' + (raw.actorLabel || 'Unknown')
+                        ];
+                        if (raw.changeReasonLabel && raw.changeReasonLabel !== 'Unknown') {
+                            lines.push('Reason: ' + raw.changeReasonLabel);
+                        }
+                        return lines;
+                    } catch (err) {
+                        return 'Event';
+                    }
+                }
+            });
+            if (options.scales && options.scales.y) {
+                options.scales.y = Object.assign({}, options.scales.y, {
+                    stacked: false,
+                    ticks: {
+                        stepSize: 1,
+                        callback: (value) => {
+                            const idx = Number(value);
+                            return (Number.isFinite(idx) && laneOrder[idx]) ? laneOrder[idx] : '';
+                        }
+                    }
+                });
+            }
+        } catch (err) {
+            options = {};
+        }
+
+        let chart = null;
+        try {
+            chart = new ChartCtor(canvas, {
+                type: 'scatter',
+                data: { datasets },
+                options,
+                plugins: [provenanceLegendPlugin]
+            });
+        } catch (err) {
+            chart = null;
+        }
+
+        if (chart && typeof chart === 'object') {
+            try {
+                chart.$automationTimelineAvailable = isAvailable;
+                chart.$automationTimelineEmpty = !isAvailable;
+                chart.$automationTimelineEvents = clipped.slice();
+                chart.$automationTimelineSkipped = skipped;
+                chart.$automationTimelineActors = actors.slice();
+                chart.$automationTimelineLegendEntries = provenanceLegendEntries.map((e) => ({
+                    provenance: e.provenance,
+                    dashed: e.dashed,
+                    present: e.present
+                }));
+                chart.$automationTimelineLanes = laneOrder.slice();
+            } catch (err) {
+                // Stub chart object — never throw.
+            }
+        }
+        this.charts.automationTimeline = chart;
+        return chart;
+    }
+
+    // Hook mirroring updateRuntimeChart(): rebuild the automation timeline
+    // chart from the current filtered time series when its canvas exists.
+    updateAutomationTimelineChart() {
+        if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+        const canvas = document.getElementById('automationTimelineChart');
+        if (!canvas) return;
+        if (typeof this.createAutomationTimelineChart !== 'function') return;
+        const filtered = this.getFilteredTimeSeriesData();
+        this.createAutomationTimelineChart(filtered);
     }
 
     // Rebuild only the Presence / Away chart from the current filtered time
@@ -4715,6 +18597,9 @@ class NestDataViewer {
             if (typeof this.createPresenceChart === 'function') {
                 this.createPresenceChart(filtered);
             }
+        }
+        if (typeof this.updateAutomationTimelineChart === 'function') {
+            this.updateAutomationTimelineChart();
         }
     }
 
@@ -4762,17 +18647,35 @@ class NestDataViewer {
     // the note makes explicit that no exact transition log is available.
     syncPresenceCoverageNote() {
         try {
+            let extras = null;
+            try {
+                extras = (typeof this.getFilteredChartExtras === 'function')
+                    ? this.getFilteredChartExtras() : null;
+            } catch (err) {
+                extras = null;
+            }
+            const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
+            const coverage = (extras && extras.presenceCoverage && typeof extras.presenceCoverage === 'object')
+                ? extras.presenceCoverage : null;
+            const base = 'Presence transitions come from homeaway_history, which covers only the last ~30 days of this export. Home / auto-away / manual-away time is derived from the HVAC runtime away counters.';
+            let text = (events.length === 0)
+                ? base + ' No exact transition log is available for this export.'
+                : base;
+            // Mixed exact/inferred coverage: make the mixed provenance explicit
+            // and surface the coverage note produced by the coverage model.
+            if (coverage && coverage.mixed === true) {
+                const detail = (typeof coverage.note === 'string') ? coverage.note.trim() : '';
+                let mixedNote = 'Coverage is mixed: exact structuremode spans and runtime inferred spans are both present.';
+                if (detail) mixedNote += ' ' + detail;
+                text += ' ' + mixedNote;
+            }
+            // Record the emitted note on a plain-string field so it is testable
+            // without any DOM.
+            this.presenceCoverageNote = text;
             if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
             const note = document.getElementById('presenceCoverageNote');
             if (!note) return;
-            const extras = this.getFilteredChartExtras();
-            const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
-            const base = 'Presence transitions come from homeaway_history, which covers only the last ~30 days of this export. Home / auto-away / manual-away time is derived from the HVAC runtime away counters.';
-            if (events.length === 0) {
-                note.textContent = base + ' No exact transition log is available for this export.';
-            } else {
-                note.textContent = base;
-            }
+            note.textContent = text;
             note.style.display = '';
         } catch (err) {
             // DOM may be unavailable (tests) — visibility is best-effort.
@@ -4786,6 +18689,10 @@ class NestDataViewer {
         if (!canvas) return;
 
         this.syncPresenceCoverageNote();
+
+        // A rebuild invalidates any hovered-marker state from the old chart.
+        this._hoveredPresenceMarker = null;
+        this.presenceTransitionMarkers = [];
 
         const points = Array.isArray(timeSeriesData) ? timeSeriesData : [];
         const bucketUnit = this.getPresenceBucketUnit();
@@ -4823,10 +18730,37 @@ class NestDataViewer {
         }
 
         const sorted = Array.from(bucketed.values()).sort((a, b) => a.x - b.x);
+        let displaySorted = sorted;
+        const presencePointLimit = 800;
+        if (sorted.length > 5000) {
+            const stride = Math.ceil(sorted.length / presencePointLimit);
+            displaySorted = [];
+            for (let i = 0; i < sorted.length; i += stride) {
+                const end = Math.min(i + stride, sorted.length);
+                const first = sorted[i];
+                const merged = {
+                    x: first.x,
+                    homeMs: 0,
+                    autoAwayMs: 0,
+                    manualAwayMs: 0,
+                    coverageStart: first.coverageStart,
+                    coverageEnd: first.coverageEnd
+                };
+                for (let j = i; j < end; j++) {
+                    const entry = sorted[j];
+                    merged.homeMs += entry.homeMs;
+                    merged.autoAwayMs += entry.autoAwayMs;
+                    merged.manualAwayMs += entry.manualAwayMs;
+                    if (entry.coverageStart < merged.coverageStart) merged.coverageStart = entry.coverageStart;
+                    if (entry.coverageEnd > merged.coverageEnd) merged.coverageEnd = entry.coverageEnd;
+                }
+                displaySorted.push(merged);
+            }
+        }
         const homeData = [];
         const autoAwayData = [];
         const manualAwayData = [];
-        for (const entry of sorted) {
+        for (const entry of displaySorted) {
             homeData.push({ x: new Date(entry.x), y: Math.max(0, entry.homeMs / 60000) });
             autoAwayData.push({ x: new Date(entry.x), y: Math.max(0, entry.autoAwayMs / 60000) });
             manualAwayData.push({ x: new Date(entry.x), y: Math.max(0, entry.manualAwayMs / 60000) });
@@ -4896,51 +18830,525 @@ class NestDataViewer {
             xScaleOptions.max = domainMax;
         }
 
-        // Chart-local plugin: vertical markers at exact presence transitions
-        // from the filtered derived extras. Draws nothing when the array is
-        // empty or an event falls outside the visible x-scale range.
+        // Trait-context overlays (latest snapshot) for the presence chart.
+        // Built ONLY from the pure PresenceUtils.buildTraitChartOverlays
+        // helper; missing pieces degrade to "no overlays". The rendered extras
+        // bundle is only read, never mutated.
+        let presenceEcoOverlay = null;
+        let presenceEcoCurrentContext = null;
+        try {
+            const utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+            if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                let traitContext = {};
+                try {
+                    const extras = (typeof this.getFilteredChartExtras === 'function')
+                        ? this.getFilteredChartExtras() : null;
+                    if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                        !Array.isArray(extras.traitContext)) {
+                        traitContext = extras.traitContext;
+                    }
+                } catch (err) {
+                    traitContext = {};
+                }
+                const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                    ? this.activeDateRange : null;
+                let rangeStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                    ? activeRange.startMs : undefined;
+                let rangeEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                    ? activeRange.endMs : undefined;
+                if (rangeStart === undefined && windowStart !== null) rangeStart = windowStart;
+                if (rangeEnd === undefined && windowEnd !== null) rangeEnd = windowEnd;
+                const overlays = utils.buildTraitChartOverlays(traitContext, {
+                    chart: 'presence',
+                    rangeStart,
+                    rangeEnd
+                });
+                if (overlays && typeof overlays === 'object') {
+                    if (overlays.ecoOverlay && typeof overlays.ecoOverlay === 'object') {
+                        presenceEcoOverlay = overlays.ecoOverlay;
+                    }
+                    if (overlays.ecoCurrentContext && typeof overlays.ecoCurrentContext === 'object') {
+                        presenceEcoCurrentContext = overlays.ecoCurrentContext;
+                    }
+                }
+            }
+        } catch (err) {
+            presenceEcoOverlay = null;
+            presenceEcoCurrentContext = null;
+        }
+
+        // Chart-local plugin: coverage shading (exact versus inferred regions)
+        // plus vertical markers at exact presence transitions, clipped to the
+        // active window and the chart x-scale. Draws nothing extra when the
+        // exact spans / coverage regions are empty, keeping today's rendering.
         const viewer = this;
+        // Deterministic hit-test over the markers the painter recorded on the
+        // chart (or, as a fallback, on the viewer). Returns the nearest marker
+        // within radiusPx of x, or null. Vertically bounded by chartArea when
+        // present.
+        const resolvePresenceMarkerNear = (targetChart, x, y, radiusPx = 6) => {
+            const px = (typeof x === 'number' && isFinite(x)) ? x : null;
+            if (px === null) return null;
+            const radius = (typeof radiusPx === 'number' && isFinite(radiusPx) && radiusPx >= 0) ? radiusPx : 6;
+            const markers = (targetChart && Array.isArray(targetChart.$presenceTransitionMarkers))
+                ? targetChart.$presenceTransitionMarkers
+                : (Array.isArray(viewer.presenceTransitionMarkers) ? viewer.presenceTransitionMarkers : []);
+            const area = targetChart && targetChart.chartArea;
+            if (area && typeof y === 'number' && isFinite(y)) {
+                if (y < area.top || y > area.bottom) return null;
+            }
+            let best = null;
+            let bestDistance = Infinity;
+            for (const marker of markers) {
+                if (!marker || typeof marker.px !== 'number' || !isFinite(marker.px)) continue;
+                const distance = Math.abs(marker.px - px);
+                if (distance <= radius && distance < bestDistance) {
+                    best = marker;
+                    bestDistance = distance;
+                }
+            }
+            return best;
+        };
+        const pointerFromEvent = (targetChart, eventArg) => {
+            const candidates = [];
+            if (eventArg && typeof eventArg === 'object') {
+                candidates.push(eventArg);
+                if (eventArg.event && typeof eventArg.event === 'object') candidates.push(eventArg.event);
+                if (eventArg.native && typeof eventArg.native === 'object') candidates.push(eventArg.native);
+                if (eventArg.event && eventArg.event.native && typeof eventArg.event.native === 'object') {
+                    candidates.push(eventArg.event.native);
+                }
+            }
+            const pickNumber = (obj, keys) => {
+                if (!obj || typeof obj !== 'object') return null;
+                for (const key of keys) {
+                    const value = obj[key];
+                    if (typeof value === 'number' && isFinite(value)) return value;
+                }
+                return null;
+            };
+            for (const candidate of candidates) {
+                const x = pickNumber(candidate, ['offsetX', 'x']);
+                const y = pickNumber(candidate, ['offsetY', 'y']);
+                if (x !== null) return { x, y };
+            }
+            try {
+                const active = (targetChart && typeof targetChart.getActiveElements === 'function')
+                    ? targetChart.getActiveElements() : null;
+                if (Array.isArray(active)) {
+                    for (const el of active) {
+                        if (!el) continue;
+                        const ex = pickNumber(el, ['x']);
+                        const ey = pickNumber(el, ['y']);
+                        if (ex !== null) return { x: ex, y: ey };
+                        const inner = el.element;
+                        const ix = pickNumber(inner, ['x']);
+                        const iy = pickNumber(inner, ['y']);
+                        if (ix !== null) return { x: ix, y: iy };
+                    }
+                }
+            } catch (err) { /* stub chart */ }
+            try {
+                const tooltip = targetChart && targetChart.tooltip;
+                if (tooltip && typeof tooltip === 'object') {
+                    const pos = pickNumber(tooltip._eventPosition, ['x']);
+                    const posY = pickNumber(tooltip._eventPosition, ['y']);
+                    if (pos !== null) return { x: pos, y: posY };
+                    const active = (typeof tooltip.getActiveElements === 'function') ? tooltip.getActiveElements() : tooltip._active;
+                    if (Array.isArray(active)) {
+                        for (const el of active) {
+                            if (!el) continue;
+                            const ex = pickNumber(el, ['x']);
+                            const ey = pickNumber(el, ['y']);
+                            if (ex !== null) return { x: ex, y: ey };
+                            const inner = el.element;
+                            const ix = pickNumber(inner, ['x']);
+                            const iy = pickNumber(inner, ['y']);
+                            if (ix !== null) return { x: ix, y: iy };
+                        }
+                    }
+                }
+                if (targetChart && Array.isArray(targetChart._active)) {
+                    for (const el of targetChart._active) {
+                        if (!el) continue;
+                        const ex = pickNumber(el, ['x']);
+                        const ey = pickNumber(el, ['y']);
+                        if (ex !== null) return { x: ex, y: ey };
+                        const inner = el.element;
+                        const ix = pickNumber(inner, ['x']);
+                        const iy = pickNumber(inner, ['y']);
+                        if (ix !== null) return { x: ix, y: iy };
+                    }
+                }
+            } catch (err) { /* stub chart */ }
+            return { x: null, y: null };
+        };
         const presenceTransitionMarkers = {
             id: 'presenceTransitionMarkers',
+            afterEvent: (chart, eventArg) => {
+                try {
+                    const pointer = pointerFromEvent(chart, eventArg);
+                    const resolved = (pointer && pointer.x !== null)
+                        ? resolvePresenceMarkerNear(chart, pointer.x, pointer.y, 6)
+                        : null;
+                    chart.$hoveredPresenceMarker = resolved || null;
+                    viewer._hoveredPresenceMarker = resolved || null;
+                } catch (err) {
+                    chart.$hoveredPresenceMarker = null;
+                    viewer._hoveredPresenceMarker = null;
+                }
+            },
             afterDatasetsDraw: (chart) => {
                 try {
-                    const extras = viewer.getFilteredChartExtras();
+                    // Reset the recorded-marker list so it always matches the
+                    // strokes actually painted on this draw pass.
+                    chart.$presenceTransitionMarkers = [];
+                    viewer.presenceTransitionMarkers = [];
+                    const recordedMarkers = [];
+                    let extras = null;
+                    try {
+                        extras = (typeof viewer.getFilteredChartExtras === 'function')
+                            ? viewer.getFilteredChartExtras() : null;
+                    } catch (err) {
+                        extras = null;
+                    }
                     const events = (extras && Array.isArray(extras.presenceEvents)) ? extras.presenceEvents : [];
-                    if (events.length === 0) return;
+                    const exactSpans = (extras && Array.isArray(extras.exactPresenceSpans)) ? extras.exactPresenceSpans : [];
+                    const runtimeSpans = (extras && Array.isArray(extras.presenceSpans)) ? extras.presenceSpans : [];
+                    const coverage = (extras && extras.presenceCoverage && typeof extras.presenceCoverage === 'object')
+                        ? extras.presenceCoverage : null;
+                    const regions = (coverage && Array.isArray(coverage.regions)) ? coverage.regions : [];
+                    const validRegions = regions.filter((region) => region && typeof region === 'object'
+                        && (region.provenance === 'exact' || region.provenance === 'inferred'));
+
+                    // Re-read the latest-snapshot Eco overlays live (pure helper,
+                    // no mutation) so current-context annotations stay current.
+                    let ecoOverlay = presenceEcoOverlay;
+                    let ecoContext = presenceEcoCurrentContext;
+                    try {
+                        const utils = (typeof viewer.getPresenceUtils === 'function') ? viewer.getPresenceUtils() : null;
+                        if (utils && typeof utils.buildTraitChartOverlays === 'function' &&
+                            extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                            !Array.isArray(extras.traitContext)) {
+                            const activeRange = (viewer.activeDateRange && typeof viewer.activeDateRange === 'object')
+                                ? viewer.activeDateRange : null;
+                            let overlayStart = (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs))
+                                ? activeRange.startMs : (windowStart !== null ? windowStart : undefined);
+                            let overlayEnd = (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs))
+                                ? activeRange.endMs : (windowEnd !== null ? windowEnd : undefined);
+                            const fresh = utils.buildTraitChartOverlays(extras.traitContext, {
+                                chart: 'presence',
+                                rangeStart: overlayStart,
+                                rangeEnd: overlayEnd
+                            });
+                            if (fresh && typeof fresh === 'object') {
+                                if (fresh.ecoOverlay && typeof fresh.ecoOverlay === 'object') ecoOverlay = fresh.ecoOverlay;
+                                if (fresh.ecoCurrentContext && typeof fresh.ecoCurrentContext === 'object') ecoContext = fresh.ecoCurrentContext;
+                            }
+                        }
+                    } catch (err) {
+                        // Keep the creation-time overlay snapshot.
+                    }
+
                     const xScale = chart.scales && chart.scales.x;
                     const chartArea = chart.chartArea;
-                    if (!xScale || !chartArea) return;
-                    const min = xScale.min;
-                    const max = xScale.max;
                     const ctx = chart.ctx;
-                    ctx.save();
-                    ctx.strokeStyle = 'rgba(120, 80, 200, 0.85)';
-                    ctx.lineWidth = 1.5;
-                    ctx.setLineDash([4, 3]);
-                    for (const ev of events) {
-                        if (!ev) continue;
-                        let ms = ev.timestampMs;
-                        if (typeof ms !== 'number' || !isFinite(ms)) {
-                            const parsed = new Date(ev.timestamp).getTime();
-                            ms = isFinite(parsed) ? parsed : NaN;
+                    if (!xScale || !chartArea || !ctx) return;
+                    const isNum = (value) => typeof value === 'number' && isFinite(value);
+                    const scaleMin = isNum(xScale.min) ? xScale.min : null;
+                    const scaleMax = isNum(xScale.max) ? xScale.max : null;
+                    const activeMin = (windowStart !== null && isNum(windowStart)) ? windowStart : null;
+                    const activeMax = (windowEnd !== null && isNum(windowEnd)) ? windowEnd : null;
+                    const inActiveWindow = (ms) => {
+                        if (activeMin !== null && ms < activeMin) return false;
+                        if (activeMax !== null && ms > activeMax) return false;
+                        if (scaleMin !== null && ms < scaleMin) return false;
+                        if (scaleMax !== null && ms > scaleMax) return false;
+                        return true;
+                    };
+                    const clipToWindow = (startMs, endMs) => {
+                        let s = startMs;
+                        let e = endMs;
+                        if (activeMin !== null) s = Math.max(s, activeMin);
+                        if (activeMax !== null) e = Math.min(e, activeMax);
+                        if (scaleMin !== null) s = Math.max(s, scaleMin);
+                        if (scaleMax !== null) e = Math.min(e, scaleMax);
+                        return { startMs: s, endMs: e };
+                    };
+
+                    // 1. Coverage shading: exact-provenance regions use a distinct
+                    // fill from runtime-inferred regions, clamped to chartArea.
+                    // Nothing is drawn when both exact spans and regions are empty
+                    // so today's rendering stays pixel-identical.
+                    const EXACT_FILL = 'rgba(33, 150, 243, 0.18)';
+                    const INFERRED_FILL = 'rgba(255, 193, 7, 0.18)';
+                    const hasCoveragePayload = exactSpans.length > 0 || validRegions.length > 0;
+                    if (hasCoveragePayload && typeof ctx.fillRect === 'function') {
+                        const fillSpanOrRegion = (fillStyle, spanStartMs, spanEndMs) => {
+                            if (!isNum(spanStartMs) || !isNum(spanEndMs)) return;
+                            const clipped = clipToWindow(spanStartMs, spanEndMs);
+                            if (!isNum(clipped.startMs) || !isNum(clipped.endMs)) return;
+                            if (clipped.endMs <= clipped.startMs) return;
+                            const startPx = xScale.getPixelForValue(clipped.startMs);
+                            const endPx = xScale.getPixelForValue(clipped.endMs);
+                            if (!isFinite(startPx) || !isFinite(endPx)) return;
+                            const left = Math.max(chartArea.left, Math.min(startPx, endPx));
+                            const right = Math.min(chartArea.right, Math.max(startPx, endPx));
+                            if (right <= left) return;
+                            ctx.save();
+                            ctx.fillStyle = fillStyle;
+                            ctx.fillRect(left, chartArea.top, right - left, chartArea.bottom - chartArea.top);
+                            ctx.restore();
+                        };
+                        const overlapsRegion = (span, regionStartMs, regionEndMs) => {
+                            if (!span || typeof span !== 'object') return false;
+                            if (!isNum(span.startMs) || !isNum(span.endMs)) return false;
+                            if (isNum(regionStartMs) && span.endMs <= regionStartMs) return false;
+                            if (isNum(regionEndMs) && span.startMs >= regionEndMs) return false;
+                            return true;
+                        };
+                        if (validRegions.length) {
+                            validRegions.forEach((region) => {
+                                const regionStartMs = isNum(region.startMs) ? region.startMs : null;
+                                const regionEndMs = isNum(region.endMs) ? region.endMs : null;
+                                if (regionStartMs !== null && regionEndMs !== null && regionEndMs <= regionStartMs) return;
+                                const isExact = region.provenance === 'exact';
+                                const sourceSpans = isExact ? exactSpans : runtimeSpans;
+                                const fillStyle = isExact ? EXACT_FILL : INFERRED_FILL;
+                                let drewSpan = false;
+                                sourceSpans.forEach((span) => {
+                                    if (!overlapsRegion(span, regionStartMs, regionEndMs)) return;
+                                    const s = (regionStartMs !== null) ? Math.max(span.startMs, regionStartMs) : span.startMs;
+                                    const e = (regionEndMs !== null) ? Math.min(span.endMs, regionEndMs) : span.endMs;
+                                    fillSpanOrRegion(fillStyle, s, e);
+                                    drewSpan = true;
+                                });
+                                if (!drewSpan && regionStartMs !== null && regionEndMs !== null) {
+                                    fillSpanOrRegion(fillStyle, regionStartMs, regionEndMs);
+                                }
+                            });
+                        } else {
+                            exactSpans.forEach((span) => {
+                                if (!span || typeof span !== 'object') return;
+                                fillSpanOrRegion(EXACT_FILL, span.startMs, span.endMs);
+                            });
                         }
-                        if (!isFinite(ms)) continue;
-                        // Skip events outside the chart's x-scale range so
-                        // markers clear when a filter excludes them.
-                        if (ms < min || ms > max) continue;
-                        const px = xScale.getPixelForValue(ms);
-                        if (px < chartArea.left || px > chartArea.right) continue;
-                        ctx.beginPath();
-                        ctx.moveTo(px, chartArea.top);
-                        ctx.lineTo(px, chartArea.bottom);
-                        ctx.stroke();
                     }
-                    ctx.restore();
+
+                    // 2. Transition markers at exact presence events, clipped to
+                    // both the active window and the chart x-scale.
+                    if (events.length > 0) {
+                        ctx.save();
+                        ctx.strokeStyle = 'rgba(120, 80, 200, 0.85)';
+                        ctx.lineWidth = 1.5;
+                        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+                        for (const ev of events) {
+                            if (!ev) continue;
+                            let ms = ev.timestampMs;
+                            if (typeof ms !== 'number' || !isFinite(ms)) {
+                                const parsed = new Date(ev.timestamp).getTime();
+                                ms = isFinite(parsed) ? parsed : NaN;
+                            }
+                            if (!isFinite(ms)) continue;
+                            // Skip events outside the active window / x-scale range.
+                            if (!inActiveWindow(ms)) continue;
+                            const px = xScale.getPixelForValue(ms);
+                            if (!isFinite(px) || px < chartArea.left || px > chartArea.right) continue;
+                            ctx.beginPath();
+                            ctx.moveTo(px, chartArea.top);
+                            ctx.lineTo(px, chartArea.bottom);
+                            ctx.stroke();
+                            const changeReasonLabel = (typeof ev.changeReasonLabel === 'string' && ev.changeReasonLabel)
+                                ? ev.changeReasonLabel : null;
+                            const changeReason = changeReasonLabel
+                                || (typeof ev.changeReason === 'string' && ev.changeReason ? ev.changeReason : null)
+                                || (typeof ev.change_reason === 'string' && ev.change_reason ? ev.change_reason : null)
+                                || (typeof ev.reason === 'string' && ev.reason ? ev.reason : null);
+                            const markerSource = (typeof ev.source === 'string' && ev.source ? ev.source : null)
+                                || (typeof ev.provenance === 'string' && ev.provenance ? ev.provenance : null)
+                                || (typeof ev.sourceLabel === 'string' && ev.sourceLabel ? ev.sourceLabel : null)
+                                || 'exact structuremode';
+                            const structureMode = ev.structureMode || ev.structure_mode || ev.mode || null;
+                            recordedMarkers.push({
+                                px,
+                                timestampMs: ms,
+                                event: ev,
+                                changeReason,
+                                changeReasonLabel: changeReasonLabel || changeReason,
+                                source: markerSource,
+                                structureMode
+                            });
+                        }
+                        ctx.restore();
+                        chart.$presenceTransitionMarkers = recordedMarkers;
+                        viewer.presenceTransitionMarkers = recordedMarkers;
+                    }
+
+                    // 3. Eco current-context annotation (latest snapshot only).
+                    // Never shades historical buckets: draws at most a single
+                    // marker at the snapshot's own in-range timestamp plus a
+                    // labeled annotation of the current Eco settings.
+                    if ((ecoOverlay && typeof ecoOverlay === 'object') ||
+                        (ecoContext && typeof ecoContext === 'object')) {
+                        const eco = (ecoOverlay && typeof ecoOverlay === 'object') ? ecoOverlay : {};
+                        const cur = (ecoContext && typeof ecoContext === 'object') ? ecoContext : {};
+                        const stateText = (typeof eco.displayState === 'string' && eco.displayState)
+                            ? eco.displayState
+                            : ((cur.displayState || cur.state) !== undefined && (cur.displayState || cur.state) !== null
+                                ? String(cur.displayState || cur.state)
+                                : 'Unknown');
+                        const cool = isNum(eco.coolTemp) ? eco.coolTemp
+                            : (isNum(cur.coolTemp) ? cur.coolTemp
+                                : (isNum(cur.configuredCoolTemp) ? cur.configuredCoolTemp : null));
+                        const heat = isNum(eco.heatTemp) ? eco.heatTemp
+                            : (isNum(cur.heatTemp) ? cur.heatTemp
+                                : (isNum(cur.configuredHeatTemp) ? cur.configuredHeatTemp : null));
+                        const unit = (typeof viewer.temperatureUnit === 'string' && viewer.temperatureUnit)
+                            ? '°' + viewer.temperatureUnit.replace(/^°/, '') : '°';
+                        const parts = [];
+                        if (cool !== null) parts.push(`cool ${cool}${unit}`);
+                        if (heat !== null) parts.push(`heat ${heat}${unit}`);
+                        const configured = [];
+                        if (isNum(cur.configuredCoolTemp)) configured.push(`cool ${cur.configuredCoolTemp}${unit}`);
+                        if (isNum(cur.configuredHeatTemp)) configured.push(`heat ${cur.configuredHeatTemp}${unit}`);
+                        let label = `Eco (latest snapshot): ${stateText}`;
+                        if (parts.length) label += ' — ' + parts.join(' / ');
+                        if (configured.length) label += ', configured ' + configured.join(' / ');
+
+                        const markerTs = isNum(eco.timestampMs) ? eco.timestampMs : null;
+                        let labelX = chartArea.left + 6;
+                        let labelY = chartArea.top + 12;
+                        if (markerTs !== null && inActiveWindow(markerTs)) {
+                            const px = xScale.getPixelForValue(markerTs);
+                            if (isFinite(px) && px >= chartArea.left && px <= chartArea.right) {
+                                ctx.save();
+                                ctx.strokeStyle = 'rgba(0, 150, 136, 0.9)';
+                                ctx.lineWidth = 1.5;
+                                if (typeof ctx.setLineDash === 'function') ctx.setLineDash([2, 2]);
+                                ctx.beginPath();
+                                ctx.moveTo(px, chartArea.top);
+                                ctx.lineTo(px, chartArea.bottom);
+                                ctx.stroke();
+                                ctx.restore();
+                                const alignRight = px > chartArea.left + (chartArea.right - chartArea.left) - 180;
+                                labelX = alignRight ? Math.max(chartArea.left, px - 6) : Math.min(chartArea.right, px + 6);
+                                labelY = chartArea.top + 12;
+                                if (typeof ctx.fillText === 'function') {
+                                    ctx.save();
+                                    if (ctx.font !== undefined) ctx.font = '11px sans-serif';
+                                    ctx.textAlign = alignRight ? 'right' : 'left';
+                                    ctx.textBaseline = 'top';
+                                    ctx.fillStyle = '#00695c';
+                                    ctx.fillText(label, labelX, labelY);
+                                    ctx.restore();
+                                }
+                            }
+                        } else if (typeof ctx.fillText === 'function') {
+                            ctx.save();
+                            if (ctx.font !== undefined) ctx.font = '11px sans-serif';
+                            ctx.textAlign = 'left';
+                            ctx.textBaseline = 'top';
+                            ctx.fillStyle = '#00695c';
+                            ctx.fillText(label, labelX, labelY);
+                            ctx.restore();
+                        }
+                    }
                 } catch (err) {
                     // Never let marker drawing break the chart.
                 }
             }
         };
+
+        // Presence chart tooltip options: keep the common callbacks intact and
+        // append change_reason / source lines for exact markers when available.
+        const presenceOptions = this.getCommonChartOptions('Minutes');
+        try {
+            const tooltip = presenceOptions && presenceOptions.plugins && presenceOptions.plugins.tooltip;
+            if (tooltip) {
+                const callbacks = tooltip.callbacks || (tooltip.callbacks = {});
+                const baseAfterBody = callbacks.afterBody;
+                callbacks.afterBody = (tooltipItems, options) => {
+                    let lines = [];
+                    try {
+                        if (typeof baseAfterBody === 'function') {
+                            const produced = baseAfterBody(tooltipItems, options);
+                            if (Array.isArray(produced)) lines = lines.concat(produced);
+                            else if (produced !== null && produced !== undefined) lines.push(produced);
+                        }
+                    } catch (err) {
+                        // Keep the common callback output unchanged.
+                    }
+                    try {
+                        const items = Array.isArray(tooltipItems) ? tooltipItems : [tooltipItems];
+                        let changeReason = null;
+                        let source = null;
+                        const pick = (obj) => {
+                            if (!obj || typeof obj !== 'object') return;
+                            if (changeReason === null) {
+                                const cr = obj.changeReasonLabel || obj.changeReason || obj.change_reason;
+                                if (typeof cr === 'string' && cr) changeReason = cr;
+                            }
+                            if (source === null) {
+                                const src = obj.source || obj.provenance || obj.sourceLabel;
+                                if (typeof src === 'string' && src) source = src;
+                            }
+                        };
+                        for (const item of items) {
+                            if (!item) continue;
+                            pick(item.raw);
+                            pick(item.presenceEvent);
+                            pick(item);
+                            pick(item.dataset);
+                            pick(item.config);
+                        }
+                        if (changeReason === null && source === null && options && typeof options === 'object') {
+                            pick(options.presenceEvent);
+                            pick(options.raw);
+                        }
+                        if (changeReason === null && source === null) {
+                            // No event metadata on the tooltip items: fall back to
+                            // the pointer-resolved painted transition marker.
+                            let hovered = null;
+                            try {
+                                const activeChart = (viewer && viewer.charts && viewer.charts.presence)
+                                    ? viewer.charts.presence : null;
+                                if (activeChart && activeChart.$hoveredPresenceMarker) {
+                                    hovered = activeChart.$hoveredPresenceMarker;
+                                } else if (viewer && viewer._hoveredPresenceMarker) {
+                                    hovered = viewer._hoveredPresenceMarker;
+                                } else if (activeChart) {
+                                    const tooltip = activeChart.tooltip;
+                                    const pos = tooltip && tooltip._eventPosition;
+                                    if (pos && typeof pos.x === 'number' && isFinite(pos.x)) {
+                                        hovered = resolvePresenceMarkerNear(activeChart, pos.x, pos.y, 6);
+                                    }
+                                }
+                            } catch (err) {
+                                hovered = null;
+                            }
+                            if (hovered && typeof hovered === 'object') {
+                                if (typeof hovered.changeReasonLabel === 'string' && hovered.changeReasonLabel) {
+                                    changeReason = hovered.changeReasonLabel;
+                                } else if (typeof hovered.changeReason === 'string' && hovered.changeReason) {
+                                    changeReason = hovered.changeReason;
+                                }
+                                if (typeof hovered.source === 'string' && hovered.source) {
+                                    source = hovered.source;
+                                }
+                            }
+                        }
+                        if (changeReason !== null || source !== null) {
+                            lines.push(`Change reason: ${changeReason || 'unknown'} | Source: ${source || 'exact structuremode'}`);
+                        }
+                    } catch (err) {
+                        // Missing fields must never break the tooltip.
+                    }
+                    return lines;
+                };
+            }
+        } catch (err) {
+            // Tooltip extension is additive-only.
+        }
 
         if (this.charts.presence && typeof this.charts.presence.destroy === 'function') {
             try { this.charts.presence.destroy(); } catch (err) { /* stub chart */ }
@@ -4977,7 +19385,7 @@ class NestDataViewer {
                 ]
             },
             options: {
-                ...this.getCommonChartOptions('Minutes'),
+                ...presenceOptions,
                 scales: {
                     ...this.getCommonChartOptions('Minutes').scales,
                     x: {
@@ -4995,40 +19403,412 @@ class NestDataViewer {
         });
     }
 
+    /**
+     * Hit-test a chart point against the painted presence transition markers
+     * recorded by the presenceTransitionMarkers plugin. Returns the nearest
+     * marker within radiusPx (default 6) of x, or null.
+     */
+    resolvePresenceTransitionAtPoint(chart, x, y, radiusPx = 6) {
+        const px = (typeof x === 'number' && isFinite(x)) ? x : null;
+        if (px === null) return null;
+        const radius = (typeof radiusPx === 'number' && isFinite(radiusPx) && radiusPx >= 0) ? radiusPx : 6;
+        const markers = (chart && Array.isArray(chart.$presenceTransitionMarkers))
+            ? chart.$presenceTransitionMarkers
+            : (Array.isArray(this.presenceTransitionMarkers) ? this.presenceTransitionMarkers : []);
+        const area = chart && chart.chartArea;
+        if (area && typeof y === 'number' && isFinite(y)) {
+            if (y < area.top || y > area.bottom) return null;
+        }
+        let best = null;
+        let bestDistance = Infinity;
+        for (const marker of markers) {
+            if (!marker || typeof marker.px !== 'number' || !isFinite(marker.px)) continue;
+            const distance = Math.abs(marker.px - px);
+            if (distance <= radius && distance < bestDistance) {
+                best = marker;
+                bestDistance = distance;
+            }
+        }
+        return best;
+    }
+
     updateRuntimeChartWithData(aggregatedData, aggregationType) {
         const runtimeLabel = this.getRuntimeChartLabel();
-        
-        if (this.charts.runtime) {
-            this.charts.runtime.destroy();
+        const unitSuffix = aggregationType === '15min' ? 'minutes' : 'hours';
+        const buckets = Array.isArray(aggregatedData) ? aggregatedData : [];
+        const viewer = this;
+
+        // Resolve the presence-utils helper and filtered extras defensively.
+        // Missing helpers or extras must degrade to today's two-dataset chart.
+        let utils = null;
+        try {
+            utils = (typeof this.getPresenceUtils === 'function') ? this.getPresenceUtils() : null;
+        } catch (err) {
+            utils = null;
         }
-        
-        this.charts.runtime = new Chart(document.getElementById('runtimeChart'), {
-            type: 'bar',
-            data: {
-                datasets: [
-                    {
-                        label: `Cooling Time (${aggregationType === '15min' ? 'minutes' : 'hours'})`,
-                        data: aggregatedData.map(d => ({ 
-                            x: d.x, 
-                            y: this.convertRuntimeForDisplay(d.coolingTime, aggregationType)
-                        })),
-                        backgroundColor: 'rgba(69, 183, 209, 0.7)',
-                        borderColor: '#45b7d1',
-                        borderWidth: 1
-                    },
-                    {
-                        label: `Heating Time (${aggregationType === '15min' ? 'minutes' : 'hours'})`,
-                        data: aggregatedData.map(d => ({ 
-                            x: d.x, 
-                            y: this.convertRuntimeForDisplay(d.heatingTime, aggregationType)
-                        })),
-                        backgroundColor: 'rgba(243, 156, 18, 0.7)',
-                        borderColor: '#f39c12',
-                        borderWidth: 1
-                    }
-                ]
+        let extras = null;
+        try {
+            extras = (typeof this.getFilteredChartExtras === 'function')
+                ? this.getFilteredChartExtras() : null;
+        } catch (err) {
+            extras = null;
+        }
+        let traitContext = {};
+        try {
+            if (extras && extras.traitContext && typeof extras.traitContext === 'object' &&
+                !Array.isArray(extras.traitContext)) {
+                traitContext = extras.traitContext;
+            }
+        } catch (err) {
+            traitContext = {};
+        }
+
+        // Unfiltered recorded events: the range-filtered extras drop boundary
+        // events when the visible range sits inside an Eco interval, so resolve
+        // the viewer's recorded lists directly for Eco band derivation.
+        let runtimePresenceEvents = null;
+        let runtimeStructureEvents = null;
+        let runtimeRecords = null;
+        try {
+            if (Array.isArray(this.presenceEvents)) runtimePresenceEvents = this.presenceEvents;
+            if (Array.isArray(this.structureEvents)) runtimeStructureEvents = this.structureEvents;
+            if (Array.isArray(this.data)) runtimeRecords = this.data;
+        } catch (err) {
+            // Leave whatever lists were resolved.
+        }
+
+        // Active/derived range bounds shared with the pure helpers.
+        let rangeStart;
+        let rangeEnd;
+        try {
+            const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs)) {
+                rangeStart = activeRange.startMs;
+            }
+            if (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs)) {
+                rangeEnd = activeRange.endMs;
+            }
+        } catch (err) {
+            // Leave bounds undefined.
+        }
+        try {
+            let bucketMin;
+            let bucketMax;
+            for (let i = 0; i < buckets.length; i++) {
+                const bucket = buckets[i];
+                if (!bucket || typeof bucket !== 'object') continue;
+                let ms = bucket.x;
+                if (typeof ms !== 'number' || !isFinite(ms)) {
+                    ms = new Date(ms).getTime();
+                }
+                if (typeof ms !== 'number' || !isFinite(ms)) continue;
+                if (bucketMin === undefined || ms < bucketMin) bucketMin = ms;
+                if (bucketMax === undefined || ms > bucketMax) bucketMax = ms;
+            }
+            if (rangeStart === undefined) rangeStart = bucketMin;
+            if (rangeEnd === undefined) rangeEnd = bucketMax;
+        } catch (err) {
+            // Leave whatever bounds were resolved.
+        }
+
+        // Pure breakdown series + Eco overlay + clipped presence spans.
+        let breakdown = { series: [], ecoOverlay: null, presenceSpans: [], ecoBands: [] };
+        try {
+            if (utils && typeof utils.buildRuntimeChartBreakdownSeries === 'function') {
+                const breakdownOptions = {
+                    traitContext,
+                    extras,
+                    rangeStart,
+                    rangeEnd
+                };
+                if (runtimePresenceEvents) breakdownOptions.presenceEvents = runtimePresenceEvents;
+                if (runtimeStructureEvents) breakdownOptions.structureEvents = runtimeStructureEvents;
+                if (runtimeRecords) breakdownOptions.records = runtimeRecords;
+                const produced = utils.buildRuntimeChartBreakdownSeries(buckets, breakdownOptions);
+                if (produced && typeof produced === 'object') {
+                    breakdown = {
+                        series: Array.isArray(produced.series) ? produced.series : [],
+                        ecoOverlay: (produced.ecoOverlay && typeof produced.ecoOverlay === 'object')
+                            ? produced.ecoOverlay : null,
+                        presenceSpans: Array.isArray(produced.presenceSpans) ? produced.presenceSpans : [],
+                        ecoBands: Array.isArray(produced.ecoBands) ? produced.ecoBands : []
+                    };
+                }
+            }
+        } catch (err) {
+            breakdown = { series: [], ecoOverlay: null, presenceSpans: [], ecoBands: [] };
+        }
+
+        const datasets = [
+            {
+                label: `Cooling Time (${unitSuffix})`,
+                data: buckets.map(d => ({
+                    x: d.x,
+                    y: this.convertRuntimeForDisplay(d.coolingTime, aggregationType)
+                })),
+                backgroundColor: 'rgba(69, 183, 209, 0.7)',
+                borderColor: '#45b7d1',
+                borderWidth: 1
             },
-            options: {
+            {
+                label: `Heating Time (${unitSuffix})`,
+                data: buckets.map(d => ({
+                    x: d.x,
+                    y: this.convertRuntimeForDisplay(d.heatingTime, aggregationType)
+                })),
+                backgroundColor: 'rgba(243, 156, 18, 0.7)',
+                borderColor: '#f39c12',
+                borderWidth: 1
+            }
+        ];
+
+        // Breakdown datasets: appended only for descriptors that carry data.
+        // Distinct outlined bars keep the stage series readable when stacked.
+        const breakdownPalette = [
+            { border: '#8e44ad', fill: 'rgba(142, 68, 173, 0.35)' },
+            { border: '#27ae60', fill: 'rgba(39, 174, 96, 0.35)' },
+            { border: '#e74c3c', fill: 'rgba(231, 76, 60, 0.35)' },
+            { border: '#2980b9', fill: 'rgba(41, 128, 185, 0.35)' },
+            { border: '#d35400', fill: 'rgba(211, 84, 0, 0.35)' },
+            { border: '#16a085', fill: 'rgba(22, 160, 133, 0.35)' },
+            { border: '#7f8c8d', fill: 'rgba(127, 140, 141, 0.35)' },
+            { border: '#c0392b', fill: 'rgba(192, 57, 43, 0.35)' }
+        ];
+        let paletteIndex = 0;
+        for (const descriptor of breakdown.series) {
+            if (!descriptor || typeof descriptor !== 'object') continue;
+            const points = Array.isArray(descriptor.points) ? descriptor.points : [];
+            if (points.length === 0) continue;
+            const label = (typeof descriptor.label === 'string' && descriptor.label)
+                ? descriptor.label
+                : descriptor.key;
+            if (!label) continue;
+            const palette = breakdownPalette[paletteIndex % breakdownPalette.length];
+            paletteIndex += 1;
+            datasets.push({
+                label: `${label} (${unitSuffix})`,
+                data: points.map(point => ({
+                    x: point.x,
+                    y: this.convertRuntimeForDisplay(point.y, aggregationType)
+                })),
+                backgroundColor: palette.fill,
+                borderColor: palette.border,
+                borderWidth: 1.5,
+                borderRadius: 2,
+                barPercentage: 0.75,
+                categoryPercentage: 0.75,
+                breakdownKey: descriptor.key,
+                breakdown: true
+            });
+        }
+
+        // Eco/away shading via the same trait-context overlay plugin path.
+        let traitContextOverlayPlugin = null;
+        try {
+            const ecoOverlay = breakdown.ecoOverlay;
+            const presenceSpans = breakdown.presenceSpans;
+            const ecoBands = Array.isArray(breakdown.ecoBands) ? breakdown.ecoBands : [];
+            if (ecoOverlay || presenceSpans.length > 0 || ecoBands.length > 0) {
+                let overlays = null;
+                if (utils && typeof utils.buildTraitChartOverlays === 'function') {
+                    try {
+                        const runtimeOverlayOptions = {
+                            chart: 'runtime',
+                            rangeStart,
+                            rangeEnd
+                        };
+                        if (runtimePresenceEvents) runtimeOverlayOptions.presenceEvents = runtimePresenceEvents;
+                        if (runtimeStructureEvents) runtimeOverlayOptions.structureEvents = runtimeStructureEvents;
+                        if (runtimeRecords) runtimeOverlayOptions.records = runtimeRecords;
+                        overlays = utils.buildTraitChartOverlays(traitContext, runtimeOverlayOptions);
+                    } catch (err) {
+                        overlays = null;
+                    }
+                }
+                const overlayBag = (overlays && typeof overlays === 'object') ? overlays : {};
+                if (!overlayBag.ecoOverlay && ecoOverlay) overlayBag.ecoOverlay = ecoOverlay;
+                if (ecoBands.length > 0 &&
+                    (!Array.isArray(overlayBag.ecoBands) || overlayBag.ecoBands.length === 0)) {
+                    overlayBag.ecoBands = ecoBands;
+                }
+                if (presenceSpans.length > 0 && !Array.isArray(overlayBag.presenceSpans)) {
+                    overlayBag.presenceSpans = presenceSpans;
+                }
+                if (typeof this.createTraitContextOverlayPlugin === 'function') {
+                    traitContextOverlayPlugin = this.createTraitContextOverlayPlugin(overlayBag);
+                }
+            }
+        } catch (err) {
+            traitContextOverlayPlugin = null;
+        }
+
+        // Event markers + shared legend.
+        let markerResult = null;
+        try {
+            if (utils && typeof utils.buildRuntimeChartEventMarkers === 'function') {
+                markerResult = utils.buildRuntimeChartEventMarkers(extras, traitContext, {
+                    rangeStart,
+                    rangeEnd
+                });
+            }
+        } catch (err) {
+            markerResult = null;
+        }
+        const runtimeMarkers = (markerResult && Array.isArray(markerResult.markers))
+            ? markerResult.markers : [];
+        const markerLegendEntries = (markerResult && markerResult.legend &&
+            Array.isArray(markerResult.legend.entries))
+            ? markerResult.legend.entries : [];
+
+        const runtimeEventMarkerPlugin = {
+            id: 'runtimeChartEventMarkers',
+            afterDatasetsDraw: (chart) => {
+                const recorded = [];
+                try {
+                    if (!chart || typeof chart !== 'object') return;
+                    chart.$runtimeChartMarkers = recorded;
+                    const ctx = chart.ctx;
+                    const chartArea = chart.chartArea;
+                    const xScale = chart.scales && chart.scales.x;
+                    if (!ctx || !chartArea || !xScale ||
+                        typeof xScale.getPixelForValue !== 'function') {
+                        chart.$presenceTransitionMarkers = recorded;
+                        return;
+                    }
+                    const markerColors = {
+                        schedule_hold: '#6c5ce7',
+                        utility_seasonal_savings: '#00b894',
+                        eco_snapshot: '#009688',
+                        preconditioning_snapshot: '#e67e22',
+                        app_notification: '#d63031'
+                    };
+                    const canStroke = typeof ctx.beginPath === 'function' &&
+                        typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function' &&
+                        typeof ctx.stroke === 'function';
+                    for (const marker of runtimeMarkers) {
+                        if (!marker || typeof marker !== 'object') continue;
+                        const ms = marker.timestampMs;
+                        if (typeof ms !== 'number' || !isFinite(ms)) continue;
+                        const px = xScale.getPixelForValue(ms);
+                        if (typeof px !== 'number' || !isFinite(px)) continue;
+                        if (px < chartArea.left || px > chartArea.right) continue;
+                        const color = markerColors[marker.kind] || '#555555';
+                        try {
+                            if (typeof ctx.save === 'function') ctx.save();
+                            if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = color;
+                            if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1.5;
+                            if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+                            if (canStroke) {
+                                ctx.beginPath();
+                                ctx.moveTo(px, chartArea.top);
+                                ctx.lineTo(px, chartArea.bottom);
+                                ctx.stroke();
+                            }
+                            const label = (typeof marker.label === 'string' && marker.label)
+                                ? marker.label : '';
+                            const alignRight = px > chartArea.left + (chartArea.right - chartArea.left) - 160;
+                            const labelX = alignRight
+                                ? Math.max(chartArea.left, px - 6)
+                                : Math.min(chartArea.right, px + 6);
+                            const labelY = chartArea.top + 12 + (recorded.length % 4) * 12;
+                            if (label && typeof ctx.fillText === 'function') {
+                                if (typeof ctx.font !== 'undefined') ctx.font = '11px sans-serif';
+                                ctx.textAlign = alignRight ? 'right' : 'left';
+                                ctx.textBaseline = 'top';
+                                if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = color;
+                                ctx.fillText(label, labelX, labelY);
+                            }
+                            if (typeof ctx.restore === 'function') ctx.restore();
+                        } catch (drawErr) {
+                            // Marker drawing must never break the chart.
+                        }
+                        recorded.push(Object.assign({}, marker, { px, label: marker.label || '' }));
+                    }
+                    chart.$runtimeChartMarkers = recorded;
+                    chart.$presenceTransitionMarkers = recorded;
+                    if (viewer && typeof viewer === 'object') {
+                        viewer.runtimeChartMarkers = recorded;
+                    }
+                } catch (err) {
+                    try {
+                        if (chart && typeof chart === 'object') {
+                            chart.$runtimeChartMarkers = recorded;
+                            chart.$presenceTransitionMarkers = recorded;
+                        }
+                    } catch (innerErr) {
+                        // Never let marker recording break the chart.
+                    }
+                }
+            }
+        };
+
+        // Latest-snapshot notes: context only, never datasets/series.
+        let snapshotNotes = [];
+        try {
+            if (utils && typeof utils.buildRuntimeChartSnapshotNotes === 'function') {
+                const producedNotes = utils.buildRuntimeChartSnapshotNotes(traitContext);
+                if (Array.isArray(producedNotes)) snapshotNotes = producedNotes;
+            }
+        } catch (err) {
+            snapshotNotes = [];
+        }
+
+        let options;
+        try {
+            const baseOptions = this.getCommonChartOptions(runtimeLabel);
+            options = {
+                ...baseOptions,
+                scales: {
+                    ...baseOptions.scales,
+                    x: {
+                        ...baseOptions.scales.x,
+                        stacked: true
+                    },
+                    y: {
+                        ...baseOptions.scales.y,
+                        stacked: true
+                    }
+                }
+            };
+            options.$snapshotNotes = snapshotNotes.slice();
+            options.$runtimeChartMarkerLegend = markerLegendEntries.slice();
+            const tooltip = options.plugins && options.plugins.tooltip;
+            if (tooltip) {
+                const callbacks = tooltip.callbacks || (tooltip.callbacks = {});
+                const baseAfterBody = callbacks.afterBody;
+                const extraLines = [];
+                if (markerLegendEntries.length > 0) {
+                    const legendText = markerLegendEntries
+                        .filter(entry => entry && typeof entry === 'object' &&
+                            typeof entry.label === 'string' && entry.label)
+                        .map(entry => entry.label)
+                        .join(', ');
+                    if (legendText) extraLines.push(`Event markers: ${legendText}`);
+                }
+                for (const note of snapshotNotes) {
+                    if (note && typeof note === 'object' && typeof note.text === 'string' && note.text) {
+                        extraLines.push(note.text);
+                    }
+                }
+                callbacks.afterBody = (tooltipItems, tooltipOptions) => {
+                    let lines = [];
+                    try {
+                        if (typeof baseAfterBody === 'function') {
+                            const producedLines = baseAfterBody(tooltipItems, tooltipOptions);
+                            if (Array.isArray(producedLines)) lines = lines.concat(producedLines);
+                            else if (producedLines !== null && producedLines !== undefined) {
+                                lines.push(producedLines);
+                            }
+                        }
+                    } catch (err) {
+                        // Keep the common callback output unchanged.
+                    }
+                    return lines.concat(extraLines);
+                };
+            }
+        } catch (err) {
+            options = {
                 ...this.getCommonChartOptions(runtimeLabel),
                 scales: {
                     ...this.getCommonChartOptions(runtimeLabel).scales,
@@ -5041,35 +19821,136 @@ class NestDataViewer {
                         stacked: true
                     }
                 }
-            },
-            plugins: [this.createAnomalyMarkerPlugin(), ...this.getDerivedExtrasPlugins()]
-        });
+            };
+        }
+
+        this.charts = this.charts || {};
+        if (this.charts.runtime) {
+            try {
+                if (typeof this.charts.runtime.destroy === 'function') {
+                    this.charts.runtime.destroy();
+                }
+            } catch (err) {
+                // Stub charts without destroy() must not break the refresh.
+            }
+        }
+
+        const chartPlugins = [];
+        try {
+            if (typeof this.createAnomalyMarkerPlugin === 'function') {
+                chartPlugins.push(this.createAnomalyMarkerPlugin());
+            }
+        } catch (err) {
+            // Keep going with the remaining plugins.
+        }
+        try {
+            if (typeof this.getDerivedExtrasPlugins === 'function') {
+                const derivedPlugins = this.getDerivedExtrasPlugins();
+                if (Array.isArray(derivedPlugins)) chartPlugins.push(...derivedPlugins);
+            }
+        } catch (err) {
+            // Keep the existing plugin list intact.
+        }
+        chartPlugins.push(runtimeEventMarkerPlugin);
+        if (traitContextOverlayPlugin) chartPlugins.push(traitContextOverlayPlugin);
+
+        const chartConfig = {
+            type: 'bar',
+            data: { datasets },
+            options,
+            plugins: chartPlugins
+        };
+
+        let runtimeCanvas = null;
+        try {
+            if (typeof document !== 'undefined' && document &&
+                typeof document.getElementById === 'function') {
+                runtimeCanvas = document.getElementById('runtimeChart');
+            }
+        } catch (err) {
+            runtimeCanvas = null;
+        }
+
+        let runtimeChart = null;
+        try {
+            if (runtimeCanvas && typeof Chart === 'function') {
+                runtimeChart = new Chart(runtimeCanvas, chartConfig);
+            }
+        } catch (err) {
+            runtimeChart = null;
+        }
+
+        if (runtimeChart && typeof runtimeChart === 'object') {
+            runtimeChart.$snapshotNotes = snapshotNotes.slice();
+            runtimeChart.$runtimeChartNotes = snapshotNotes.slice();
+            runtimeChart.$runtimeChartMarkerLegend = markerLegendEntries.slice();
+            if (!Array.isArray(runtimeChart.$runtimeChartMarkers)) {
+                runtimeChart.$runtimeChartMarkers = [];
+            }
+            if (!Array.isArray(runtimeChart.$presenceTransitionMarkers)) {
+                runtimeChart.$presenceTransitionMarkers = [];
+            }
+            this.charts.runtime = runtimeChart;
+        } else {
+            this.charts.runtime = runtimeChart || null;
+        }
     }
 
     createCorrelationChart(timeSeriesData) {
+        if (timeSeriesData.length > 5000) timeSeriesData = this._limitChartSeriesPoints(timeSeriesData);
+        const optionalBreakdownFields = [
+            'heatStage1Time', 'heatStage2Time', 'heatStage3Time',
+            'coolStage1Time', 'coolStage2Time', 'coolStage3Time',
+            'auxHeatTime', 'emergencyHeatTime', 'altHeat1Time', 'altHeat2Time',
+            'fanTime', 'airwaveTime', 'offModeTime', 'heatModeTime',
+            'coolModeTime', 'heatcoolModeTime'
+        ];
+        const optionalContextFields = [
+            'indoorTemp', 'indoorHumidity', 'outdoorHumidity',
+            'weatherHumidity', 'weatherTemp'
+        ];
         // Pre-process correlation data to avoid mapping during aggregation
         const correlationData = [];
         for (let i = 0; i < timeSeriesData.length; i++) {
             const d = timeSeriesData[i];
-            correlationData.push({
+            const point = {
                 x: d.x,
                 outdoorTemp: d.outdoorTemp,
                 coolingTime: d.coolingTime,
                 heatingTime: d.heatingTime
-            });
+            };
+            // Forward optional signal fields only when finite so downstream can
+            // distinguish absent data from a real zero reading.
+            for (const field of optionalBreakdownFields) {
+                if (Number.isFinite(d[field])) {
+                    point[field] = d[field];
+                }
+            }
+            for (const field of optionalContextFields) {
+                if (Number.isFinite(d[field])) {
+                    point[field] = d[field];
+                }
+            }
+            correlationData.push(point);
         }
         
         if (this.dataWorker && correlationData.length > 1000) {
-            // Use worker for large datasets
+            // Use worker for large datasets. Tag the request so an older
+            // full-range reply cannot overwrite a newer filtered chart.
+            const requestId = ++this._workerAggregationSeq;
+            this._temperatureAggregationRequestId = requestId;
             this.dataWorker.postMessage({
                 type: 'aggregateTemperature',
                 data: {
                     temperatureData: correlationData,
                     aggregationType: this.correlationAggregation,
-                    timeZone: this.getDisplayTimeZone()
+                    timeZone: this.getDisplayTimeZone(),
+                    requestId: requestId
                 }
             });
         } else {
+            // Any in-flight large aggregation reply is now stale.
+            this._temperatureAggregationRequestId = null;
             // Process synchronously for small datasets
             const aggregatedCorrelationData = this.aggregateTemperatureData(correlationData, this.correlationAggregation, this.getDisplayTimeZone());
             this.updateCorrelationChartWithData(aggregatedCorrelationData, this.correlationAggregation);
@@ -5084,15 +19965,145 @@ class NestDataViewer {
     updateCorrelationChartWithData(aggregatedData, aggregationType) {
         const correlationRuntimeLabel = this.getRuntimeChartLabel();
         const correlationTempLabel = `Temperature (${this.temperatureUnit === 'F' ? '°F' : '°C'})`;
-        
-        if (this.charts.correlation) {
-            this.charts.correlation.destroy();
+        const correlationUnitSuffix = aggregationType === '15min' ? 'minutes' : 'hours';
+        const buckets = Array.isArray(aggregatedData) ? aggregatedData : [];
+
+        this.charts = this.charts || {};
+        try {
+            if (this.charts.correlation &&
+                typeof this.charts.correlation.destroy === 'function') {
+                this.charts.correlation.destroy();
+            }
+        } catch (err) {
+            // Stub charts without destroy() must not break the refresh.
         }
-        
-        this.charts.correlation = new Chart(document.getElementById('correlationChart'), {
-            type: 'line',
-            data: {
-                datasets: [
+
+        // Resolve augmentation context defensively: a stub/missing helper must
+        // degrade to exactly today's three-dataset chart.
+        let correlationUtils = null;
+        try {
+            correlationUtils = (typeof this.getPresenceUtils === 'function')
+                ? this.getPresenceUtils() : null;
+        } catch (err) {
+            correlationUtils = null;
+        }
+        let correlationExtras = null;
+        try {
+            correlationExtras = (typeof this.getFilteredChartExtras === 'function')
+                ? this.getFilteredChartExtras() : null;
+        } catch (err) {
+            correlationExtras = null;
+        }
+        let correlationTraitContext = {};
+        try {
+            if (correlationExtras && correlationExtras.traitContext &&
+                typeof correlationExtras.traitContext === 'object' &&
+                !Array.isArray(correlationExtras.traitContext)) {
+                correlationTraitContext = correlationExtras.traitContext;
+            }
+        } catch (err) {
+            correlationTraitContext = {};
+        }
+        // Unfiltered recorded events: the range-filtered extras drop boundary
+        // events when the visible range sits inside an Eco interval, so resolve
+        // the viewer's recorded lists directly for Eco band derivation.
+        let correlationPresenceEvents = null;
+        let correlationStructureEvents = null;
+        let correlationRecords = null;
+        try {
+            if (Array.isArray(this.presenceEvents)) correlationPresenceEvents = this.presenceEvents;
+            if (Array.isArray(this.structureEvents)) correlationStructureEvents = this.structureEvents;
+            if (Array.isArray(this.data)) correlationRecords = this.data;
+        } catch (err) {
+            // Leave whatever lists were resolved.
+        }
+        let correlationRangeStart;
+        let correlationRangeEnd;
+        try {
+            const activeRange = (this.activeDateRange && typeof this.activeDateRange === 'object')
+                ? this.activeDateRange : null;
+            if (activeRange && typeof activeRange.startMs === 'number' && isFinite(activeRange.startMs)) {
+                correlationRangeStart = activeRange.startMs;
+            }
+            if (activeRange && typeof activeRange.endMs === 'number' && isFinite(activeRange.endMs)) {
+                correlationRangeEnd = activeRange.endMs;
+            }
+        } catch (err) {
+            // Leave bounds undefined.
+        }
+        try {
+            let bucketMin;
+            let bucketMax;
+            for (let i = 0; i < buckets.length; i++) {
+                const bucket = buckets[i];
+                if (!bucket || typeof bucket !== 'object') continue;
+                let ms = bucket.x;
+                if (typeof ms !== 'number' || !isFinite(ms)) {
+                    ms = new Date(ms).getTime();
+                }
+                if (typeof ms !== 'number' || !isFinite(ms)) continue;
+                if (bucketMin === undefined || ms < bucketMin) bucketMin = ms;
+                if (bucketMax === undefined || ms > bucketMax) bucketMax = ms;
+            }
+            if (correlationRangeStart === undefined) correlationRangeStart = bucketMin;
+            if (correlationRangeEnd === undefined) correlationRangeEnd = bucketMax;
+        } catch (err) {
+            // Leave whatever bounds were resolved.
+        }
+
+        // Pure augmentation descriptors: breakdown split, secondary weather,
+        // derived comfort context, Eco overlay and clipped presence spans.
+        let correlationAugmentation = {
+            breakdownSeries: [],
+            secondaryWeather: { series: [] },
+            comfortContext: null,
+            ecoOverlay: null,
+            presenceSpans: [],
+            ecoBands: []
+        };
+        try {
+            if (correlationUtils &&
+                typeof correlationUtils.buildCorrelationChartAugmentations === 'function') {
+                const augmentationOptions = {
+                    traitContext: correlationTraitContext,
+                    extras: correlationExtras,
+                    rangeStart: correlationRangeStart,
+                    rangeEnd: correlationRangeEnd
+                };
+                if (correlationPresenceEvents) augmentationOptions.presenceEvents = correlationPresenceEvents;
+                if (correlationStructureEvents) augmentationOptions.structureEvents = correlationStructureEvents;
+                if (correlationRecords) augmentationOptions.records = correlationRecords;
+                const produced = correlationUtils.buildCorrelationChartAugmentations(buckets, augmentationOptions);
+                if (produced && typeof produced === 'object') {
+                    correlationAugmentation = {
+                        breakdownSeries: Array.isArray(produced.breakdownSeries)
+                            ? produced.breakdownSeries : [],
+                        secondaryWeather: (produced.secondaryWeather &&
+                            typeof produced.secondaryWeather === 'object')
+                            ? produced.secondaryWeather : { series: [] },
+                        comfortContext: (produced.comfortContext &&
+                            typeof produced.comfortContext === 'object')
+                            ? produced.comfortContext : null,
+                        ecoOverlay: (produced.ecoOverlay && typeof produced.ecoOverlay === 'object')
+                            ? produced.ecoOverlay : null,
+                        presenceSpans: Array.isArray(produced.presenceSpans)
+                            ? produced.presenceSpans : [],
+                        ecoBands: Array.isArray(produced.ecoBands) ? produced.ecoBands : []
+                    };
+                }
+            }
+        } catch (err) {
+            correlationAugmentation = {
+                breakdownSeries: [],
+                secondaryWeather: { series: [] },
+                comfortContext: null,
+                ecoOverlay: null,
+                presenceSpans: [],
+                ecoBands: []
+            };
+        }
+
+        const datasets = [
                     {
                         label: 'Outdoor Temperature',
                         data: aggregatedData.map(d => ({ x: d.x, y: d.outdoorTemp })),
@@ -5130,9 +20141,339 @@ class NestDataViewer {
                         borderWidth: 1,
                         yAxisID: 'y1'
                     }
-                ]
-            },
+        ];
+
+        // Heating half of the split, appended alongside the unchanged
+        // Cooling Time bar. Total HVAC runtime stays as-is.
+        datasets.push({
+            label: `Heating Time (${aggregationType === '15min' ? 'minutes' : 'hours'})`,
+            data: buckets.map(d => ({
+                x: d.x,
+                y: this.convertRuntimeForDisplay(d.heatingTime, aggregationType)
+            })),
+            type: 'bar',
+            backgroundColor: 'rgba(243, 156, 18, 0.6)',
+            borderColor: '#f39c12',
+            borderWidth: 1,
+            yAxisID: 'y1'
+        });
+
+        // Optional breakdown series: legend-visible but hidden by default so
+        // the default view stays uncluttered. Descriptors without points add
+        // nothing.
+        const correlationBreakdownPalette = [
+            { border: '#8e44ad', fill: 'rgba(142, 68, 173, 0.35)' },
+            { border: '#27ae60', fill: 'rgba(39, 174, 96, 0.35)' },
+            { border: '#e74c3c', fill: 'rgba(231, 76, 60, 0.35)' },
+            { border: '#2980b9', fill: 'rgba(41, 128, 185, 0.35)' },
+            { border: '#d35400', fill: 'rgba(211, 84, 0, 0.35)' },
+            { border: '#16a085', fill: 'rgba(22, 160, 133, 0.35)' },
+            { border: '#7f8c8d', fill: 'rgba(127, 140, 141, 0.35)' },
+            { border: '#c0392b', fill: 'rgba(192, 57, 43, 0.35)' }
+        ];
+        try {
+            let correlationPaletteIndex = 0;
+            for (const descriptor of correlationAugmentation.breakdownSeries) {
+                if (!descriptor || typeof descriptor !== 'object') continue;
+                const points = Array.isArray(descriptor.points) ? descriptor.points : [];
+                if (points.length === 0) continue;
+                const label = (typeof descriptor.label === 'string' && descriptor.label)
+                    ? descriptor.label : descriptor.key;
+                if (!label) continue;
+                const palette = correlationBreakdownPalette[
+                    correlationPaletteIndex % correlationBreakdownPalette.length
+                ];
+                correlationPaletteIndex += 1;
+                datasets.push({
+                    label: `${label} (${correlationUnitSuffix})`,
+                    data: points.map(point => ({
+                        x: point.x,
+                        y: this.convertRuntimeForDisplay(point.y, aggregationType)
+                    })),
+                    type: 'bar',
+                    backgroundColor: palette.fill,
+                    borderColor: palette.border,
+                    borderWidth: 1.5,
+                    yAxisID: 'y1',
+                    hidden: true,
+                    correlationBreakdownKey: descriptor.key,
+                    correlationBreakdown: true
+                });
+            }
+        } catch (err) {
+            // Keep the base datasets when breakdown descriptors are malformed.
+        }
+
+        // Derived comfort/target-delta context: hidden-by-default toggleable
+        // series only, never a primary visible series.
+        let correlationComfortContext = null;
+        try {
+            if (correlationAugmentation.comfortContext) {
+                const comfort = correlationAugmentation.comfortContext;
+                const comfortSeries = Array.isArray(comfort.series) ? comfort.series : [];
+                const exposedSeries = [];
+                for (const descriptor of comfortSeries) {
+                    if (!descriptor || typeof descriptor !== 'object') continue;
+                    const points = Array.isArray(descriptor.points) ? descriptor.points : [];
+                    if (points.length === 0) continue;
+                    const baseLabel = (typeof descriptor.label === 'string' && descriptor.label)
+                        ? descriptor.label : descriptor.key;
+                    if (!baseLabel) continue;
+                    const unit = (typeof descriptor.unit === 'string') ? descriptor.unit : '';
+                    const normalizedPoints = points.map(point => ({ x: point.x, y: point.y }));
+                    exposedSeries.push({
+                        key: descriptor.key,
+                        label: baseLabel,
+                        unit: unit,
+                        derived: true,
+                        derivedFrom: Array.isArray(descriptor.derivedFrom)
+                            ? descriptor.derivedFrom.slice() : [],
+                        points: normalizedPoints
+                    });
+                    datasets.push({
+                        label: `Derived ${baseLabel}${unit ? ` (${unit})` : ''}`,
+                        data: normalizedPoints,
+                        type: 'line',
+                        borderColor: 'rgba(127, 140, 141, 0.9)',
+                        backgroundColor: 'rgba(127, 140, 141, 0.15)',
+                        borderWidth: 1.5,
+                        borderDash: [5, 4],
+                        pointRadius: 0,
+                        pointHoverRadius: 3,
+                        fill: false,
+                        tension: 0.3,
+                        spanGaps: true,
+                        yAxisID: 'y',
+                        hidden: true,
+                        correlationDerived: true,
+                        correlationComfortKey: descriptor.key
+                    });
+                }
+                correlationComfortContext = {
+                    derived: true,
+                    series: exposedSeries
+                };
+            }
+        } catch (err) {
+            correlationComfortContext = null;
+        }
+
+        // Secondary weather/humidity: context only. Never a visible axis or a
+        // visible dataset; surfaced on chart/options and in tooltip lines.
+        const secondaryWeatherSeries = [];
+        try {
+            const weatherBag = correlationAugmentation.secondaryWeather;
+            const weatherSeries = (weatherBag && Array.isArray(weatherBag.series))
+                ? weatherBag.series : [];
+            for (const descriptor of weatherSeries) {
+                if (!descriptor || typeof descriptor !== 'object') continue;
+                const points = Array.isArray(descriptor.points) ? descriptor.points : [];
+                if (points.length === 0) continue;
+                secondaryWeatherSeries.push({
+                    key: descriptor.key,
+                    label: (typeof descriptor.label === 'string' && descriptor.label)
+                        ? descriptor.label : descriptor.key,
+                    unit: (typeof descriptor.unit === 'string') ? descriptor.unit : '',
+                    secondary: true,
+                    points: points.map(point => ({ x: point.x, y: point.y }))
+                });
+            }
+        } catch (err) {
+            secondaryWeatherSeries.length = 0;
+        }
+
+        // Eco/away shading via the shared trait-context overlay plugin path.
+        let correlationOverlayPlugin = null;
+        try {
+            const ecoOverlay = correlationAugmentation.ecoOverlay;
+            const presenceSpans = correlationAugmentation.presenceSpans;
+            const ecoBands = Array.isArray(correlationAugmentation.ecoBands)
+                ? correlationAugmentation.ecoBands : [];
+            if ((ecoOverlay || presenceSpans.length > 0 || ecoBands.length > 0) &&
+                typeof this.createTraitContextOverlayPlugin === 'function') {
+                let overlays = null;
+                if (correlationUtils && typeof correlationUtils.buildTraitChartOverlays === 'function') {
+                    try {
+                        const correlationOverlayOptions = {
+                            chart: 'correlation',
+                            rangeStart: correlationRangeStart,
+                            rangeEnd: correlationRangeEnd
+                        };
+                        if (correlationPresenceEvents) {
+                            correlationOverlayOptions.presenceEvents = correlationPresenceEvents;
+                        }
+                        if (correlationStructureEvents) {
+                            correlationOverlayOptions.structureEvents = correlationStructureEvents;
+                        }
+                        if (correlationRecords) correlationOverlayOptions.records = correlationRecords;
+                        overlays = correlationUtils.buildTraitChartOverlays(
+                            correlationTraitContext,
+                            correlationOverlayOptions
+                        );
+                    } catch (err) {
+                        overlays = null;
+                    }
+                }
+                const overlayBag = (overlays && typeof overlays === 'object') ? overlays : {};
+                if (!overlayBag.ecoOverlay && ecoOverlay) overlayBag.ecoOverlay = ecoOverlay;
+                if (ecoBands.length > 0 &&
+                    (!Array.isArray(overlayBag.ecoBands) || overlayBag.ecoBands.length === 0)) {
+                    overlayBag.ecoBands = ecoBands;
+                }
+                if (presenceSpans.length > 0 && !Array.isArray(overlayBag.presenceSpans)) {
+                    overlayBag.presenceSpans = presenceSpans;
+                }
+                correlationOverlayPlugin = this.createTraitContextOverlayPlugin(overlayBag);
+            }
+        } catch (err) {
+            correlationOverlayPlugin = null;
+        }
+
+        // Event markers + the ONE shared legend.
+        let correlationMarkerResult = null;
+        try {
+            if (correlationUtils &&
+                typeof correlationUtils.buildRuntimeChartEventMarkers === 'function') {
+                correlationMarkerResult = correlationUtils.buildRuntimeChartEventMarkers(
+                    correlationExtras,
+                    correlationTraitContext,
+                    { rangeStart: correlationRangeStart, rangeEnd: correlationRangeEnd }
+                );
+            }
+        } catch (err) {
+            correlationMarkerResult = null;
+        }
+        const correlationMarkers = (correlationMarkerResult &&
+            Array.isArray(correlationMarkerResult.markers))
+            ? correlationMarkerResult.markers : [];
+        const correlationMarkerLegendEntries = (correlationMarkerResult &&
+            correlationMarkerResult.legend &&
+            Array.isArray(correlationMarkerResult.legend.entries))
+            ? correlationMarkerResult.legend.entries : [];
+
+        const correlationEventMarkerPlugin = {
+            id: 'correlationChartEventMarkers',
+            afterDatasetsDraw: (chart) => {
+                const recorded = [];
+                try {
+                    if (!chart || typeof chart !== 'object') return;
+                    chart.$correlationChartMarkers = recorded;
+                    const ctx = chart.ctx;
+                    const chartArea = chart.chartArea;
+                    const xScale = chart.scales && chart.scales.x;
+                    if (!ctx || !chartArea || !xScale ||
+                        typeof xScale.getPixelForValue !== 'function') {
+                        chart.$presenceTransitionMarkers = recorded;
+                        return;
+                    }
+                    const markerColors = {
+                        schedule_hold: '#6c5ce7',
+                        utility_seasonal_savings: '#00b894',
+                        eco_snapshot: '#009688',
+                        preconditioning_snapshot: '#e67e22',
+                        app_notification: '#d63031'
+                    };
+                    const canStroke = typeof ctx.beginPath === 'function' &&
+                        typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function' &&
+                        typeof ctx.stroke === 'function';
+                    for (const marker of correlationMarkers) {
+                        if (!marker || typeof marker !== 'object') continue;
+                        const ms = marker.timestampMs;
+                        if (typeof ms !== 'number' || !isFinite(ms)) continue;
+                        const px = xScale.getPixelForValue(ms);
+                        if (typeof px !== 'number' || !isFinite(px)) continue;
+                        if (px < chartArea.left || px > chartArea.right) continue;
+                        const color = markerColors[marker.kind] || '#555555';
+                        try {
+                            if (typeof ctx.save === 'function') ctx.save();
+                            if (typeof ctx.strokeStyle !== 'undefined') ctx.strokeStyle = color;
+                            if (typeof ctx.lineWidth !== 'undefined') ctx.lineWidth = 1.5;
+                            if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+                            if (canStroke) {
+                                ctx.beginPath();
+                                ctx.moveTo(px, chartArea.top);
+                                ctx.lineTo(px, chartArea.bottom);
+                                ctx.stroke();
+                            }
+                            const label = (typeof marker.label === 'string' && marker.label)
+                                ? marker.label : '';
+                            const alignRight = px > chartArea.left + (chartArea.right - chartArea.left) - 160;
+                            const labelX = alignRight
+                                ? Math.max(chartArea.left, px - 6)
+                                : Math.min(chartArea.right, px + 6);
+                            const labelY = chartArea.top + 12 + (recorded.length % 4) * 12;
+                            if (label && typeof ctx.fillText === 'function') {
+                                if (typeof ctx.font !== 'undefined') ctx.font = '11px sans-serif';
+                                ctx.textAlign = alignRight ? 'right' : 'left';
+                                ctx.textBaseline = 'top';
+                                if (typeof ctx.fillStyle !== 'undefined') ctx.fillStyle = color;
+                                ctx.fillText(label, labelX, labelY);
+                            }
+                            if (typeof ctx.restore === 'function') ctx.restore();
+                        } catch (drawErr) {
+                            // Marker drawing must never break the chart.
+                        }
+                        recorded.push(Object.assign({}, marker, { px, label: marker.label || '' }));
+                    }
+                    chart.$correlationChartMarkers = recorded;
+                    chart.$presenceTransitionMarkers = recorded;
+                    if (typeof viewer !== 'undefined' && viewer && typeof viewer === 'object') {
+                        viewer.correlationChartMarkers = recorded;
+                    }
+                } catch (err) {
+                    try {
+                        if (chart && typeof chart === 'object') {
+                            chart.$correlationChartMarkers = recorded;
+                            chart.$presenceTransitionMarkers = recorded;
+                        }
+                    } catch (innerErr) {
+                        // Never let marker recording break the chart.
+                    }
+                }
+            }
+        };
+
+        // Latest-snapshot notes: context only, never datasets/series.
+        let correlationSnapshotNotes = [];
+        try {
+            if (correlationUtils &&
+                typeof correlationUtils.buildRuntimeChartSnapshotNotes === 'function') {
+                const producedNotes = correlationUtils.buildRuntimeChartSnapshotNotes(
+                    correlationTraitContext
+                );
+                if (Array.isArray(producedNotes)) correlationSnapshotNotes = producedNotes;
+            }
+        } catch (err) {
+            correlationSnapshotNotes = [];
+        }
+
+        const correlationChartPlugins = [];
+        try {
+            if (typeof this.createAnomalyMarkerPlugin === 'function') {
+                correlationChartPlugins.push(this.createAnomalyMarkerPlugin());
+            }
+        } catch (err) {
+            // Keep going with the remaining plugins.
+        }
+        try {
+            if (typeof this.getDerivedExtrasPlugins === 'function') {
+                const derivedPlugins = this.getDerivedExtrasPlugins();
+                if (Array.isArray(derivedPlugins)) correlationChartPlugins.push(...derivedPlugins);
+            }
+        } catch (err) {
+            // Keep the existing plugin list intact.
+        }
+        correlationChartPlugins.push(correlationEventMarkerPlugin);
+        if (correlationOverlayPlugin) correlationChartPlugins.push(correlationOverlayPlugin);
+
+        const correlationChartConfig = {
+            type: 'line',
+            data: { datasets },
             options: {
+                $snapshotNotes: correlationSnapshotNotes.slice(),
+                $secondaryWeatherSeries: secondaryWeatherSeries.slice(),
+                $comfortContext: correlationComfortContext,
+                $correlationChartMarkerLegend: correlationMarkerLegendEntries.slice(),
                 responsive: true,
                 maintainAspectRatio: false,
                 interaction: {
@@ -5158,6 +20499,58 @@ class NestDataViewer {
                         callbacks: {
                             title: (tooltipItems) => {
                                 return this.formatDateTimeInZone(tooltipItems[0].parsed.x);
+                            },
+                            afterBody: (tooltipItems) => {
+                                const lines = [];
+                                try {
+                                    const firstItem = (Array.isArray(tooltipItems) &&
+                                        tooltipItems.length > 0) ? tooltipItems[0] : null;
+                                    let xValue = null;
+                                    if (firstItem && firstItem.parsed &&
+                                        typeof firstItem.parsed === 'object' &&
+                                        firstItem.parsed.x !== undefined) {
+                                        xValue = firstItem.parsed.x;
+                                        if (xValue instanceof Date) xValue = xValue.getTime();
+                                        if (typeof xValue !== 'number' || !isFinite(xValue)) {
+                                            const parsedMs = new Date(xValue).getTime();
+                                            xValue = isFinite(parsedMs) ? parsedMs : null;
+                                        }
+                                    }
+                                    if (xValue !== null) {
+                                        for (const series of secondaryWeatherSeries) {
+                                            const match = series.points.find(point => {
+                                                let px = point.x;
+                                                if (px instanceof Date) px = px.getTime();
+                                                if (typeof px !== 'number') px = new Date(px).getTime();
+                                                return px === xValue;
+                                            });
+                                            if (match && typeof match.y === 'number' && isFinite(match.y)) {
+                                                lines.push(`${series.label}: ${match.y}${series.unit || ''}`);
+                                            }
+                                        }
+                                    }
+                                } catch (err) {
+                                    // Keep the tooltip body stable when context fails.
+                                }
+                                try {
+                                    if (correlationMarkerLegendEntries.length > 0) {
+                                        const legendText = correlationMarkerLegendEntries
+                                            .filter(entry => entry && typeof entry === 'object' &&
+                                                typeof entry.label === 'string' && entry.label)
+                                            .map(entry => entry.label)
+                                            .join(', ');
+                                        if (legendText) lines.push(`Event markers: ${legendText}`);
+                                    }
+                                    for (const note of correlationSnapshotNotes) {
+                                        if (note && typeof note === 'object' &&
+                                            typeof note.text === 'string' && note.text) {
+                                            lines.push(note.text);
+                                        }
+                                    }
+                                } catch (err) {
+                                    // Notes/legend lines are best-effort context.
+                                }
+                                return lines;
                             }
                         }
                     },
@@ -5256,11 +20649,62 @@ class NestDataViewer {
                         ticks: {
                             color: '#9b59b6'
                         }
+                    },
+                    y2: {
+                        type: 'linear',
+                        display: false,
+                        position: 'right',
+                        beginAtZero: false,
+                        grid: {
+                            drawOnChartArea: false
+                        },
+                        title: {
+                            display: false,
+                            text: 'Secondary Weather / Humidity'
+                        },
+                        ticks: {
+                            display: false
+                        }
                     }
                 }
             },
-            plugins: this.getDerivedExtrasPlugins()
-        });
+            plugins: correlationChartPlugins
+        }
+
+        let correlationCanvas = null;
+        try {
+            if (typeof document !== 'undefined' && document &&
+                typeof document.getElementById === 'function') {
+                correlationCanvas = document.getElementById('correlationChart');
+            }
+        } catch (err) {
+            correlationCanvas = null;
+        }
+
+        let correlationChart = null;
+        try {
+            if (correlationCanvas && typeof Chart === 'function') {
+                correlationChart = new Chart(correlationCanvas, correlationChartConfig);
+            }
+        } catch (err) {
+            correlationChart = null;
+        }
+
+        if (correlationChart && typeof correlationChart === 'object') {
+            correlationChart.$secondaryWeatherSeries = secondaryWeatherSeries.slice();
+            correlationChart.$snapshotNotes = correlationSnapshotNotes.slice();
+            correlationChart.$comfortContext = correlationComfortContext;
+            correlationChart.$correlationChartMarkerLegend = correlationMarkerLegendEntries.slice();
+            if (!Array.isArray(correlationChart.$correlationChartMarkers)) {
+                correlationChart.$correlationChartMarkers = [];
+            }
+            if (!Array.isArray(correlationChart.$presenceTransitionMarkers)) {
+                correlationChart.$presenceTransitionMarkers = [];
+            }
+            this.charts.correlation = correlationChart;
+        } else {
+            this.charts.correlation = correlationChart || null;
+        }
     }
 
     recreateChartsWithNewUnits() {
@@ -5295,13 +20739,28 @@ class NestDataViewer {
     }
 
     aggregateRuntimeData(data, aggregationType, timeZone) {
+        const breakdownFields = [
+            'heatStage1Time', 'heatStage2Time', 'heatStage3Time',
+            'coolStage1Time', 'coolStage2Time', 'coolStage3Time',
+            'auxHeatTime', 'emergencyHeatTime', 'altHeat1Time', 'altHeat2Time',
+            'fanTime', 'airwaveTime', 'offModeTime', 'heatModeTime',
+            'coolModeTime', 'heatcoolModeTime'
+        ];
         if (aggregationType === '15min') {
             // Return original data for 15-minute intervals
-            return data.map(d => ({
-                x: d.x,
-                coolingTime: d.coolingTime,
-                heatingTime: d.heatingTime
-            }));
+            return data.map(d => {
+                const point = {
+                    x: d.x,
+                    coolingTime: d.coolingTime,
+                    heatingTime: d.heatingTime
+                };
+                for (const field of breakdownFields) {
+                    if (Number.isFinite(d[field])) {
+                        point[field] = d[field] / 60;
+                    }
+                }
+                return point;
+            });
         }
 
         const aggregated = new Map();
@@ -5323,20 +20782,48 @@ class NestDataViewer {
             entry.coolingTime += d.coolingTime;
             entry.heatingTime += d.heatingTime;
             entry.count++;
+            for (const field of breakdownFields) {
+                if (Number.isFinite(d[field])) {
+                    const minutes = d[field] / 60;
+                    entry[field] = entry[field] === undefined ? minutes : entry[field] + minutes;
+                }
+            }
         });
         
         return Array.from(aggregated.values()).sort((a, b) => a.x - b.x);
     }
 
     aggregateTemperatureData(data, aggregationType, timeZone) {
+        const optionalBreakdownFields = [
+            'heatStage1Time', 'heatStage2Time', 'heatStage3Time',
+            'coolStage1Time', 'coolStage2Time', 'coolStage3Time',
+            'auxHeatTime', 'emergencyHeatTime', 'altHeat1Time', 'altHeat2Time',
+            'fanTime', 'airwaveTime', 'offModeTime', 'heatModeTime',
+            'coolModeTime', 'heatcoolModeTime'
+        ];
+        const optionalContextFields = [
+            'indoorTemp', 'indoorHumidity', 'outdoorHumidity',
+            'weatherHumidity', 'weatherTemp'
+        ];
         if (aggregationType === '15min') {
             // Return original data for 15-minute intervals
-            return data.map(d => ({
-                x: d.x,
-                outdoorTemp: d.outdoorTemp,
-                coolingTime: d.coolingTime,
-                heatingTime: d.heatingTime
-            }));
+            return data.map(d => {
+                const point = {
+                    x: d.x,
+                    outdoorTemp: d.outdoorTemp,
+                    coolingTime: d.coolingTime,
+                    heatingTime: d.heatingTime
+                };
+                for (const field of optionalBreakdownFields) {
+                    if (Number.isFinite(d[field])) {
+                        point[field] = d[field] / 60;
+                    }
+                }
+                for (const field of optionalContextFields) {
+                    point[field] = Number.isFinite(d[field]) ? d[field] : null;
+                }
+                return point;
+            });
         }
 
         const aggregated = new Map();
@@ -5363,18 +20850,43 @@ class NestDataViewer {
                 entry.outdoorTemp += d.outdoorTemp;
                 entry.outdoorTempCount++;
             }
+            for (const field of optionalContextFields) {
+                const value = d[field];
+                if (Number.isFinite(value)) {
+                    entry[field] = entry[field] === undefined ? value : entry[field] + value;
+                    entry[field + 'Count'] = (entry[field + 'Count'] || 0) + 1;
+                }
+            }
+            for (const field of optionalBreakdownFields) {
+                if (Number.isFinite(d[field])) {
+                    const minutes = d[field] / 60;
+                    entry[field] = entry[field] === undefined ? minutes : entry[field] + minutes;
+                }
+            }
             entry.coolingTime += d.coolingTime;
             entry.heatingTime += d.heatingTime;
             entry.count++;
         });
         
         // Calculate averages for temperature
-        return Array.from(aggregated.values()).map(entry => ({
-            x: entry.x,
-            outdoorTemp: entry.outdoorTempCount > 0 ? entry.outdoorTemp / entry.outdoorTempCount : null,
-            coolingTime: entry.coolingTime,
-            heatingTime: entry.heatingTime
-        })).sort((a, b) => a.x - b.x);
+        return Array.from(aggregated.values()).map(entry => {
+            const result = {
+                x: entry.x,
+                outdoorTemp: entry.outdoorTempCount > 0 ? entry.outdoorTemp / entry.outdoorTempCount : null,
+                coolingTime: entry.coolingTime,
+                heatingTime: entry.heatingTime
+            };
+            for (const field of optionalContextFields) {
+                const count = entry[field + 'Count'] || 0;
+                result[field] = count > 0 ? entry[field] / count : null;
+            }
+            for (const field of optionalBreakdownFields) {
+                if (entry[field] !== undefined) {
+                    result[field] = entry[field];
+                }
+            }
+            return result;
+        }).sort((a, b) => a.x - b.x);
     }
 
     getRuntimeChartLabel() {
@@ -5434,6 +20946,7 @@ class NestDataViewer {
         const unit = this.temperatureUnit === 'F' ? '°F' : '°C';
         document.getElementById('tempUnit1').textContent = unit;
         document.getElementById('tempUnit2').textContent = unit;
+        this.updateSetpointEventTableUnitLabels();
         
         // Update the hot threshold input label and value
         const thresholdLabel = document.querySelector('.threshold-input span');
@@ -5465,8 +20978,19 @@ class NestDataViewer {
     // time_zone from the data, falling back to the viewer's browser timezone.
     getDisplayTimeZone() {
         const tz = this.data && this.data[0] && this.data[0].time_zone;
-        if (tz && this.isValidTimeZone(tz)) return tz;
-        return (Intl.DateTimeFormat().resolvedOptions().timeZone) || 'UTC';
+        if (tz) {
+            const cache = this._displayTimeZoneCache;
+            if (cache && cache.input === tz) return cache.value;
+            if (this.isValidTimeZone(tz)) {
+                this._displayTimeZoneCache = { input: tz, value: tz };
+                return tz;
+            }
+        }
+        if (!this._browserTimeZoneFallback) {
+            this._browserTimeZoneFallback =
+                (Intl.DateTimeFormat().resolvedOptions().timeZone) || 'UTC';
+        }
+        return this._browserTimeZoneFallback;
     }
 
     isValidTimeZone(tz) {
@@ -5493,6 +21017,7 @@ class NestDataViewer {
 
     getCommonChartOptions(yAxisLabel) {
         return {
+            animation: false,
             responsive: true,
             maintainAspectRatio: false,
             onClick: (event, elements, chart) => {
@@ -5597,9 +21122,29 @@ class NestDataViewer {
     }
 
     destroyExistingCharts() {
-        Object.values(this.charts).forEach(chart => {
-            if (chart) chart.destroy();
-        });
+        // Invalidate any in-progress createChartsProgressively() callback chain.
+        this._chartBuildToken = (this._chartBuildToken || 0) + 1;
+        this.charts = this.charts || {};
+        // Explicitly destroy the automation timeline chart (when present),
+        // then every remaining registered chart. Stub charts without destroy()
+        // and throwing destroy() implementations never abort the teardown.
+        const destroyOne = (chart) => {
+            if (!chart) return;
+            try {
+                if (typeof chart.destroy === 'function') chart.destroy();
+            } catch (err) {
+                // Stub chart without a working destroy() — keep going.
+            }
+        };
+        if (this.charts.automationTimeline) {
+            destroyOne(this.charts.automationTimeline);
+            this.charts.automationTimeline = null;
+        }
+        try {
+            Object.keys(this.charts).forEach(key => destroyOne(this.charts[key]));
+        } catch (err) {
+            // Defensive: never throw during teardown.
+        }
         this.charts = {};
     }
 
@@ -5647,7 +21192,10 @@ class NestDataViewer {
             // Clear any stale derived extras so out-of-range events cannot
             // leak through the consumer getter after an empty range.
             this.filteredChartExtras = {
-                setpointEvents: [], presenceSpans: [], presenceEvents: [], currentTraits: {}
+                setpointEvents: [], presenceSpans: [], presenceEvents: [],
+                setpointEventAnnotations: [], presenceEventAnnotations: [], currentTraits: {},
+                exactPresenceSpans: [], presenceCoverage: { regions: [], mixed: false, note: '' },
+                traitContext: {}
             };
             this.derivedExtrasFiltered = true;
             this.showError('No data found in the selected date range');
@@ -5749,7 +21297,15 @@ class NestDataViewer {
         if (!count) return 'No data loaded.';
         const first = this.data[0].timestamp;
         const last = this.data[this.data.length - 1].timestamp;
-        return `✅ ${count.toLocaleString()} records loaded · ${this.formatAnalysisDate(first)} – ${this.formatAnalysisDate(last)}`;
+        const rawDataTimeZone = this.data[0] && this.data[0].time_zone;
+        const dataTimeZone = (rawDataTimeZone && this.isValidTimeZone(rawDataTimeZone))
+            ? rawDataTimeZone
+            : null;
+        const displayTimeZone = this.getDisplayTimeZone();
+        const timeZoneLabel = dataTimeZone
+            ? `Timezone: ${dataTimeZone} (from data)`
+            : `Timezone: ${displayTimeZone} (browser fallback)`;
+        return `✅ ${count.toLocaleString()} records loaded · ${this.formatAnalysisDate(first)} – ${this.formatAnalysisDate(last)} · ${timeZoneLabel}`;
     }
 
     setUploadCollapsed(collapsed) {
@@ -5852,10 +21408,12 @@ class NestDataViewer {
         this.activeDateRange = { startMs: startDate.getTime(), endMs: endDate.getTime() };
         this.filteredChartExtras = this.filterDerivedExtras(startDate.getTime(), endDate.getTime());
         this.deliverDerivedExtrasToConsumers();
-        
+
         this.hideError();
         this.updateStats();
         this.createCharts();
+        this.showLoading(false);
+        this.isProcessing = false;
         this.updateAIDataPreview();
         this.updateAIActionState();
     }
@@ -5871,11 +21429,14 @@ class NestDataViewer {
         const { startMs, endMs } = this.getRecordWindowMs(this.data);
         this.filteredChartExtras = this.filterDerivedExtras(startMs, endMs);
         this.derivedExtrasFiltered = true;
-        this.deliverDerivedExtrasToConsumers();
         this.setupDateFilter(); // Reset date inputs to full range
         this.hideError();
         this.updateStats();
+        // createCharts() rebuilds and delivers derived extras; do not repaint
+        // the old charts before rebuilding them.
         this.createCharts();
+        this.showLoading(false);
+        this.isProcessing = false;
         this.updateAIDataPreview();
         this.updateAIActionState();
         
@@ -5902,15 +21463,19 @@ class NestDataViewer {
         // Keep the derived chart extras consistent with the visible window.
         this.activeDateRange = { startMs: startDate.getTime(), endMs: endDate.getTime() };
         this.filteredChartExtras = this.filterDerivedExtras(startDate.getTime(), endDate.getTime());
-        this.deliverDerivedExtrasToConsumers();
-        
+
         // Update the date inputs to reflect the quick filter
         document.getElementById('startDate').value = this.formatDateForInput(startDate);
         document.getElementById('endDate').value = this.formatDateForInput(endDate);
-        
+
         this.hideError();
         this.updateStats();
+        // createCharts() rebuilds with the filtered dataset and delivers the
+        // derived extras after rebuilding. Do NOT repaint existing full-range
+        // charts first: chart.update() on a 70k+ point dataset blocks the UI.
         this.createCharts();
+        this.showLoading(false);
+        this.isProcessing = false;
         this.updateAIDataPreview();
         this.updateAIActionState();
     }
